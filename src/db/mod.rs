@@ -1,9 +1,11 @@
+pub mod bookmarks;
 mod connection;
-mod schema;
+pub mod explain;
 pub mod history;
 pub mod query_cache;
-pub mod explain;
+pub mod query_plan;
+mod schema;
 
 pub use connection::{Database, QueryResult};
-pub use history::{QueryHistory, HistoryEntry};
+pub use history::{HistoryEntry, QueryHistory};
 pub use schema::{ColumnInfo, SchemaInfo, TableInfo};

@@ -10,7 +10,7 @@ back, and see results. When a query fails, it rewrites and retries.
 - Self-healing queries with automatic retry
 - `:explain` and `:plan` commands
 - PostgreSQL, MySQL, SQLite via sqlx
-- ratatui TUI with syntax highlighting, 7 themes, history, bookmarks, CSV export
+- ratatui TUI with syntax highlighting, history, bookmarks, CSV export
 - Runs fully offline with Ollama
 
 ## Install
@@ -22,4 +22,4 @@ from source:
 cargo build --release
 ```
 
-See the [README](https://github.com/rohitgs28/querywise#readme) for usage.
+See the [README](https://github.com/rohitgollarahalli/querywise#readme) for usage.

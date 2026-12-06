@@ -20,13 +20,13 @@ impl ExplainResult {
     pub fn formatted_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(format!("EXPLAIN for: {}", self.query));
-        lines.push("\u2500".repeat(60));
+        lines.push("\u{2500}".repeat(60));
 
         for line in &self.plan_text {
             lines.push(line.clone());
         }
 
-        lines.push("\u2500".repeat(60));
+        lines.push("\u{2500}".repeat(60));
 
         if let Some(cost) = self.total_cost {
             lines.push(format!("Estimated cost: {:.2}", cost));
@@ -40,6 +40,117 @@ impl ExplainResult {
 
         lines
     }
+}
+
+/// Check user input for `:plan` and return the single statement to explain.
+///
+/// The text is pasted after `EXPLAIN`, so it has to be exactly one read-only
+/// statement. Databases disagree on comment, bracket and escape syntax
+/// (`--` needs a space in MySQL, `#` is a comment only in MySQL, `[..]` is an
+/// identifier only in SQLite, `\` escapes only in MySQL, `$tag$` only in
+/// Postgres), so any text that one of them could read differently from the
+/// others is rejected instead of guessed at:
+/// - comments (`--`, `/* */`, `#`), `[`, `$` and a backslash inside quotes
+/// - unterminated quotes
+/// - control characters other than tab, CR and LF, even inside quotes (a NUL
+///   byte makes SQLite never return)
+/// - a `;` outside quotes, other than trailing ones
+///
+/// What is left is checked against an allow-list: the first keyword (after
+/// whitespace and `(`) must be SELECT, WITH, VALUES or TABLE. That also rules
+/// out EXPLAIN and ANALYZE (ANALYZE would execute the query) and PRAGMA.
+/// A WITH body must not contain DELETE, UPDATE, INSERT, REPLACE or MERGE, which would
+/// be data-modifying CTEs on Postgres.
+pub fn validate_plan_input(sql: &str) -> Result<String, String> {
+    let trimmed = sql
+        .trim()
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return Err("Nothing to plan.".to_string());
+    }
+    let code = plan_code_outside_quotes(trimmed)?;
+
+    let first_word: String = code
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '(')
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .to_uppercase();
+    if !matches!(first_word.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE") {
+        return Err(
+            ":plan only takes a SELECT, WITH, VALUES or TABLE query (no EXPLAIN, ANALYZE or PRAGMA)."
+                .to_string(),
+        );
+    }
+
+    if first_word == "WITH" {
+        let writes = code
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| {
+                matches!(
+                    w.to_uppercase().as_str(),
+                    "DELETE" | "UPDATE" | "INSERT" | "REPLACE" | "MERGE"
+                )
+            });
+        if writes {
+            return Err(":plan does not accept WITH queries that modify data.".to_string());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Returns the input with the contents of quoted text blanked out, or an
+/// error for anything described in `validate_plan_input`.
+fn plan_code_outside_quotes(sql: &str) -> Result<String, String> {
+    let unsupported = |what: &str| {
+        Err(format!(
+            ":plan does not accept {} (it reads differently across databases).",
+            what
+        ))
+    };
+    if sql
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err(":plan does not accept control characters.".to_string());
+    }
+    let mut code = String::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                code.push(' ');
+                loop {
+                    match chars.next() {
+                        None => return Err("Unterminated quote in :plan input.".to_string()),
+                        Some('\\') => return unsupported("a backslash inside quotes"),
+                        // A doubled quote is an escaped quote, not the end.
+                        Some(q) if q == c => {
+                            if chars.peek() == Some(&c) {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            ';' => {
+                return Err(
+                    ":plan accepts a single statement. Remove the extra ';' and what follows."
+                        .to_string(),
+                )
+            }
+            '#' => return unsupported("'#'"),
+            '[' => return unsupported("'['"),
+            '$' => return unsupported("'$'"),
+            '-' if chars.peek() == Some(&'-') => return unsupported("comments"),
+            '/' if chars.peek() == Some(&'*') => return unsupported("comments"),
+            _ => code.push(c),
+        }
+    }
+    Ok(code)
 }
 
 /// Generate the appropriate EXPLAIN SQL for the given database type.
@@ -120,7 +231,7 @@ pub fn parse_explain_output(
             // MySQL EXPLAIN returns tabular data; format as aligned columns
             if !columns.is_empty() {
                 plan_text.push(columns.join(" | "));
-                plan_text.push("\u2500".repeat(plan_text[0].len()));
+                plan_text.push("\u{2500}".repeat(plan_text[0].len()));
             }
             for row in &rows {
                 plan_text.push(row.join(" | "));
@@ -136,7 +247,7 @@ pub fn parse_explain_output(
                     String::new()
                 };
                 let detail = row.last().unwrap_or(&String::new()).clone();
-                plan_text.push(format!("{}\u251c\u2500 {}", indent, detail));
+                plan_text.push(format!("{}\u{251c}\u{2500} {}", indent, detail));
             }
         }
         _ => {
@@ -177,6 +288,112 @@ fn extract_ms_value(line: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_input_accepts_one_statement() {
+        assert_eq!(validate_plan_input("SELECT 1;").unwrap(), "SELECT 1");
+        assert_eq!(validate_plan_input("  SELECT 1 ;; ").unwrap(), "SELECT 1");
+        assert!(validate_plan_input("SELECT * FROM t WHERE a = ';x'").is_ok());
+        assert!(validate_plan_input("SELECT \"a;b\" FROM t").is_ok());
+    }
+
+    #[test]
+    fn plan_input_rejects_extra_statements() {
+        assert!(validate_plan_input("SELECT 1; DROP TABLE t").is_err());
+        assert!(validate_plan_input("SELECT 1;DROP TABLE t;").is_err());
+        assert!(validate_plan_input("SELECT 'a'; DROP TABLE t").is_err());
+    }
+
+    #[test]
+    fn plan_input_rejects_hidden_separators() {
+        for q in [
+            "SELECT 1 -- it's\n; DROP TABLE t",
+            "SELECT 1 /* ' */; DROP TABLE t",
+            "SELECT [a'b]; DROP TABLE t",
+            "SELECT 1--;DROP TABLE t",
+            "SELECT 1 # '\n; DROP TABLE t -- '",
+            "SELECT $a$ ; $a$; DROP TABLE t",
+            "SELECT 'a\\'; DROP TABLE t -- '",
+            "SELECT 1 /*! ; DROP TABLE t */",
+            "SELECT 'unterminated; DROP TABLE t",
+        ] {
+            assert!(validate_plan_input(q).is_err(), "should reject: {}", q);
+        }
+    }
+
+    #[test]
+    fn plan_input_checks_first_keyword_through_noise() {
+        for q in [
+            "/**/EXPLAIN SELECT 1",
+            "-- x\nANALYZE SELECT 1",
+            "(ANALYZE SELECT 1)",
+            " ( explain select 1)",
+            "PRAGMA foreign_keys = OFF",
+            "DROP TABLE t",
+            "DELETE FROM t",
+        ] {
+            assert!(validate_plan_input(q).is_err(), "should reject: {}", q);
+        }
+    }
+
+    #[test]
+    fn plan_input_allows_read_statements_only() {
+        for q in [
+            "SELECT 1",
+            "(SELECT 1)",
+            "with c as (select 1) select * from c",
+            "VALUES (1)",
+            "TABLE t",
+        ] {
+            assert!(validate_plan_input(q).is_ok(), "should accept: {}", q);
+        }
+    }
+
+    #[test]
+    fn plan_input_rejects_control_characters() {
+        for q in [
+            "SELECT 1\0",
+            "SELECT '\0'",
+            "SELECT 1\u{7}",
+            "SELECT \"a\u{1b}\"",
+        ] {
+            assert!(validate_plan_input(q).is_err(), "should reject: {:?}", q);
+        }
+        assert!(validate_plan_input("SELECT\t1\r\n").is_ok());
+    }
+
+    #[test]
+    fn plan_input_rejects_replace_cte() {
+        assert!(validate_plan_input("WITH r AS (REPLACE INTO t VALUES (1)) SELECT 1").is_err());
+    }
+
+    #[test]
+    fn plan_input_rejects_data_modifying_ctes() {
+        assert!(
+            validate_plan_input("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d").is_err()
+        );
+        assert!(
+            validate_plan_input("with u as (update t set a=1 returning *) select * from u")
+                .is_err()
+        );
+        assert!(
+            validate_plan_input("WITH i AS (INSERT INTO t VALUES (1) RETURNING *) SELECT 1")
+                .is_err()
+        );
+        // Words inside literals and longer identifiers are fine.
+        assert!(validate_plan_input(
+            "WITH c AS (SELECT 'delete' AS a, update_at FROM t) SELECT * FROM c"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn plan_input_rejects_explain_and_analyze() {
+        assert!(validate_plan_input("ANALYZE SELECT 1").is_err());
+        assert!(validate_plan_input("explain analyze select 1").is_err());
+        assert!(validate_plan_input("EXPLAIN SELECT 1").is_err());
+        assert!(validate_plan_input("").is_err());
+    }
 
     #[test]
     fn test_explain_sql_postgres() {
@@ -237,7 +454,8 @@ mod tests {
         ];
         let columns = vec!["QUERY PLAN".to_string()];
         let result = parse_explain_output(
-            rows, columns,
+            rows,
+            columns,
             "SELECT * FROM users WHERE active = true",
             "postgresql",
         );
@@ -252,12 +470,28 @@ mod tests {
     #[test]
     fn test_parse_sqlite_explain() {
         let rows = vec![
-            vec!["2".to_string(), "0".to_string(), "0".to_string(), "SCAN users".to_string()],
-            vec!["3".to_string(), "2".to_string(), "0".to_string(), "SEARCH orders USING INDEX idx_user_id (user_id=?)".to_string()],
+            vec![
+                "2".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                "SCAN users".to_string(),
+            ],
+            vec![
+                "3".to_string(),
+                "2".to_string(),
+                "0".to_string(),
+                "SEARCH orders USING INDEX idx_user_id (user_id=?)".to_string(),
+            ],
         ];
-        let columns = vec!["id".to_string(), "parent".to_string(), "notused".to_string(), "detail".to_string()];
+        let columns = vec![
+            "id".to_string(),
+            "parent".to_string(),
+            "notused".to_string(),
+            "detail".to_string(),
+        ];
         let result = parse_explain_output(
-            rows, columns,
+            rows,
+            columns,
             "SELECT * FROM users JOIN orders ON users.id = orders.user_id",
             "sqlite",
         );
@@ -269,10 +503,18 @@ mod tests {
 
     #[test]
     fn test_parse_mysql_explain() {
-        let columns = vec!["id".to_string(), "select_type".to_string(), "table".to_string(), "type".to_string()];
-        let rows = vec![
-            vec!["1".to_string(), "SIMPLE".to_string(), "users".to_string(), "ALL".to_string()],
+        let columns = vec![
+            "id".to_string(),
+            "select_type".to_string(),
+            "table".to_string(),
+            "type".to_string(),
         ];
+        let rows = vec![vec![
+            "1".to_string(),
+            "SIMPLE".to_string(),
+            "users".to_string(),
+            "ALL".to_string(),
+        ]];
         let result = parse_explain_output(rows, columns, "SELECT * FROM users", "mysql");
 
         // MySQL: header + separator + data rows

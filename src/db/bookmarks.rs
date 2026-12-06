@@ -60,29 +60,64 @@ pub struct BookmarkManager {
 impl BookmarkManager {
     /// Create a new BookmarkManager that persists to the default config directory.
     pub fn new() -> Result<Self> {
+        Self::load().map(|(manager, _warning)| manager)
+    }
+
+    /// Like `new`, but also returns a warning to show the user when an
+    /// unreadable bookmarks file had to be set aside.
+    pub fn load() -> Result<(Self, Option<String>)> {
         let config_dir = dirs::config_dir()
             .context("Could not find config directory")?
             .join("querywise");
 
-        std::fs::create_dir_all(&config_dir)
-            .context("Could not create config directory")?;
+        std::fs::create_dir_all(&config_dir).context("Could not create config directory")?;
+        Self::load_from(config_dir.join("bookmarks.json"))
+    }
 
-        let file_path = config_dir.join("bookmarks.json");
+    /// Load bookmarks from `file_path`. If the file exists but does not parse,
+    /// it is renamed to `<name>.corrupt-<timestamp>` (never overwritten) and a
+    /// warning is returned alongside an empty manager.
+    pub fn load_from(file_path: PathBuf) -> Result<(Self, Option<String>)> {
         let mut manager = Self {
             bookmarks: Vec::new(),
             file_path: Some(file_path.clone()),
         };
+        let mut warning = None;
 
-        // Load existing bookmarks
         if file_path.exists() {
-            let data = std::fs::read_to_string(&file_path)
-                .context("Could not read bookmarks file")?;
-            if let Ok(saved) = serde_json::from_str::<Vec<Bookmark>>(&data) {
-                manager.bookmarks = saved;
+            let data =
+                std::fs::read_to_string(&file_path).context("Could not read bookmarks file")?;
+            match serde_json::from_str::<Vec<Bookmark>>(&data) {
+                Ok(saved) => manager.bookmarks = saved,
+                Err(e) => {
+                    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+                    // Never reuse a name: a second corrupt file in the same
+                    // second must not replace the first backup.
+                    let mut backup = PathBuf::new();
+                    for n in 0u32.. {
+                        let mut name = file_path.clone().into_os_string();
+                        name.push(if n == 0 {
+                            format!(".corrupt-{}", stamp)
+                        } else {
+                            format!(".corrupt-{}-{}", stamp, n)
+                        });
+                        backup = PathBuf::from(name);
+                        if !backup.exists() {
+                            break;
+                        }
+                    }
+                    std::fs::rename(&file_path, &backup)
+                        .context("Could not set aside the corrupt bookmarks file")?;
+                    warning = Some(format!(
+                        "Bookmarks file could not be read ({}). Moved it to {} and started empty.",
+                        e,
+                        backup.display()
+                    ));
+                }
             }
         }
 
-        Ok(manager)
+        Ok((manager, warning))
     }
 
     /// Create an in-memory manager (for testing).
@@ -96,7 +131,10 @@ impl BookmarkManager {
     /// Add a new bookmark. Returns an error if the label already exists.
     pub fn add(&mut self, label: String, query: String, database: Option<String>) -> Result<()> {
         if self.bookmarks.len() >= MAX_BOOKMARKS {
-            anyhow::bail!("Maximum of {} bookmarks reached. Remove some first.", MAX_BOOKMARKS);
+            anyhow::bail!(
+                "Maximum of {} bookmarks reached. Remove some first.",
+                MAX_BOOKMARKS
+            );
         }
 
         if self.bookmarks.iter().any(|b| b.label == label) {
@@ -111,7 +149,10 @@ impl BookmarkManager {
 
     /// Remove a bookmark by label.
     pub fn remove(&mut self, label: &str) -> Result<Bookmark> {
-        let idx = self.bookmarks.iter().position(|b| b.label == label)
+        let idx = self
+            .bookmarks
+            .iter()
+            .position(|b| b.label == label)
             .context(format!("No bookmark with label '{}'", label))?;
 
         let removed = self.bookmarks.remove(idx);
@@ -151,7 +192,8 @@ impl BookmarkManager {
     /// Search bookmarks by label or query content.
     pub fn search(&self, query: &str) -> Vec<&Bookmark> {
         let query_lower = query.to_lowercase();
-        self.bookmarks.iter()
+        self.bookmarks
+            .iter()
             .filter(|b| {
                 b.label.to_lowercase().contains(&query_lower)
                     || b.query.to_lowercase().contains(&query_lower)
@@ -162,7 +204,7 @@ impl BookmarkManager {
     /// Get bookmarks sorted by most frequently used.
     pub fn most_used(&self, limit: usize) -> Vec<&Bookmark> {
         let mut sorted: Vec<&Bookmark> = self.bookmarks.iter().collect();
-        sorted.sort_by(|a, b| b.use_count.cmp(&a.use_count));
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.use_count));
         sorted.truncate(limit);
         sorted
     }
@@ -175,13 +217,15 @@ impl BookmarkManager {
     /// Format bookmarks for TUI display.
     pub fn format_list(&self) -> Vec<String> {
         if self.bookmarks.is_empty() {
-            return vec!["  No bookmarks saved. Use Ctrl+B to bookmark a query.".to_string()];
+            return vec![
+                "  No bookmarks saved. Use :bookmark <label> to save the last query.".to_string(),
+            ];
         }
 
         let mut lines = Vec::new();
         for (i, b) in self.bookmarks.iter().enumerate() {
-            let truncated_query = if b.query.len() > 60 {
-                format!("{}...", &b.query[..57])
+            let truncated_query = if b.query.chars().count() > 60 {
+                format!("{}...", b.query.chars().take(57).collect::<String>())
             } else {
                 b.query.clone()
             };
@@ -201,11 +245,46 @@ impl BookmarkManager {
         if let Some(ref path) = self.file_path {
             let data = serde_json::to_string_pretty(&self.bookmarks)
                 .context("Could not serialize bookmarks")?;
-            std::fs::write(path, data)
-                .context("Could not write bookmarks file")?;
+            write_private(path, &data).context("Could not write bookmarks file")?;
         }
         Ok(())
     }
+}
+
+/// Write `data` to `path` atomically (temp file, then rename), readable only
+/// by the current user on Unix since saved queries can contain secrets.
+fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
+    // Unique per process so two running instances do not share a temp file.
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+
+    let result = write_temp(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_temp(tmp: &std::path::Path, data: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp)?;
+    #[cfg(unix)]
+    {
+        // `mode` only applies when the file is created; a leftover temp file
+        // from a crash could be wider.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(data.as_bytes())?;
+    file.sync_all()
 }
 
 impl Default for BookmarkManager {
@@ -221,7 +300,12 @@ mod tests {
     #[test]
     fn test_add_and_list() {
         let mut mgr = BookmarkManager::in_memory();
-        mgr.add("active-users".into(), "SELECT * FROM users WHERE active = true".into(), None).unwrap();
+        mgr.add(
+            "active-users".into(),
+            "SELECT * FROM users WHERE active = true".into(),
+            None,
+        )
+        .unwrap();
         assert_eq!(mgr.count(), 1);
         assert_eq!(mgr.list()[0].label, "active-users");
     }
@@ -236,7 +320,8 @@ mod tests {
     #[test]
     fn test_remove() {
         let mut mgr = BookmarkManager::in_memory();
-        mgr.add("to-remove".into(), "SELECT 1".into(), None).unwrap();
+        mgr.add("to-remove".into(), "SELECT 1".into(), None)
+            .unwrap();
         let removed = mgr.remove("to-remove").unwrap();
         assert_eq!(removed.label, "to-remove");
         assert_eq!(mgr.count(), 0);
@@ -264,8 +349,18 @@ mod tests {
     #[test]
     fn test_search() {
         let mut mgr = BookmarkManager::in_memory();
-        mgr.add("users-active".into(), "SELECT * FROM users WHERE active = true".into(), None).unwrap();
-        mgr.add("orders-total".into(), "SELECT SUM(total) FROM orders".into(), None).unwrap();
+        mgr.add(
+            "users-active".into(),
+            "SELECT * FROM users WHERE active = true".into(),
+            None,
+        )
+        .unwrap();
+        mgr.add(
+            "orders-total".into(),
+            "SELECT SUM(total) FROM orders".into(),
+            None,
+        )
+        .unwrap();
 
         let results = mgr.search("users");
         assert_eq!(results.len(), 1);
@@ -295,9 +390,12 @@ mod tests {
     fn test_max_bookmarks() {
         let mut mgr = BookmarkManager::in_memory();
         for i in 0..MAX_BOOKMARKS {
-            mgr.add(format!("bm-{}", i), format!("SELECT {}", i), None).unwrap();
+            mgr.add(format!("bm-{}", i), format!("SELECT {}", i), None)
+                .unwrap();
         }
-        assert!(mgr.add("one-too-many".into(), "SELECT 999".into(), None).is_err());
+        assert!(mgr
+            .add("one-too-many".into(), "SELECT 999".into(), None)
+            .is_err());
     }
 
     #[test]
@@ -316,5 +414,118 @@ mod tests {
         assert_eq!(mgr.get_by_index(0), Some("SELECT 1".to_string()));
         assert_eq!(mgr.get_by_index(1), Some("SELECT 2".to_string()));
         assert_eq!(mgr.get_by_index(99), None);
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    fn temp_file(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qw-bm-{}-{}-{}",
+            name,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("bookmarks.json")
+    }
+
+    #[test]
+    fn corrupt_file_is_set_aside_not_overwritten() {
+        let path = temp_file("corrupt");
+        std::fs::write(&path, "{ not json").unwrap();
+
+        let (mut mgr, warning) = BookmarkManager::load_from(path.clone()).unwrap();
+        assert!(warning.unwrap().contains("corrupt-"));
+        assert_eq!(mgr.count(), 0);
+
+        mgr.add("a".into(), "SELECT 1".into(), None).unwrap();
+        let backups: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "{ not json"
+        );
+    }
+
+    #[test]
+    fn second_corrupt_file_does_not_replace_the_first_backup() {
+        let path = temp_file("twice");
+        std::fs::write(&path, "first bad").unwrap();
+        BookmarkManager::load_from(path.clone()).unwrap();
+        std::fs::write(&path, "second bad").unwrap();
+        BookmarkManager::load_from(path.clone()).unwrap();
+        let mut contents: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec!["first bad", "second bad"]);
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file_behind() {
+        let path = temp_file("tmp");
+        let (mut mgr, _) = BookmarkManager::load_from(path.clone()).unwrap();
+        mgr.add("a".into(), "SELECT 1".into(), None).unwrap();
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn failed_save_removes_its_temp_file() {
+        let path = temp_file("failsave");
+        // Renaming a file over a directory fails, after the temp file exists.
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_private(&path, "[]").is_err());
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn valid_file_loads_without_warning() {
+        let path = temp_file("valid");
+        let (mut mgr, _) = BookmarkManager::load_from(path.clone()).unwrap();
+        mgr.add("a".into(), "SELECT 1".into(), None).unwrap();
+        let (again, warning) = BookmarkManager::load_from(path).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(again.count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_is_private_even_if_it_existed_with_wider_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_file("mode");
+        std::fs::write(&path, "[]").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (mut mgr, _) = BookmarkManager::load_from(path.clone()).unwrap();
+        mgr.add("a".into(), "SELECT 1".into(), None).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn empty_hint_names_the_real_command() {
+        let lines = BookmarkManager::in_memory().format_list();
+        assert!(lines[0].contains(":bookmark <label>"));
     }
 }

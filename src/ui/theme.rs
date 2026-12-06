@@ -114,15 +114,33 @@ impl Theme {
 
         // Apply custom color overrides
         if let Some(ref colors) = config.colors {
-            if let Some(ref c) = colors.bg { theme.bg = parse_hex(c); }
-            if let Some(ref c) = colors.fg { theme.fg = parse_hex(c); }
-            if let Some(ref c) = colors.border { theme.border = parse_hex(c); }
-            if let Some(ref c) = colors.keyword { theme.sql_keyword = parse_hex(c); }
-            if let Some(ref c) = colors.string { theme.sql_string = parse_hex(c); }
-            if let Some(ref c) = colors.number { theme.sql_number = parse_hex(c); }
-            if let Some(ref c) = colors.success { theme.success = parse_hex(c); }
-            if let Some(ref c) = colors.error { theme.error = parse_hex(c); }
-            if let Some(ref c) = colors.warning { theme.warning = parse_hex(c); }
+            if let Some(ref c) = colors.bg {
+                theme.bg = parse_hex(c);
+            }
+            if let Some(ref c) = colors.fg {
+                theme.fg = parse_hex(c);
+            }
+            if let Some(ref c) = colors.border {
+                theme.border = parse_hex(c);
+            }
+            if let Some(ref c) = colors.keyword {
+                theme.sql_keyword = parse_hex(c);
+            }
+            if let Some(ref c) = colors.string {
+                theme.sql_string = parse_hex(c);
+            }
+            if let Some(ref c) = colors.number {
+                theme.sql_number = parse_hex(c);
+            }
+            if let Some(ref c) = colors.success {
+                theme.success = parse_hex(c);
+            }
+            if let Some(ref c) = colors.error {
+                theme.error = parse_hex(c);
+            }
+            if let Some(ref c) = colors.warning {
+                theme.warning = parse_hex(c);
+            }
         }
 
         theme
@@ -140,14 +158,14 @@ impl Theme {
             panel_bg: Color::Rgb(30, 30, 46),
             panel_header_bg: Color::Rgb(49, 50, 68),
             panel_header_fg: Color::Rgb(205, 214, 244),
-            sql_keyword: Color::Rgb(203, 166, 247),   // purple
-            sql_function: Color::Rgb(137, 180, 250),   // blue
-            sql_string: Color::Rgb(166, 227, 161),     // green
-            sql_number: Color::Rgb(250, 179, 135),     // peach
-            sql_operator: Color::Rgb(148, 226, 213),   // teal
-            sql_comment: Color::Rgb(108, 112, 134),    // overlay0
-            sql_type: Color::Rgb(249, 226, 175),       // yellow
-            sql_table: Color::Rgb(245, 194, 231),      // pink
+            sql_keyword: Color::Rgb(203, 166, 247),  // purple
+            sql_function: Color::Rgb(137, 180, 250), // blue
+            sql_string: Color::Rgb(166, 227, 161),   // green
+            sql_number: Color::Rgb(250, 179, 135),   // peach
+            sql_operator: Color::Rgb(148, 226, 213), // teal
+            sql_comment: Color::Rgb(108, 112, 134),  // overlay0
+            sql_type: Color::Rgb(249, 226, 175),     // yellow
+            sql_table: Color::Rgb(245, 194, 231),    // pink
             success: Color::Rgb(166, 227, 161),
             error: Color::Rgb(243, 139, 168),
             warning: Color::Rgb(249, 226, 175),
@@ -228,14 +246,14 @@ impl Theme {
             panel_bg: Color::Rgb(40, 42, 54),
             panel_header_bg: Color::Rgb(68, 71, 90),
             panel_header_fg: Color::Rgb(248, 248, 242),
-            sql_keyword: Color::Rgb(255, 121, 198),    // pink
-            sql_function: Color::Rgb(139, 233, 253),   // cyan
-            sql_string: Color::Rgb(241, 250, 140),     // yellow
-            sql_number: Color::Rgb(189, 147, 249),     // purple
-            sql_operator: Color::Rgb(255, 184, 108),   // orange
-            sql_comment: Color::Rgb(98, 114, 164),     // comment
-            sql_type: Color::Rgb(139, 233, 253),       // cyan
-            sql_table: Color::Rgb(80, 250, 123),       // green
+            sql_keyword: Color::Rgb(255, 121, 198),  // pink
+            sql_function: Color::Rgb(139, 233, 253), // cyan
+            sql_string: Color::Rgb(241, 250, 140),   // yellow
+            sql_number: Color::Rgb(189, 147, 249),   // purple
+            sql_operator: Color::Rgb(255, 184, 108), // orange
+            sql_comment: Color::Rgb(98, 114, 164),   // comment
+            sql_type: Color::Rgb(139, 233, 253),     // cyan
+            sql_table: Color::Rgb(80, 250, 123),     // green
             success: Color::Rgb(80, 250, 123),
             error: Color::Rgb(255, 85, 85),
             warning: Color::Rgb(255, 184, 108),
@@ -408,7 +426,9 @@ impl Theme {
     // --- Style helpers ---
 
     pub fn keyword_style(&self) -> Style {
-        Style::default().fg(self.sql_keyword).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(self.sql_keyword)
+            .add_modifier(Modifier::BOLD)
     }
 
     pub fn function_style(&self) -> Style {
@@ -424,7 +444,9 @@ impl Theme {
     }
 
     pub fn comment_style(&self) -> Style {
-        Style::default().fg(self.sql_comment).add_modifier(Modifier::ITALIC)
+        Style::default()
+            .fg(self.sql_comment)
+            .add_modifier(Modifier::ITALIC)
     }
 
     pub fn error_style(&self) -> Style {
@@ -445,7 +467,15 @@ impl Theme {
 
     /// Returns the list of available theme names.
     pub fn available_themes() -> Vec<&'static str> {
-        vec!["dark", "light", "dracula", "nord", "solarized-dark", "solarized-light", "monokai"]
+        vec![
+            "dark",
+            "light",
+            "dracula",
+            "nord",
+            "solarized-dark",
+            "solarized-light",
+            "monokai",
+        ]
     }
 }
 

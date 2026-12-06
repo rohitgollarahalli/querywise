@@ -1,6 +1,6 @@
-use anyhow::Result;
 use super::provider::AiProvider;
 use crate::db::SchemaInfo;
+use anyhow::Result;
 
 pub struct AiAgent {
     provider: AiProvider,
@@ -15,11 +15,7 @@ impl AiAgent {
         }
     }
 
-    pub async fn generate_sql(
-        &mut self,
-        question: &str,
-        schema: &SchemaInfo,
-    ) -> Result<String> {
+    pub async fn generate_sql(&mut self, question: &str, schema: &SchemaInfo) -> Result<String> {
         let system = format!(
             "You are an expert SQL query generator for {} databases.\n\n\
              SCHEMA:\n{}\n\n\

@@ -10,6 +10,8 @@ use std::io;
 
 use crate::ai::{AiAgent, AiProvider};
 use crate::config::AppConfig;
+use crate::db::bookmarks::BookmarkManager;
+use crate::db::explain::{explain_sql, parse_explain_output, validate_plan_input};
 use crate::db::{Database, HistoryEntry, QueryHistory, SchemaInfo};
 use crate::ui;
 
@@ -48,13 +50,14 @@ pub struct App {
     pub cursor_pos: usize,
     pub query_history: QueryHistory,
     pub saved_input: String,
+    pub bookmarks: BookmarkManager,
 }
 
 impl App {
     pub async fn new(conn_url: String, ai_provider: String) -> Result<Self> {
         let db = Database::connect(&conn_url).await?;
         let schema = db.introspect().await?;
-        let config = AppConfig::load().unwrap_or_default();
+        let (config, config_warning) = AppConfig::load_with_warning();
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
             .map(AiAgent::new);
@@ -62,6 +65,32 @@ impl App {
         let table_count = schema.tables.len();
         let query_history = QueryHistory::load();
         let history_count = query_history.len();
+
+        let (bookmarks, bookmark_warning) = match BookmarkManager::load() {
+            Ok(loaded) => loaded,
+            Err(e) => (
+                BookmarkManager::in_memory(),
+                Some(format!(
+                    "Bookmarks could not be loaded and will not be saved: {}",
+                    e
+                )),
+            ),
+        };
+        let mut chat_messages = vec![ChatMessage {
+            role: "info".to_string(),
+            content: format!(
+                "Connected! Found {} table{}. {} queries in history. Type a question or SQL.",
+                table_count,
+                if table_count == 1 { "" } else { "s" },
+                history_count,
+            ),
+        }];
+        for warning in [config_warning, bookmark_warning].into_iter().flatten() {
+            chat_messages.push(ChatMessage {
+                role: "error".to_string(),
+                content: warning,
+            });
+        }
 
         Ok(Self {
             db,
@@ -73,15 +102,7 @@ impl App {
             result_columns: Vec::new(),
             result_rows: Vec::new(),
             result_info: String::new(),
-            chat_messages: vec![ChatMessage {
-                role: "info".to_string(),
-                content: format!(
-                    "Connected! Found {} table{}. {} queries in history. Type a question or SQL.",
-                    table_count,
-                    if table_count == 1 { "" } else { "s" },
-                    history_count,
-                ),
-            }],
+            chat_messages,
             selected_table: 0,
             result_scroll: 0,
             schema_scroll: 0,
@@ -91,6 +112,7 @@ impl App {
             cursor_pos: 0,
             query_history,
             saved_input: String::new(),
+            bookmarks,
         })
     }
 
@@ -100,7 +122,10 @@ impl App {
         for row in &result.rows {
             println!("{}", row.join("\t"));
         }
-        println!("\n{} rows ({} ms)", result.row_count, result.execution_time_ms);
+        println!(
+            "\n{} rows ({} ms)",
+            result.row_count, result.execution_time_ms
+        );
         Ok(())
     }
 
@@ -132,6 +157,9 @@ impl App {
         match (code, modifiers) {
             (KeyCode::Char('q'), KeyModifiers::CONTROL) => return Ok(true),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
+            (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
+                self.show_bookmarks();
+            }
             (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
                 self.safe_mode = !self.safe_mode;
                 let mode = if self.safe_mode { "ON" } else { "OFF" };
@@ -189,18 +217,16 @@ impl App {
                         self.cursor_pos = self.query_input.len();
                     }
                 }
-                (KeyCode::Down, _) => {
-                    match self.query_history.navigate_forward() {
-                        Some(h) => {
-                            self.query_input = h.to_string();
-                            self.cursor_pos = self.query_input.len();
-                        }
-                        None => {
-                            self.query_input = self.saved_input.clone();
-                            self.cursor_pos = self.query_input.len();
-                        }
+                (KeyCode::Down, _) => match self.query_history.navigate_forward() {
+                    Some(h) => {
+                        self.query_input = h.to_string();
+                        self.cursor_pos = self.query_input.len();
                     }
-                }
+                    None => {
+                        self.query_input = self.saved_input.clone();
+                        self.cursor_pos = self.query_input.len();
+                    }
+                },
                 (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                     if self.query_history.is_navigating() {
                         self.query_history.reset_navigation();
@@ -241,10 +267,8 @@ impl App {
                 KeyCode::Up => {
                     self.selected_table = self.selected_table.saturating_sub(1);
                 }
-                KeyCode::Down => {
-                    if self.selected_table + 1 < self.schema.tables.len() {
-                        self.selected_table += 1;
-                    }
+                KeyCode::Down if self.selected_table + 1 < self.schema.tables.len() => {
+                    self.selected_table += 1;
                 }
                 _ => {}
             },
@@ -280,6 +304,28 @@ impl App {
         if input.starts_with(":explain ") || input.starts_with(":explain\t") {
             let target = input.trim_start_matches(":explain").trim();
             return self.handle_explain(target).await;
+        }
+
+        // Handle :plan, :bookmark, :bookmarks, :unbookmark and :run commands
+        if let Some(rest) = command_arg(&input, ":plan") {
+            return self.handle_plan(rest).await;
+        }
+        if let Some(rest) = command_arg(&input, ":bookmarks") {
+            let _ = rest;
+            self.show_bookmarks();
+            return Ok(());
+        }
+        if let Some(rest) = command_arg(&input, ":bookmark") {
+            self.handle_bookmark(rest);
+            return Ok(());
+        }
+        if let Some(rest) = command_arg(&input, ":unbookmark") {
+            self.handle_unbookmark(rest);
+            return Ok(());
+        }
+        if let Some(rest) = command_arg(&input, ":run") {
+            self.handle_run_bookmark(rest);
+            return Ok(());
         }
 
         self.chat_messages.push(ChatMessage {
@@ -321,9 +367,9 @@ impl App {
             self.generated_sql = sql.clone();
             self.chat_messages.push(ChatMessage {
                 role: "error".to_string(),
-                content: format!(
+                content:
                     "Blocked: destructive query while safe mode is ON. Toggle with Ctrl+S to allow."
-                ),
+                        .to_string(),
             });
             self.status = "Query blocked (safe mode)".to_string();
             return Ok(());
@@ -444,6 +490,117 @@ impl App {
         Ok(())
     }
 
+    fn info(&mut self, content: String) {
+        self.chat_messages.push(ChatMessage {
+            role: "info".to_string(),
+            content,
+        });
+    }
+
+    fn error(&mut self, content: String) {
+        self.chat_messages.push(ChatMessage {
+            role: "error".to_string(),
+            content,
+        });
+    }
+
+    /// `:plan [sql]` shows the database's execution plan. Plain EXPLAIN only,
+    /// never EXPLAIN ANALYZE, because ANALYZE would run the statement.
+    async fn handle_plan(&mut self, target: &str) -> Result<()> {
+        let sql = if target.is_empty() {
+            self.generated_sql.clone()
+        } else {
+            target.to_string()
+        };
+        if sql.is_empty() {
+            self.error("Nothing to plan. Provide SQL or run a query first.".to_string());
+            return Ok(());
+        }
+        // Applies to the saved query too, since `:plan` alone plans `generated_sql`.
+        let sql = match validate_plan_input(&sql) {
+            Ok(sql) => sql,
+            Err(msg) => {
+                self.error(msg);
+                return Ok(());
+            }
+        };
+        if self.safe_mode && self.is_destructive_sql(&sql) {
+            self.error(
+                "Blocked: destructive query while safe mode is ON. Toggle with Ctrl+S to allow."
+                    .to_string(),
+            );
+            return Ok(());
+        }
+        self.chat_messages.push(ChatMessage {
+            role: "user".to_string(),
+            content: format!(":plan {}", sql),
+        });
+
+        let explain = explain_sql(&sql, &self.db.db_type, false);
+        match self.db.execute_query(&explain).await {
+            Ok(result) => {
+                let plan =
+                    parse_explain_output(result.rows, result.columns, &sql, &self.db.db_type);
+                self.info(plan.formatted_lines().join("\n"));
+                self.status = "Plan ready".to_string();
+            }
+            Err(e) => {
+                self.error(format!("Plan error: {}", e));
+                self.status = "Plan failed".to_string();
+            }
+        }
+        Ok(())
+    }
+
+    fn show_bookmarks(&mut self) {
+        let mut lines = vec!["Bookmarks (:run <label or number> to load one)".to_string()];
+        lines.extend(self.bookmarks.format_list());
+        self.info(lines.join("\n"));
+    }
+
+    /// `:bookmark <label>` saves the last SQL (or the text being typed) under a label.
+    fn handle_bookmark(&mut self, label: &str) {
+        if label.is_empty() {
+            self.error("Usage: :bookmark <label>  (saves the last query)".to_string());
+            return;
+        }
+        if self.generated_sql.is_empty() {
+            self.error("Nothing to bookmark yet. Run a query first.".to_string());
+            return;
+        }
+        match self
+            .bookmarks
+            .add(label.to_string(), self.generated_sql.clone(), None)
+        {
+            Ok(()) => self.info(format!("Bookmarked as '{}'.", label)),
+            Err(e) => self.error(format!("Bookmark error: {}", e)),
+        }
+    }
+
+    fn handle_unbookmark(&mut self, label: &str) {
+        match self.bookmarks.remove(label) {
+            Ok(_) => self.info(format!("Removed bookmark '{}'.", label)),
+            Err(e) => self.error(format!("Bookmark error: {}", e)),
+        }
+    }
+
+    /// `:run <label|number>` loads a bookmarked query into the input box so it
+    /// can be edited and then run with Enter (safe mode still applies).
+    fn handle_run_bookmark(&mut self, key: &str) {
+        let found = match key.parse::<usize>() {
+            Ok(n) if n >= 1 => self.bookmarks.get_by_index(n - 1),
+            _ => self.bookmarks.get_and_use(key),
+        };
+        match found {
+            Some(query) => {
+                self.cursor_pos = query.len();
+                self.query_input = query;
+                self.status = "Bookmark loaded. Press Enter to run it.".to_string();
+            }
+            None => self.error(format!("No bookmark '{}'.", key)),
+        }
+    }
+
     async fn handle_explain(&mut self, target: &str) -> Result<()> {
         if target.is_empty() {
             // Explain the last generated SQL
@@ -530,18 +687,7 @@ impl App {
 
     /// Returns true if the SQL statement is destructive (modifies data or schema).
     fn is_destructive_sql(&self, sql: &str) -> bool {
-        let upper = sql.trim().to_uppercase();
-        upper.starts_with("INSERT")
-            || upper.starts_with("UPDATE")
-            || upper.starts_with("DELETE")
-            || upper.starts_with("DROP")
-            || upper.starts_with("ALTER")
-            || upper.starts_with("CREATE")
-            || upper.starts_with("TRUNCATE")
-            || upper.starts_with("REPLACE")
-            || upper.starts_with("MERGE")
-            || upper.starts_with("GRANT")
-            || upper.starts_with("REVOKE")
+        is_destructive(sql)
     }
 
     fn export_csv(&mut self) -> Result<()> {
@@ -597,5 +743,199 @@ impl App {
             Panel::Results => Panel::Schema,
             Panel::QueryInput => Panel::AiChat,
         };
+    }
+}
+
+/// Returns true if the statement is destructive, ignoring leading whitespace
+/// and comments so `-- note\nDROP TABLE t` is still caught.
+fn is_destructive(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, r)| r).trim_start();
+        } else {
+            break;
+        }
+    }
+    let upper = rest.to_uppercase();
+    [
+        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE", "MERGE",
+        "GRANT", "REVOKE",
+    ]
+    .iter()
+    .any(|kw| upper.starts_with(kw))
+}
+
+/// Returns the text after `name` if `input` is exactly that command or the
+/// command followed by whitespace and arguments.
+fn command_arg<'a>(input: &'a str, name: &str) -> Option<&'a str> {
+    let rest = input.strip_prefix(name)?;
+    if rest.is_empty() {
+        Some("")
+    } else if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_arg_matches_whole_command_only() {
+        assert_eq!(command_arg(":plan", ":plan"), Some(""));
+        assert_eq!(command_arg(":plan SELECT 1", ":plan"), Some("SELECT 1"));
+        assert_eq!(command_arg(":planet", ":plan"), None);
+        assert_eq!(command_arg(":bookmarks", ":bookmark"), None);
+        assert_eq!(command_arg("select 1", ":plan"), None);
+    }
+
+    async fn test_app() -> App {
+        let mut app = App::new("sqlite::memory:".to_string(), "none".to_string())
+            .await
+            .unwrap();
+        app.bookmarks = BookmarkManager::in_memory();
+        app.db
+            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        app
+    }
+
+    #[tokio::test]
+    async fn plan_command_prints_a_plan() {
+        let mut app = test_app().await;
+        app.query_input = ":plan SELECT * FROM t WHERE id = 1".to_string();
+        app.submit_query().await.unwrap();
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "info");
+        assert!(last.content.contains("EXPLAIN for:"), "{}", last.content);
+        assert!(last.content.contains("SEARCH"), "{}", last.content);
+    }
+
+    async fn table_exists(app: &App) -> bool {
+        app.db
+            .execute_query("SELECT name FROM sqlite_master WHERE name = 't'")
+            .await
+            .unwrap()
+            .row_count
+            == 1
+    }
+
+    #[tokio::test]
+    async fn plan_rejects_extra_statements() {
+        let mut app = test_app().await;
+        app.safe_mode = false; // prove the statement check, not safe mode, stops it
+        app.query_input = ":plan SELECT 1; DROP TABLE t".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.chat_messages.last().unwrap().role, "error");
+        assert!(table_exists(&app).await);
+    }
+
+    #[tokio::test]
+    async fn plan_without_argument_rechecks_the_saved_query() {
+        let mut app = test_app().await;
+        app.safe_mode = false;
+        app.generated_sql = "SELECT 1; DROP TABLE t".to_string();
+        app.query_input = ":plan".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.chat_messages.last().unwrap().role, "error");
+        assert!(table_exists(&app).await);
+    }
+
+    #[tokio::test]
+    async fn plan_cannot_smuggle_statements_past_comments_or_quotes() {
+        let mut app = test_app().await;
+        app.safe_mode = false;
+        for q in [
+            ":plan SELECT 1 -- it's\n; DROP TABLE t",
+            ":plan SELECT 1 /* ' */; DROP TABLE t",
+            ":plan SELECT [a'b]; DROP TABLE t",
+            ":plan -- x\nANALYZE SELECT 1",
+            ":plan /**/EXPLAIN SELECT 1",
+            ":plan PRAGMA foreign_keys = OFF",
+            ":plan WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+        ] {
+            app.query_input = q.to_string();
+            app.submit_query().await.unwrap();
+            assert_eq!(app.chat_messages.last().unwrap().role, "error", "{}", q);
+            assert!(table_exists(&app).await, "{}", q);
+        }
+        // The saved-query path goes through the same check.
+        app.generated_sql = "SELECT 1 -- it's\n; DROP TABLE t".to_string();
+        app.query_input = ":plan".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.chat_messages.last().unwrap().role, "error");
+        assert!(table_exists(&app).await);
+    }
+
+    #[test]
+    fn destructive_check_skips_leading_comments() {
+        let app_check = |sql: &str| is_destructive(sql);
+        assert!(app_check("-- hi\nDROP TABLE t"));
+        assert!(app_check("/* x */ delete from t"));
+        assert!(app_check("/* a */ -- b\n  UPDATE t SET a = 1"));
+        assert!(!app_check("-- DROP\nSELECT 1"));
+    }
+
+    #[tokio::test]
+    async fn plan_rejects_injected_analyze() {
+        let mut app = test_app().await;
+        for q in [":plan ANALYZE SELECT 1", ":plan EXPLAIN ANALYZE SELECT 1"] {
+            app.query_input = q.to_string();
+            app.submit_query().await.unwrap();
+            let last = app.chat_messages.last().unwrap();
+            assert_eq!(last.role, "error", "{}", q);
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_refuses_destructive_statements() {
+        let mut app = test_app().await;
+        app.query_input = ":plan DROP TABLE t".to_string();
+        app.submit_query().await.unwrap();
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        // The allow-list refuses it before safe mode even matters.
+        assert!(last.content.contains("only takes"), "{}", last.content);
+        assert!(table_exists(&app).await);
+    }
+
+    #[tokio::test]
+    async fn plan_without_query_reports_an_error() {
+        let mut app = test_app().await;
+        app.query_input = ":plan".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.chat_messages.last().unwrap().role, "error");
+    }
+
+    #[tokio::test]
+    async fn bookmark_save_list_and_load() {
+        let mut app = test_app().await;
+        app.generated_sql = "SELECT * FROM t".to_string();
+        app.query_input = ":bookmark all rows".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.bookmarks.count(), 1);
+
+        app.query_input = ":bookmarks".to_string();
+        app.submit_query().await.unwrap();
+        assert!(app
+            .chat_messages
+            .last()
+            .unwrap()
+            .content
+            .contains("all rows"));
+
+        app.query_input = ":run 1".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.query_input, "SELECT * FROM t");
+
+        app.query_input = ":unbookmark all rows".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.bookmarks.count(), 0);
     }
 }

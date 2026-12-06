@@ -2,7 +2,7 @@
 
 **Talk to your database in plain English. Get SQL back in milliseconds.**
 
-[![CI](https://github.com/rohitgs28/querywise/workflows/CI/badge.svg)](https://github.com/rohitgs28/querywise/actions)
+[![CI](https://github.com/rohitgollarahalli/querywise/workflows/CI/badge.svg)](https://github.com/rohitgollarahalli/querywise/actions)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built_with-Rust-dea584.svg)](https://www.rust-lang.org/)
 [![Built with Ratatui](https://img.shields.io/badge/Built_With_Ratatui-000?logo=ratatui&logoColor=fff)](https://ratatui.rs)
@@ -33,10 +33,9 @@ Every other terminal database client assumes you already know SQL. QueryWise doe
 | Natural language to SQL | ✅ | ❌ | ❌ | ❌ |
 | Self-healing queries | ✅ | ❌ | ❌ | ❌ |
 | AI query explanation | ✅ | ❌ | ❌ | ❌ |
-| Query plan visualization | ✅ | ❌ | ❌ | ❌ |
+| Query execution plan (`:plan`) | ✅ | ❌ | ❌ | ❌ |
 | Local LLM support (Ollama) | ✅ | ❌ | ❌ | ❌ |
 | Safe mode | ✅ | ❌ | ❌ | ❌ |
-| Color themes (7 built-in) | ✅ | ✅ | ❌ | ✅ |
 | Query bookmarks | ✅ | ❌ | ❌ | ❌ |
 | Multi-database | ✅ | ❌ | ✅ | ❌ |
 | SQL syntax highlighting | ✅ | ✅ | ✅ | ✅ |
@@ -51,30 +50,27 @@ Every other terminal database client assumes you already know SQL. QueryWise doe
 - **Natural language to SQL** via Anthropic Claude, OpenAI, or local Ollama models
 - **Self-healing queries**: auto-detects errors, rewrites SQL, retries
 - **`:explain` command**: plain-English breakdown of any SQL query
-- **`:plan` command**: visualize query execution plans as structured trees
+- **`:plan` command**: show the database's execution plan for a query (plain EXPLAIN, never ANALYZE)
 - **Conversational context**: follow-up questions reference previous results
 
 ### Database Support
 
 - PostgreSQL, MySQL, and SQLite via sqlx
 - Schema browser with table/column introspection and row counts
-- Connection pooling with health checks
+- Connection pooling via sqlx
 
 ### Terminal UI
 
 - Four-panel layout: Schema, AI Chat, SQL Preview, Results
 - SQL syntax highlighting (80+ keywords, 35+ functions, 20+ data types)
-- **7 built-in color themes**: dark, light, dracula, nord, monokai, solarized-dark, solarized-light
-- Custom themes via config.toml with hex color overrides
 - Persistent query history with up/down navigation
-- **Query bookmarks** - save and recall favorite queries with Ctrl+B
-- TTL-aware LRU query cache with atomic persistence
+- **Query bookmarks**: save the last query with `:bookmark <label>`, list with Ctrl+B or `:bookmarks`, load with `:run <label or number>`
 - CSV export with Ctrl+E
 - Safe mode blocks destructive queries
 
 ### Configurable
 
-- AI model selection via config.toml, environment variables, or `--model` CLI flag
+- Ollama model selection via `ollama_model` in config.toml, the `OLLAMA_MODEL` environment variable, or `--model` (config.toml wins if several are set; Anthropic and OpenAI use a fixed model)
 - Works fully offline with Ollama (codellama, mistral, deepseek-coder)
 - Keybinding-driven workflow designed for speed
 
@@ -82,7 +78,7 @@ Every other terminal database client assumes you already know SQL. QueryWise doe
 
 ```bash
 # From source
-git clone https://github.com/rohitgs28/querywise
+git clone https://github.com/rohitgollarahalli/querywise
 cd querywise
 cargo build --release
 
@@ -116,53 +112,34 @@ querywise -f ./data.db -e "SELECT count(*) FROM users"
 | `Up` / `Down` | Navigate query history |
 | `Tab` | Cycle panels: Schema → Chat → SQL Preview → Results |
 | `F1` `F2` `F3` `F4` | Jump directly to a panel |
-| `Ctrl+B` | Toggle query bookmarks |
+| `Ctrl+B` | List saved bookmarks |
 | `Ctrl+S` | Toggle safe mode |
 | `Ctrl+E` | Export results to CSV |
 | `Ctrl+L` | Clear chat and conversation context |
 | `Ctrl+Q` | Quit |
 | `:explain <query>` | Get AI explanation of SQL |
 | `:explain` | Explain the last generated query |
-| `:plan <query>` | Visualize query execution plan |
-| `:theme <name>` | Switch color theme |
+| `:plan <query>` | Show the query execution plan |
+| `:plan` | Show the plan for the last query |
+| `:bookmark <label>` | Save the last query as a bookmark |
+| `:bookmarks` | List bookmarks |
+| `:run <label or number>` | Load a bookmark into the input box |
+| `:unbookmark <label>` | Remove a bookmark |
 
-## Color Themes
+## Query Plan
 
-Switch themes with `:theme <name>` or set in config.toml:
-
-```toml
-[theme]
-name = "dracula"  # dark, light, dracula, nord, monokai, solarized-dark, solarized-light
-```
-
-Custom color overrides:
-
-```toml
-[theme]
-name = "dark"
-
-[theme.colors]
-keyword = "#ff79c6"
-string = "#f1fa8c"
-success = "#50fa7b"
-error = "#ff5555"
-```
-
-## Query Plan Visualization
+`:plan` runs the database's own `EXPLAIN` (`EXPLAIN QUERY PLAN` on SQLite) and shows the result.
+It never uses `ANALYZE`, so the query itself is not executed. To keep it that way, `:plan` only accepts a single `SELECT`, `WITH`, `VALUES` or `TABLE` query without comments, `[`, `#` or `$`, and refuses `EXPLAIN`, `ANALYZE` and `PRAGMA`. `WITH` queries that contain `DELETE`, `UPDATE`, `INSERT`, `REPLACE` or `MERGE`, and control characters (such as NUL), are refused too. Example on SQLite:
 
 ```
-> :plan SELECT u.*, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.id
+> :plan SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.id
 
-── Query Plan (PostgreSQL) ──
-
-  HashAggregate  (cost: 45.2)  rows: 100
-  ���─ Hash Left Join on orders  (cost: 35.5)  rows: 250
-     ├─ Seq Scan on users  (cost: 12.0)  rows: 100
-     └─ Hash  (cost: 15.0)  rows: 500
-        └─ Seq Scan on orders  (cost: 15.0)  rows: 500
-
-  Planning time:  0.234 ms
-  Execution time: 1.567 ms
+EXPLAIN for: SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.id
+────────────────────────────────────────────────────────────
+├─ SCAN u
+├─ BLOOM FILTER ON o (user_id=?)
+├─ SEARCH o USING AUTOMATIC COVERING INDEX (user_id=?) LEFT-JOIN
+────────────────────────────────────────────────────────────
 ```
 
 ## Configuration
@@ -178,10 +155,7 @@ anthropic_api_key = "sk-ant-..."
 # ollama_url = "http://localhost:11434"
 # ollama_model = "codellama"
 
-# default_ai_provider = "anthropic"  # or "openai" or "ollama"
-
-[theme]
-name = "dracula"
+# default_ai_provider = "anthropic"  # or "openai" or "ollama"; used when --ai-provider is not given
 ```
 
 Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
@@ -192,7 +166,7 @@ Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 User Input (natural language or SQL)
 │
 ├─ :explain ─────→ AI Agent ───→ Plain-English explanation
-├─ :plan ────────→ EXPLAIN ────→ Structured plan tree
+├─ :plan ────────→ EXPLAIN ────→ Execution plan
 │
 ├─ SQL detected ──→ Safe mode check ──→ Execute
 │
@@ -214,7 +188,7 @@ User Input (natural language or SQL)
 src/
 ├── main.rs              # CLI: -u, -f, -e, --ai-provider, --model
 ├── app.rs               # Event loop, input handling, query orchestration
-├── config/mod.rs        # TOML config with theme support
+├── config/mod.rs        # TOML config
 ├── ai/
 │   ├── agent.rs         # generate_sql(), fix_query(), explain_query()
 │   └── provider.rs      # Anthropic / OpenAI / Ollama with timeouts
@@ -222,12 +196,13 @@ src/
 │   ├── connection.rs    # Connect, execute, introspect (Postgres/MySQL/SQLite)
 │   ├── schema.rs        # SchemaInfo, TableInfo, ColumnInfo
 │   ├── history.rs       # Persistent query history (JSON, dedup, 1000 cap)
-│   ├── query_cache.rs   # TTL LRU cache with atomic save
-│   ├── query_plan.rs    # EXPLAIN parser and tree formatter
+│   ├── query_cache.rs   # TTL cache with atomic save (not used by the app yet)
+│   ├── explain.rs       # EXPLAIN SQL per dialect, used by :plan
+│   ├── query_plan.rs    # Alternative EXPLAIN parser (not used by the app yet)
 │   └── bookmarks.rs     # Query bookmarks with persistence
 └── ui/
     ├── renderer.rs      # 4-panel ratatui layout
-    ├── theme.rs         # 7 built-in themes + custom color overrides
+    ├── theme.rs         # Theme definitions (not wired into the renderer yet)
     └── components/
         └── sql_highlight.rs  # SQL tokenizer and syntax highlighting
 ```
