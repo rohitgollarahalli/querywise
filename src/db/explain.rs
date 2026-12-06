@@ -20,13 +20,13 @@ impl ExplainResult {
     pub fn formatted_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(format!("EXPLAIN for: {}", self.query));
-        lines.push("\u2500".repeat(60));
+        lines.push("\u{2500}".repeat(60));
 
         for line in &self.plan_text {
             lines.push(line.clone());
         }
 
-        lines.push("\u2500".repeat(60));
+        lines.push("\u{2500}".repeat(60));
 
         if let Some(cost) = self.total_cost {
             lines.push(format!("Estimated cost: {:.2}", cost));
@@ -120,7 +120,7 @@ pub fn parse_explain_output(
             // MySQL EXPLAIN returns tabular data; format as aligned columns
             if !columns.is_empty() {
                 plan_text.push(columns.join(" | "));
-                plan_text.push("\u2500".repeat(plan_text[0].len()));
+                plan_text.push("\u{2500}".repeat(plan_text[0].len()));
             }
             for row in &rows {
                 plan_text.push(row.join(" | "));
@@ -136,7 +136,7 @@ pub fn parse_explain_output(
                     String::new()
                 };
                 let detail = row.last().unwrap_or(&String::new()).clone();
-                plan_text.push(format!("{}\u251c\u2500 {}", indent, detail));
+                plan_text.push(format!("{}\u{251c}\u{2500} {}", indent, detail));
             }
         }
         _ => {
@@ -237,7 +237,8 @@ mod tests {
         ];
         let columns = vec!["QUERY PLAN".to_string()];
         let result = parse_explain_output(
-            rows, columns,
+            rows,
+            columns,
             "SELECT * FROM users WHERE active = true",
             "postgresql",
         );
@@ -252,12 +253,28 @@ mod tests {
     #[test]
     fn test_parse_sqlite_explain() {
         let rows = vec![
-            vec!["2".to_string(), "0".to_string(), "0".to_string(), "SCAN users".to_string()],
-            vec!["3".to_string(), "2".to_string(), "0".to_string(), "SEARCH orders USING INDEX idx_user_id (user_id=?)".to_string()],
+            vec![
+                "2".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                "SCAN users".to_string(),
+            ],
+            vec![
+                "3".to_string(),
+                "2".to_string(),
+                "0".to_string(),
+                "SEARCH orders USING INDEX idx_user_id (user_id=?)".to_string(),
+            ],
         ];
-        let columns = vec!["id".to_string(), "parent".to_string(), "notused".to_string(), "detail".to_string()];
+        let columns = vec![
+            "id".to_string(),
+            "parent".to_string(),
+            "notused".to_string(),
+            "detail".to_string(),
+        ];
         let result = parse_explain_output(
-            rows, columns,
+            rows,
+            columns,
             "SELECT * FROM users JOIN orders ON users.id = orders.user_id",
             "sqlite",
         );
@@ -269,10 +286,18 @@ mod tests {
 
     #[test]
     fn test_parse_mysql_explain() {
-        let columns = vec!["id".to_string(), "select_type".to_string(), "table".to_string(), "type".to_string()];
-        let rows = vec![
-            vec!["1".to_string(), "SIMPLE".to_string(), "users".to_string(), "ALL".to_string()],
+        let columns = vec![
+            "id".to_string(),
+            "select_type".to_string(),
+            "table".to_string(),
+            "type".to_string(),
         ];
+        let rows = vec![vec![
+            "1".to_string(),
+            "SIMPLE".to_string(),
+            "users".to_string(),
+            "ALL".to_string(),
+        ]];
         let result = parse_explain_output(rows, columns, "SELECT * FROM users", "mysql");
 
         // MySQL: header + separator + data rows

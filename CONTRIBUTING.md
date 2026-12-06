@@ -17,11 +17,11 @@ This guide will get you from zero to your first merged PR.
 
 ## Finding something to work on
 
-The best place to start is the [Issues](https://github.com/rohitgs28/querywise/issues) page.
+The best place to start is the [Issues](https://github.com/rohitgollarahalli/querywise/issues) page.
 
-**New to the project?** Look for issues labeled [`good first issue`](https://github.com/rohitgs28/querywise/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22). These are scoped, well-specified, and include pointers to the exact files you will need to change.
+**New to the project?** Look for issues labeled [`good first issue`](https://github.com/rohitgollarahalli/querywise/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22). These are scoped, well-specified, and include pointers to the exact files you will need to change.
 
-**Looking for something more challenging?** Issues labeled [`help wanted`](https://github.com/rohitgs28/querywise/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) are larger features where design input is welcome.
+**Looking for something more challenging?** Issues labeled [`help wanted`](https://github.com/rohitgollarahalli/querywise/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) are larger features where design input is welcome.
 
 **Have your own idea?** Open an issue first. Describe the problem you want to solve and how you plan to approach it. This avoids duplicated effort and gives the maintainer a chance to provide direction before you write code.
 
@@ -41,7 +41,7 @@ The best place to start is the [Issues](https://github.com/rohitgs28/querywise/i
 ### Clone and build
 
 ```bash
-git clone https://github.com/rohitgs28/querywise
+git clone https://github.com/rohitgollarahalli/querywise
 cd querywise
 cargo build
 ```
@@ -202,7 +202,7 @@ Keep the subject line under 72 characters. Use the body for details if needed.
 ## Getting help
 
 - **Open an issue** with your question. There are no stupid questions.
-- **Start a discussion** in the [Issues](https://github.com/rohitgs28/querywise/issues) tab if you want feedback on an approach before coding.
+- **Start a discussion** in the [Issues](https://github.com/rohitgollarahalli/querywise/issues) tab if you want feedback on an approach before coding.
 - **Read the code.** The codebase is under 2,000 lines of Rust. You can read the entire thing in an afternoon.
 
 ## License

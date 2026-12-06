@@ -1,15 +1,13 @@
-mod app;
-mod config;
-mod db;
-mod ui;
-mod ai;
-
 use anyhow::Result;
 use clap::Parser;
-use app::App;
+use querywise::app::App;
 
 #[derive(Parser)]
-#[command(name = "querywise", version, about = "AI-powered universal database TUI client")]
+#[command(
+    name = "querywise",
+    version,
+    about = "AI-powered universal database TUI client"
+)]
 struct Cli {
     /// Database connection URL (e.g., postgres://user:pass@localhost/db)
     #[arg(short, long)]

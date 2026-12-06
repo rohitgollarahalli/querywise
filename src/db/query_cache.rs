@@ -3,7 +3,6 @@
 /// Expired entries are purged on load AND before every write.
 /// Cache file never grows without bound.
 /// Atomic writes (temp -> rename) prevent corruption.
-
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -53,9 +52,15 @@ impl QueryCache {
             .unwrap_or_default();
         let before = entries.len();
         entries.retain(|_, v| !v.is_expired());
-        let mut cache = Self { entries, path, ttl_seconds };
+        let cache = Self {
+            entries,
+            path,
+            ttl_seconds,
+        };
         // persist cleaned file so next session starts fresh
-        if cache.entries.len() != before { let _ = cache.save(); }
+        if cache.entries.len() != before {
+            let _ = cache.save();
+        }
         cache
     }
 
@@ -72,21 +77,37 @@ impl QueryCache {
     }
 
     pub fn insert(
-        &mut self, sql: &str, columns: Vec<String>, rows: Vec<Vec<String>>,
-        row_count: usize, execution_time_ms: u64,
+        &mut self,
+        sql: &str,
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+        row_count: usize,
+        execution_time_ms: u64,
     ) -> Result<()> {
         // purge expired before adding
         self.entries.retain(|_, v| !v.is_expired());
         // evict oldest if at cap
         if self.entries.len() >= MAX_ENTRIES {
-            if let Some(k) = self.entries.iter().min_by_key(|(_, v)| v.cached_at).map(|(k, _)| k.clone()) {
+            if let Some(k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.cached_at)
+                .map(|(k, _)| k.clone())
+            {
                 self.entries.remove(&k);
             }
         }
-        self.entries.insert(Self::key(sql), CacheEntry {
-            columns, rows, row_count, execution_time_ms,
-            cached_at: Utc::now(), ttl_seconds: self.ttl_seconds,
-        });
+        self.entries.insert(
+            Self::key(sql),
+            CacheEntry {
+                columns,
+                rows,
+                row_count,
+                execution_time_ms,
+                cached_at: Utc::now(),
+                ttl_seconds: self.ttl_seconds,
+            },
+        );
         self.save()
     }
 
@@ -100,11 +121,18 @@ impl QueryCache {
         self.save()
     }
 
-    pub fn len(&self) -> usize { self.entries.len() }
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 
     fn key(sql: &str) -> String {
-        sql.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
+        sql.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase()
     }
 
     fn cache_path() -> PathBuf {
@@ -118,7 +146,9 @@ impl QueryCache {
         let dir = self.path.parent().unwrap_or(&self.path);
         std::fs::create_dir_all(dir)?;
         let tmp = self.path.with_extension("json.tmp");
-        let json = serde_json::to_string_pretty(&CacheFile { entries: self.entries.clone() })?;
+        let json = serde_json::to_string_pretty(&CacheFile {
+            entries: self.entries.clone(),
+        })?;
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -132,16 +162,31 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     fn mem(ttl: i64) -> QueryCache {
-        QueryCache { entries: HashMap::new(), path: PathBuf::from("/tmp/qw_test.json"), ttl_seconds: ttl }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qw-cache-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        QueryCache {
+            entries: HashMap::new(),
+            path: dir.join("cache.json"),
+            ttl_seconds: ttl,
+        }
     }
 
-    #[test] fn test_insert_and_get() {
+    #[test]
+    fn test_insert_and_get() {
         let mut c = mem(60);
-        c.insert("SELECT 1", vec!["c".into()], vec![vec!["1".into()]], 1, 5).unwrap();
+        c.insert("SELECT 1", vec!["c".into()], vec![vec!["1".into()]], 1, 5)
+            .unwrap();
         assert!(c.get("SELECT 1").is_some());
     }
 
-    #[test] fn test_expired_removed_on_get() {
+    #[test]
+    fn test_expired_removed_on_get() {
         let mut c = mem(0);
         c.insert("SELECT 1", vec![], vec![], 0, 0).unwrap();
         sleep(StdDuration::from_millis(10));
@@ -149,20 +194,23 @@ mod tests {
         assert!(c.is_empty());
     }
 
-    #[test] fn test_key_normalises_whitespace() {
+    #[test]
+    fn test_key_normalises_whitespace() {
         let mut c = mem(60);
         c.insert("SELECT  *  FROM t", vec![], vec![], 0, 0).unwrap();
         assert!(c.get("select * from t").is_some());
     }
 
-    #[test] fn test_clear() {
+    #[test]
+    fn test_clear() {
         let mut c = mem(60);
         c.insert("SELECT 1", vec![], vec![], 0, 0).unwrap();
         c.clear().unwrap();
         assert!(c.is_empty());
     }
 
-    #[test] fn test_invalidate() {
+    #[test]
+    fn test_invalidate() {
         let mut c = mem(60);
         c.insert("SELECT 1", vec![], vec![], 0, 0).unwrap();
         c.insert("SELECT 2", vec![], vec![], 0, 0).unwrap();

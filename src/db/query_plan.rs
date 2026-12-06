@@ -144,27 +144,19 @@ fn parse_postgres_plan(plan: &mut QueryPlan, raw: &str) {
         // Extract planning/execution time
         if trimmed.starts_with("Planning Time:") || trimmed.starts_with("Planning time:") {
             if let Some(time_str) = trimmed.split(':').nth(1) {
-                plan.planning_time = time_str
-                    .trim()
-                    .trim_end_matches(" ms")
-                    .parse()
-                    .ok();
+                plan.planning_time = time_str.trim().trim_end_matches(" ms").parse().ok();
             }
             continue;
         }
         if trimmed.starts_with("Execution Time:") || trimmed.starts_with("Execution time:") {
             if let Some(time_str) = trimmed.split(':').nth(1) {
-                plan.execution_time = time_str
-                    .trim()
-                    .trim_end_matches(" ms")
-                    .parse()
-                    .ok();
+                plan.execution_time = time_str.trim().trim_end_matches(" ms").parse().ok();
             }
             continue;
         }
 
         // Calculate indentation depth
-        let indent = line.len() - line.trim_start_matches(|c: char| c == ' ' || c == '-' || c == '>').len();
+        let indent = line.len() - line.trim_start_matches([' ', '-', '>']).len();
         let depth = indent / 6; // PostgreSQL uses 6-char indent levels
 
         // Extract operation name
@@ -209,8 +201,7 @@ fn parse_sqlite_plan(plan: &mut QueryPlan, raw: &str) {
         // SQLite format: |--SCAN table_name
         // or: `--SEARCH table_name USING INDEX idx
         let depth = line.matches("--").count();
-        let op_text = trimmed
-            .trim_start_matches(|c: char| c == '|' || c == '`' || c == '-' || c == ' ');
+        let op_text = trimmed.trim_start_matches(['|', '`', '-', ' ']);
 
         if op_text.is_empty() {
             continue;
@@ -223,14 +214,14 @@ fn parse_sqlite_plan(plan: &mut QueryPlan, raw: &str) {
         // Extract table name from common patterns
         if op_text.starts_with("SCAN") {
             node.operation = "SCAN".to_string();
-            node.target = op_text.strip_prefix("SCAN ").map(|s| {
-                s.split_whitespace().next().unwrap_or(s).to_string()
-            });
+            node.target = op_text
+                .strip_prefix("SCAN ")
+                .map(|s| s.split_whitespace().next().unwrap_or(s).to_string());
         } else if op_text.starts_with("SEARCH") {
             node.operation = "SEARCH".to_string();
-            node.target = op_text.strip_prefix("SEARCH ").map(|s| {
-                s.split_whitespace().next().unwrap_or(s).to_string()
-            });
+            node.target = op_text
+                .strip_prefix("SEARCH ")
+                .map(|s| s.split_whitespace().next().unwrap_or(s).to_string());
         }
 
         nodes.push((depth, node));
@@ -252,7 +243,7 @@ fn parse_mysql_plan(plan: &mut QueryPlan, raw: &str) {
     let mut nodes: Vec<(usize, PlanNode)> = Vec::new();
 
     for line in &lines {
-        let indent = line.len() - line.trim_start_matches(|c: char| c == ' ' || c == '-' || c == '>').len();
+        let indent = line.len() - line.trim_start_matches([' ', '-', '>']).len();
         let depth = indent / 4;
         let trimmed = line.trim().trim_start_matches("-> ");
 
@@ -298,17 +289,16 @@ fn build_tree(nodes: Vec<(usize, PlanNode)>) -> PlanNode {
         }
     }
 
-    stack.pop().map(|(_, n)| n).unwrap_or_else(|| PlanNode::new("Empty Plan".to_string()))
+    stack
+        .pop()
+        .map(|(_, n)| n)
+        .unwrap_or_else(|| PlanNode::new("Empty Plan".to_string()))
 }
 
 /// Extract the operation name from an EXPLAIN line.
 fn extract_operation(line: &str) -> String {
     // Operation name is everything before the first parenthesis or "on"
-    let ops = line
-        .split(|c: char| c == '(' || c == '[')
-        .next()
-        .unwrap_or(line)
-        .trim();
+    let ops = line.split(['(', '[']).next().unwrap_or(line).trim();
 
     // Remove "on table_name" suffix for cleaner operation name
     if let Some(idx) = ops.find(" on ") {
@@ -322,11 +312,7 @@ fn extract_operation(line: &str) -> String {
 fn extract_target(line: &str) -> Option<String> {
     if let Some(idx) = line.find(" on ") {
         let rest = &line[idx + 4..];
-        let target = rest
-            .split(|c: char| c == ' ' || c == '(')
-            .next()
-            .unwrap_or(rest)
-            .trim();
+        let target = rest.split([' ', '(']).next().unwrap_or(rest).trim();
         if !target.is_empty() {
             return Some(target.to_string());
         }
@@ -339,7 +325,7 @@ fn extract_cost(line: &str) -> Option<(f64, f64)> {
     if let Some(start) = line.find("cost=") {
         let rest = &line[start + 5..];
         let costs: Vec<&str> = rest
-            .split(|c: char| c == ' ' || c == ')')
+            .split([' ', ')'])
             .next()
             .unwrap_or("")
             .split("..")
@@ -368,7 +354,7 @@ fn extract_actual_time(line: &str) -> Option<(f64, f64)> {
     if let Some(start) = line.find("actual time=") {
         let rest = &line[start + 12..];
         let times: Vec<&str> = rest
-            .split(|c: char| c == ' ' || c == ')')
+            .split([' ', ')'])
             .next()
             .unwrap_or("")
             .split("..")

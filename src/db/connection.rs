@@ -1,7 +1,7 @@
+use super::schema::{ColumnInfo, SchemaInfo, TableInfo};
 use anyhow::Result;
-use sqlx::any::{AnyPool, AnyRow, AnyPoolOptions};
-use sqlx::Row;
-use super::schema::{SchemaInfo, TableInfo, ColumnInfo};
+use sqlx::any::{AnyPoolOptions, AnyRow};
+use sqlx::{AnyPool, Column, Row, ValueRef};
 
 /// Sanitizes a SQL identifier to prevent injection attacks.
 /// Rejects names containing double quotes, null bytes, or backslashes
@@ -16,7 +16,7 @@ fn sanitize_identifier(name: &str) -> Result<String> {
             name
         ));
     }
-    Ok(format!("\"{}\""  , name))
+    Ok(format!("\"{}\"", name))
 }
 
 pub struct Database {
@@ -39,8 +39,11 @@ impl Database {
         }
         .to_string();
 
+        // Every connection to an in-memory SQLite URL gets its own empty
+        // database, so a pool larger than one would not see its own tables.
+        let in_memory = db_type == "sqlite" && url.contains(":memory:");
         let pool = AnyPoolOptions::new()
-            .max_connections(5)
+            .max_connections(if in_memory { 1 } else { 5 })
             .acquire_timeout(std::time::Duration::from_secs(10))
             .connect(url)
             .await?;
@@ -79,9 +82,15 @@ impl Database {
                                     // Try common types
                                     row.try_get::<String, _>(i)
                                         .ok()
-                                        .or_else(|| row.try_get::<i64, _>(i).ok().map(|v| v.to_string()))
-                                        .or_else(|| row.try_get::<f64, _>(i).ok().map(|v| v.to_string()))
-                                        .or_else(|| row.try_get::<bool, _>(i).ok().map(|v| v.to_string()))
+                                        .or_else(|| {
+                                            row.try_get::<i64, _>(i).ok().map(|v| v.to_string())
+                                        })
+                                        .or_else(|| {
+                                            row.try_get::<f64, _>(i).ok().map(|v| v.to_string())
+                                        })
+                                        .or_else(|| {
+                                            row.try_get::<bool, _>(i).ok().map(|v| v.to_string())
+                                        })
                                         .or_else(|| Some("<binary>".to_string()))
                                 }
                             })
@@ -127,10 +136,11 @@ impl Database {
             let table_name: String = row.try_get("table_name")?;
             let columns = self.get_postgres_columns(&table_name).await?;
 
-            let count_row: AnyRow = let safe_name = sanitize_identifier(&table_name)?;
-            sqlx::query(&format!("SELECT COUNT(*)::text as cnt FROM {}", safe_name))
-            .fetch_one(&self.pool)
-            .await?;
+            let safe_name = sanitize_identifier(&table_name)?;
+            let count_row: AnyRow =
+                sqlx::query(&format!("SELECT COUNT(*)::text as cnt FROM {}", safe_name))
+                    .fetch_one(&self.pool)
+                    .await?;
             let count: String = count_row.try_get("cnt")?;
 
             tables.push(TableInfo {
@@ -165,14 +175,8 @@ impl Database {
             .map(|r| ColumnInfo {
                 name: r.try_get("column_name").unwrap_or_default(),
                 data_type: r.try_get("data_type").unwrap_or_default(),
-                is_nullable: r
-                    .try_get::<String, _>("is_nullable")
-                    .unwrap_or_default()
-                    == "YES",
-                is_primary_key: r
-                    .try_get::<String, _>("is_pk")
-                    .unwrap_or_default()
-                    == "YES",
+                is_nullable: r.try_get::<String, _>("is_nullable").unwrap_or_default() == "YES",
+                is_primary_key: r.try_get::<String, _>("is_pk").unwrap_or_default() == "YES",
             })
             .collect())
     }
@@ -205,19 +209,17 @@ impl Database {
                 .map(|r| ColumnInfo {
                     name: r.try_get("column_name").unwrap_or_default(),
                     data_type: r.try_get("data_type").unwrap_or_default(),
-                    is_nullable: r
-                        .try_get::<String, _>("is_nullable")
-                        .unwrap_or_default()
-                        == "YES",
-                    is_primary_key: r
-                        .try_get::<String, _>("column_key")
-                        .unwrap_or_default()
+                    is_nullable: r.try_get::<String, _>("is_nullable").unwrap_or_default() == "YES",
+                    is_primary_key: r.try_get::<String, _>("column_key").unwrap_or_default()
                         == "PRI",
                 })
                 .collect();
 
-            let count_row: AnyRow = let safe_name = sanitize_identifier(&table_name)?;
-            sqlx::query(&format!("SELECT CAST(COUNT(*) AS CHAR) as cnt FROM {}", safe_name))
+            let safe_name = sanitize_identifier(&table_name)?;
+            let count_row: AnyRow = sqlx::query(&format!(
+                "SELECT CAST(COUNT(*) AS CHAR) as cnt FROM {}",
+                safe_name
+            ))
             .fetch_one(&self.pool)
             .await?;
             let count: String = count_row.try_get("cnt")?;
@@ -244,13 +246,11 @@ impl Database {
         for row in &table_rows {
             let table_name: String = row.try_get("name")?;
 
-            let col_rows: Vec<AnyRow> =
-                let safe_name = sanitize_identifier(&table_name)?;
+            let safe_name = sanitize_identifier(&table_name)?;
 
-            let col_rows: Vec<AnyRow> =
-                sqlx::query(&format!("PRAGMA table_info({})", safe_name))
-                    .fetch_all(&self.pool)
-                    .await?;
+            let col_rows: Vec<AnyRow> = sqlx::query(&format!("PRAGMA table_info({})", safe_name))
+                .fetch_all(&self.pool)
+                .await?;
 
             let columns: Vec<ColumnInfo> = col_rows
                 .iter()
@@ -284,7 +284,8 @@ pub struct QueryResult {
     pub rows: Vec<Vec<String>>,
     pub row_count: usize,
     pub execution_time_ms: u64,
-}\n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

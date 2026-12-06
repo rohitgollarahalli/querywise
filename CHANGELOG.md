@@ -14,11 +14,11 @@ rewritten and retried automatically.
 
 - Natural-language to SQL via Anthropic Claude, OpenAI, or local Ollama models.
 - Self-healing queries: detect errors, rewrite SQL, retry.
-- `:explain` (plain-English breakdown) and `:plan` (execution-plan tree) commands.
+- `:explain` (plain-English breakdown) and `:plan` (execution plan) commands.
 - PostgreSQL, MySQL, and SQLite support via sqlx, with schema introspection.
-- Four-panel ratatui TUI with SQL syntax highlighting and 7 built-in themes.
-- Persistent query history, query bookmarks, and a TTL-aware LRU query cache.
+- Four-panel ratatui TUI with SQL syntax highlighting.
+- Persistent query history, query bookmarks (`:bookmark`, `:bookmarks`, `:run`), and a TTL-aware LRU query cache.
 - CSV export and a safe mode that blocks destructive queries.
 - Fully offline operation with Ollama.
 
-[0.1.0]: https://github.com/rohitgs28/querywise/releases/tag/v0.1.0
+[0.1.0]: https://github.com/rohitgollarahalli/querywise/releases/tag/v0.1.0

@@ -37,10 +37,8 @@ impl ConnectionManager {
     pub fn load() -> Result<Self> {
         let path = Self::storage_path()?;
         let connections = if path.exists() {
-            let data = std::fs::read_to_string(&path)
-                .context("reading connections file")?;
-            serde_json::from_str(&data)
-                .context("parsing connections file")?
+            let data = std::fs::read_to_string(&path).context("reading connections file")?;
+            serde_json::from_str(&data).context("parsing connections file")?
         } else {
             BTreeMap::new()
         };
@@ -50,7 +48,9 @@ impl ConnectionManager {
     /// Save a new connection or update an existing one.
     pub fn save(&mut self, name: &str, url: &str) -> Result<()> {
         let db_type = Self::infer_db_type(url);
-        let entry = self.connections.entry(name.to_string())
+        let entry = self
+            .connections
+            .entry(name.to_string())
             .or_insert_with(|| SavedConnection {
                 name: name.to_string(),
                 url: url.to_string(),
@@ -96,14 +96,15 @@ impl ConnectionManager {
     /// List connections sorted by most recently used.
     pub fn list_recent(&self) -> Vec<&SavedConnection> {
         let mut conns: Vec<_> = self.connections.values().collect();
-        conns.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        conns.sort_by_key(|a| std::cmp::Reverse(a.last_used));
         conns
     }
 
     /// Search connections by name prefix (for autocomplete).
     pub fn search(&self, prefix: &str) -> Vec<&SavedConnection> {
         let lower = prefix.to_lowercase();
-        self.connections.values()
+        self.connections
+            .values()
             .filter(|c| c.name.to_lowercase().starts_with(&lower))
             .collect()
     }
@@ -132,13 +133,11 @@ impl ConnectionManager {
 
     /// Write connections to disk atomically (write to temp, then rename).
     fn persist(&self) -> Result<()> {
-        let data = serde_json::to_string_pretty(&self.connections)
-            .context("serializing connections")?;
+        let data =
+            serde_json::to_string_pretty(&self.connections).context("serializing connections")?;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &data)
-            .context("writing temp connections file")?;
-        std::fs::rename(&tmp, &self.path)
-            .context("renaming connections file")?;
+        std::fs::write(&tmp, &data).context("writing temp connections file")?;
+        std::fs::rename(&tmp, &self.path).context("renaming connections file")?;
         Ok(())
     }
 }
@@ -149,7 +148,13 @@ mod tests {
     use std::env;
 
     fn test_manager() -> ConnectionManager {
-        let dir = env::temp_dir().join(format!("qw-test-{}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = env::temp_dir().join(format!(
+            "qw-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         ConnectionManager {
             connections: BTreeMap::new(),
@@ -169,11 +174,23 @@ mod tests {
 
     #[test]
     fn test_infer_db_types() {
-        assert_eq!(ConnectionManager::infer_db_type("postgres://host/db"), "PostgreSQL");
-        assert_eq!(ConnectionManager::infer_db_type("postgresql://host/db"), "PostgreSQL");
+        assert_eq!(
+            ConnectionManager::infer_db_type("postgres://host/db"),
+            "PostgreSQL"
+        );
+        assert_eq!(
+            ConnectionManager::infer_db_type("postgresql://host/db"),
+            "PostgreSQL"
+        );
         assert_eq!(ConnectionManager::infer_db_type("mysql://host/db"), "MySQL");
-        assert_eq!(ConnectionManager::infer_db_type("sqlite:./data.db"), "SQLite");
-        assert_eq!(ConnectionManager::infer_db_type("unknown://host"), "Unknown");
+        assert_eq!(
+            ConnectionManager::infer_db_type("sqlite:./data.db"),
+            "SQLite"
+        );
+        assert_eq!(
+            ConnectionManager::infer_db_type("unknown://host"),
+            "Unknown"
+        );
     }
 
     #[test]
@@ -218,7 +235,10 @@ mod tests {
 
         // Save
         {
-            let mut mgr = ConnectionManager { connections: BTreeMap::new(), path: path.clone() };
+            let mut mgr = ConnectionManager {
+                connections: BTreeMap::new(),
+                path: path.clone(),
+            };
             mgr.save("test", "postgres://host/db").unwrap();
         }
 

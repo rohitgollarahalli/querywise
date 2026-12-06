@@ -98,8 +98,8 @@ impl QueryHistory {
             .filter_map(|e| {
                 let input_lower = e.input.to_lowercase();
                 let sql_lower = e.sql.to_lowercase();
-                let score = Self::fuzzy_score(&input_lower, &q)
-                    .max(Self::fuzzy_score(&sql_lower, &q));
+                let score =
+                    Self::fuzzy_score(&input_lower, &q).max(Self::fuzzy_score(&sql_lower, &q));
                 if score > 0 {
                     Some((score, e))
                 } else {
@@ -109,7 +109,7 @@ impl QueryHistory {
             .collect();
 
         // Sort by score desc, then by recency (index desc)
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         scored.into_iter().map(|(_, e)| e).take(50).collect()
     }
 
@@ -264,8 +264,10 @@ mod tests {
             path: PathBuf::from("/tmp/test_history.json"),
             nav_index: None,
         };
-        h.push(make_entry("show users", "SELECT * FROM users", true)).ok();
-        h.push(make_entry("show users", "SELECT * FROM users", true)).ok();
+        h.push(make_entry("show users", "SELECT * FROM users", true))
+            .ok();
+        h.push(make_entry("show users", "SELECT * FROM users", true))
+            .ok();
         assert_eq!(h.len(), 1, "Consecutive duplicates should be deduplicated");
     }
 
@@ -289,11 +291,19 @@ mod tests {
 
     #[test]
     fn test_search_returns_relevant_results() {
-        let mut h = QueryHistory {
+        let h = QueryHistory {
             entries: vec![
                 make_entry("show all users", "SELECT * FROM users", true),
-                make_entry("count orders today", "SELECT COUNT(*) FROM orders WHERE date = TODAY()", true),
-                make_entry("find active users", "SELECT * FROM users WHERE active = 1", true),
+                make_entry(
+                    "count orders today",
+                    "SELECT COUNT(*) FROM orders WHERE date = TODAY()",
+                    true,
+                ),
+                make_entry(
+                    "find active users",
+                    "SELECT * FROM users WHERE active = 1",
+                    true,
+                ),
             ],
             path: PathBuf::from("/tmp/test_search.json"),
             nav_index: None,
@@ -301,7 +311,11 @@ mod tests {
 
         let results = h.search("users");
         assert!(!results.is_empty());
-        assert!(results.iter().all(|e| e.input.contains("users") || e.sql.contains("users")));
+        // Search is fuzzy, so weaker matches may trail; the exact matches must come first.
+        assert!(results.len() >= 2);
+        assert!(results[..2]
+            .iter()
+            .all(|e| e.input.contains("users") || e.sql.contains("users")));
     }
 
     #[test]

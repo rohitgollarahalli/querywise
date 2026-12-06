@@ -95,10 +95,7 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
                     items.push(ListItem::new(Line::from(vec![
                         Span::styled("   ", Style::default()),
                         Span::styled(&col.name, Style::default().fg(Color::Gray)),
-                        Span::styled(
-                            format!(" {}{}", col.data_type, pk),
-                            Style::default().fg(tc),
-                        ),
+                        Span::styled(format!(" {}{}", col.data_type, pk), Style::default().fg(tc)),
                     ])));
                 }
             }
@@ -148,14 +145,22 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
                     format!(" ERR: {}", m.content),
                     Style::default().fg(Color::Red),
                 )),
-                "info" => Line::from(Span::styled(
-                    format!(" \u{2139} {}", m.content),
-                    Style::default().fg(Color::Yellow),
-                )),
-                _ => Line::from(Span::styled(
-                    format!(" {}", m.content),
-                    Style::default(),
-                )),
+                "info" => {
+                    // Info messages (plans, bookmark lists, explanations) can span
+                    // several lines; a single Line would not break on '\n'.
+                    let style = Style::default().fg(Color::Yellow);
+                    let lines: Vec<Line> = m
+                        .content
+                        .lines()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let prefix = if i == 0 { " \u{2139} " } else { "   " };
+                            Line::from(Span::styled(format!("{}{}", prefix, l), style))
+                        })
+                        .collect();
+                    return ListItem::new(Text::from(lines));
+                }
+                _ => Line::from(Span::styled(format!(" {}", m.content), Style::default())),
             };
             ListItem::new(line)
         })
@@ -318,18 +323,12 @@ fn render_results_panel(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let safe = if app.safe_mode {
-        Span::styled(
-            " SAFE ",
-            Style::default().fg(Color::Black).bg(Color::Green),
-        )
+        Span::styled(" SAFE ", Style::default().fg(Color::Black).bg(Color::Green))
     } else {
-        Span::styled(
-            " UNSAFE ",
-            Style::default().fg(Color::Black).bg(Color::Red),
-        )
+        Span::styled(" UNSAFE ", Style::default().fg(Color::Black).bg(Color::Red))
     };
 
-    let hist = if app.query_history.len() > 0 {
+    let hist = if !app.query_history.is_empty() {
         Span::styled(
             format!(" {} queries ", app.query_history.len()),
             Style::default().fg(Color::DarkGray),

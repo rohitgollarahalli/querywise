@@ -64,8 +64,7 @@ impl BookmarkManager {
             .context("Could not find config directory")?
             .join("querywise");
 
-        std::fs::create_dir_all(&config_dir)
-            .context("Could not create config directory")?;
+        std::fs::create_dir_all(&config_dir).context("Could not create config directory")?;
 
         let file_path = config_dir.join("bookmarks.json");
         let mut manager = Self {
@@ -75,8 +74,8 @@ impl BookmarkManager {
 
         // Load existing bookmarks
         if file_path.exists() {
-            let data = std::fs::read_to_string(&file_path)
-                .context("Could not read bookmarks file")?;
+            let data =
+                std::fs::read_to_string(&file_path).context("Could not read bookmarks file")?;
             if let Ok(saved) = serde_json::from_str::<Vec<Bookmark>>(&data) {
                 manager.bookmarks = saved;
             }
@@ -96,7 +95,10 @@ impl BookmarkManager {
     /// Add a new bookmark. Returns an error if the label already exists.
     pub fn add(&mut self, label: String, query: String, database: Option<String>) -> Result<()> {
         if self.bookmarks.len() >= MAX_BOOKMARKS {
-            anyhow::bail!("Maximum of {} bookmarks reached. Remove some first.", MAX_BOOKMARKS);
+            anyhow::bail!(
+                "Maximum of {} bookmarks reached. Remove some first.",
+                MAX_BOOKMARKS
+            );
         }
 
         if self.bookmarks.iter().any(|b| b.label == label) {
@@ -111,7 +113,10 @@ impl BookmarkManager {
 
     /// Remove a bookmark by label.
     pub fn remove(&mut self, label: &str) -> Result<Bookmark> {
-        let idx = self.bookmarks.iter().position(|b| b.label == label)
+        let idx = self
+            .bookmarks
+            .iter()
+            .position(|b| b.label == label)
             .context(format!("No bookmark with label '{}'", label))?;
 
         let removed = self.bookmarks.remove(idx);
@@ -151,7 +156,8 @@ impl BookmarkManager {
     /// Search bookmarks by label or query content.
     pub fn search(&self, query: &str) -> Vec<&Bookmark> {
         let query_lower = query.to_lowercase();
-        self.bookmarks.iter()
+        self.bookmarks
+            .iter()
             .filter(|b| {
                 b.label.to_lowercase().contains(&query_lower)
                     || b.query.to_lowercase().contains(&query_lower)
@@ -162,7 +168,7 @@ impl BookmarkManager {
     /// Get bookmarks sorted by most frequently used.
     pub fn most_used(&self, limit: usize) -> Vec<&Bookmark> {
         let mut sorted: Vec<&Bookmark> = self.bookmarks.iter().collect();
-        sorted.sort_by(|a, b| b.use_count.cmp(&a.use_count));
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.use_count));
         sorted.truncate(limit);
         sorted
     }
@@ -180,8 +186,8 @@ impl BookmarkManager {
 
         let mut lines = Vec::new();
         for (i, b) in self.bookmarks.iter().enumerate() {
-            let truncated_query = if b.query.len() > 60 {
-                format!("{}...", &b.query[..57])
+            let truncated_query = if b.query.chars().count() > 60 {
+                format!("{}...", b.query.chars().take(57).collect::<String>())
             } else {
                 b.query.clone()
             };
@@ -201,8 +207,7 @@ impl BookmarkManager {
         if let Some(ref path) = self.file_path {
             let data = serde_json::to_string_pretty(&self.bookmarks)
                 .context("Could not serialize bookmarks")?;
-            std::fs::write(path, data)
-                .context("Could not write bookmarks file")?;
+            std::fs::write(path, data).context("Could not write bookmarks file")?;
         }
         Ok(())
     }
@@ -221,7 +226,12 @@ mod tests {
     #[test]
     fn test_add_and_list() {
         let mut mgr = BookmarkManager::in_memory();
-        mgr.add("active-users".into(), "SELECT * FROM users WHERE active = true".into(), None).unwrap();
+        mgr.add(
+            "active-users".into(),
+            "SELECT * FROM users WHERE active = true".into(),
+            None,
+        )
+        .unwrap();
         assert_eq!(mgr.count(), 1);
         assert_eq!(mgr.list()[0].label, "active-users");
     }
@@ -236,7 +246,8 @@ mod tests {
     #[test]
     fn test_remove() {
         let mut mgr = BookmarkManager::in_memory();
-        mgr.add("to-remove".into(), "SELECT 1".into(), None).unwrap();
+        mgr.add("to-remove".into(), "SELECT 1".into(), None)
+            .unwrap();
         let removed = mgr.remove("to-remove").unwrap();
         assert_eq!(removed.label, "to-remove");
         assert_eq!(mgr.count(), 0);
@@ -264,8 +275,18 @@ mod tests {
     #[test]
     fn test_search() {
         let mut mgr = BookmarkManager::in_memory();
-        mgr.add("users-active".into(), "SELECT * FROM users WHERE active = true".into(), None).unwrap();
-        mgr.add("orders-total".into(), "SELECT SUM(total) FROM orders".into(), None).unwrap();
+        mgr.add(
+            "users-active".into(),
+            "SELECT * FROM users WHERE active = true".into(),
+            None,
+        )
+        .unwrap();
+        mgr.add(
+            "orders-total".into(),
+            "SELECT SUM(total) FROM orders".into(),
+            None,
+        )
+        .unwrap();
 
         let results = mgr.search("users");
         assert_eq!(results.len(), 1);
@@ -295,9 +316,12 @@ mod tests {
     fn test_max_bookmarks() {
         let mut mgr = BookmarkManager::in_memory();
         for i in 0..MAX_BOOKMARKS {
-            mgr.add(format!("bm-{}", i), format!("SELECT {}", i), None).unwrap();
+            mgr.add(format!("bm-{}", i), format!("SELECT {}", i), None)
+                .unwrap();
         }
-        assert!(mgr.add("one-too-many".into(), "SELECT 999".into(), None).is_err());
+        assert!(mgr
+            .add("one-too-many".into(), "SELECT 999".into(), None)
+            .is_err());
     }
 
     #[test]
