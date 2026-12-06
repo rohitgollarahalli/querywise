@@ -90,9 +90,22 @@ impl BookmarkManager {
             match serde_json::from_str::<Vec<Bookmark>>(&data) {
                 Ok(saved) => manager.bookmarks = saved,
                 Err(e) => {
-                    let mut backup = file_path.clone().into_os_string();
-                    backup.push(format!(".corrupt-{}", Utc::now().format("%Y%m%d%H%M%S")));
-                    let backup = PathBuf::from(backup);
+                    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+                    // Never reuse a name: a second corrupt file in the same
+                    // second must not replace the first backup.
+                    let mut backup = PathBuf::new();
+                    for n in 0u32.. {
+                        let mut name = file_path.clone().into_os_string();
+                        name.push(if n == 0 {
+                            format!(".corrupt-{}", stamp)
+                        } else {
+                            format!(".corrupt-{}-{}", stamp, n)
+                        });
+                        backup = PathBuf::from(name);
+                        if !backup.exists() {
+                            break;
+                        }
+                    }
                     std::fs::rename(&file_path, &backup)
                         .context("Could not set aside the corrupt bookmarks file")?;
                     warning = Some(format!(
@@ -238,10 +251,14 @@ impl BookmarkManager {
     }
 }
 
-/// Write `data` to `path`, readable only by the current user on Unix since
-/// saved queries can contain secrets.
+/// Write `data` to `path` atomically (temp file, then rename), readable only
+/// by the current user on Unix since saved queries can contain secrets.
 fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -249,14 +266,18 @@ fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    let mut file = options.open(&tmp)?;
     #[cfg(unix)]
     {
-        // `mode` only applies when the file is created; tighten older files too.
+        // `mode` only applies when the file is created; a leftover temp file
+        // from a crash could be wider.
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(data.as_bytes())
+    file.write_all(data.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }
 
 impl Default for BookmarkManager {
@@ -426,6 +447,32 @@ mod persistence_tests {
             std::fs::read_to_string(backups[0].path()).unwrap(),
             "{ not json"
         );
+    }
+
+    #[test]
+    fn second_corrupt_file_does_not_replace_the_first_backup() {
+        let path = temp_file("twice");
+        std::fs::write(&path, "first bad").unwrap();
+        BookmarkManager::load_from(path.clone()).unwrap();
+        std::fs::write(&path, "second bad").unwrap();
+        BookmarkManager::load_from(path.clone()).unwrap();
+        let mut contents: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec!["first bad", "second bad"]);
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file_behind() {
+        let path = temp_file("tmp");
+        let (mut mgr, _) = BookmarkManager::load_from(path.clone()).unwrap();
+        mgr.add("a".into(), "SELECT 1".into(), None).unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+        assert!(!path.parent().unwrap().join("bookmarks.json.tmp").exists());
     }
 
     #[test]

@@ -57,7 +57,7 @@ impl App {
     pub async fn new(conn_url: String, ai_provider: String) -> Result<Self> {
         let db = Database::connect(&conn_url).await?;
         let schema = db.introspect().await?;
-        let config = AppConfig::load().unwrap_or_default();
+        let (config, config_warning) = AppConfig::load_with_warning();
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
             .map(AiAgent::new);
@@ -85,7 +85,7 @@ impl App {
                 history_count,
             ),
         }];
-        if let Some(warning) = bookmark_warning {
+        for warning in [config_warning, bookmark_warning].into_iter().flatten() {
             chat_messages.push(ChatMessage {
                 role: "error".to_string(),
                 content: warning,
@@ -687,18 +687,7 @@ impl App {
 
     /// Returns true if the SQL statement is destructive (modifies data or schema).
     fn is_destructive_sql(&self, sql: &str) -> bool {
-        let upper = sql.trim().to_uppercase();
-        upper.starts_with("INSERT")
-            || upper.starts_with("UPDATE")
-            || upper.starts_with("DELETE")
-            || upper.starts_with("DROP")
-            || upper.starts_with("ALTER")
-            || upper.starts_with("CREATE")
-            || upper.starts_with("TRUNCATE")
-            || upper.starts_with("REPLACE")
-            || upper.starts_with("MERGE")
-            || upper.starts_with("GRANT")
-            || upper.starts_with("REVOKE")
+        is_destructive(sql)
     }
 
     fn export_csv(&mut self) -> Result<()> {
@@ -755,6 +744,28 @@ impl App {
             Panel::QueryInput => Panel::AiChat,
         };
     }
+}
+
+/// Returns true if the statement is destructive, ignoring leading whitespace
+/// and comments so `-- note\nDROP TABLE t` is still caught.
+fn is_destructive(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, r)| r).trim_start();
+        } else {
+            break;
+        }
+    }
+    let upper = rest.to_uppercase();
+    [
+        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE", "MERGE",
+        "GRANT", "REVOKE",
+    ]
+    .iter()
+    .any(|kw| upper.starts_with(kw))
 }
 
 /// Returns the text after `name` if `input` is exactly that command or the
@@ -837,6 +848,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_cannot_smuggle_statements_past_comments_or_quotes() {
+        let mut app = test_app().await;
+        app.safe_mode = false;
+        for q in [
+            ":plan SELECT 1 -- it's\n; DROP TABLE t",
+            ":plan SELECT 1 /* ' */; DROP TABLE t",
+            ":plan SELECT [a'b]; DROP TABLE t",
+            ":plan -- x\nANALYZE SELECT 1",
+            ":plan /**/EXPLAIN SELECT 1",
+            ":plan PRAGMA foreign_keys = OFF",
+            ":plan WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+        ] {
+            app.query_input = q.to_string();
+            app.submit_query().await.unwrap();
+            assert_eq!(app.chat_messages.last().unwrap().role, "error", "{}", q);
+            assert!(table_exists(&app).await, "{}", q);
+        }
+        // The saved-query path goes through the same check.
+        app.generated_sql = "SELECT 1 -- it's\n; DROP TABLE t".to_string();
+        app.query_input = ":plan".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.chat_messages.last().unwrap().role, "error");
+        assert!(table_exists(&app).await);
+    }
+
+    #[test]
+    fn destructive_check_skips_leading_comments() {
+        let app_check = |sql: &str| is_destructive(sql);
+        assert!(app_check("-- hi\nDROP TABLE t"));
+        assert!(app_check("/* x */ delete from t"));
+        assert!(app_check("/* a */ -- b\n  UPDATE t SET a = 1"));
+        assert!(!app_check("-- DROP\nSELECT 1"));
+    }
+
+    #[tokio::test]
     async fn plan_rejects_injected_analyze() {
         let mut app = test_app().await;
         for q in [":plan ANALYZE SELECT 1", ":plan EXPLAIN ANALYZE SELECT 1"] {
@@ -848,13 +894,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_respects_safe_mode() {
+    async fn plan_refuses_destructive_statements() {
         let mut app = test_app().await;
         app.query_input = ":plan DROP TABLE t".to_string();
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
-        assert!(last.content.contains("safe mode"));
+        // The allow-list refuses it before safe mode even matters.
+        assert!(last.content.contains("only takes"), "{}", last.content);
         assert!(table_exists(&app).await);
     }
 

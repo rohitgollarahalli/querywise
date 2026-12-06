@@ -56,7 +56,10 @@ async fn main() -> Result<()> {
         std::env::set_var("OLLAMA_MODEL", model);
     }
 
-    let config = querywise::config::AppConfig::load().unwrap_or_default();
+    let (config, config_warning) = querywise::config::AppConfig::load_with_warning();
+    if let Some(warning) = config_warning {
+        eprintln!("warning: {}", warning);
+    }
     let ai_provider = config.resolve_provider(cli.ai_provider);
     let mut app = App::new(conn_url, ai_provider).await?;
 

@@ -187,8 +187,9 @@ async fn test_empty_result_set() {
 }
 
 #[tokio::test]
-async fn test_execution_time_is_within_measured_wall_clock() {
+async fn test_execution_time_does_not_exceed_wall_clock_upper_bound_only() {
     let db = setup_test_db().await;
+    // Only an upper bound: a too-small reported time cannot be detected here.
     // A recursive CTE gives the query some real work to time.
     let start = std::time::Instant::now();
     let result = db

@@ -23,6 +23,19 @@ impl AppConfig {
         }
     }
 
+    /// Load config.toml, falling back to defaults. If the file exists but
+    /// cannot be read or parsed, the second value says so, so the caller can
+    /// tell the user instead of silently ignoring their settings.
+    pub fn load_with_warning() -> (Self, Option<String>) {
+        match Self::load() {
+            Ok(config) => (config, None),
+            Err(e) => (
+                Self::default(),
+                Some(format!("Could not load config.toml, using defaults: {}", e)),
+            ),
+        }
+    }
+
     /// The AI provider to use: the `--ai-provider` flag, else
     /// `default_ai_provider` from config.toml, else "anthropic".
     pub fn resolve_provider(&self, cli: Option<String>) -> String {

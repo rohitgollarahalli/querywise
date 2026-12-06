@@ -44,11 +44,21 @@ impl ExplainResult {
 
 /// Check user input for `:plan` and return the single statement to explain.
 ///
-/// The text is pasted after `EXPLAIN`, so it must be exactly one statement:
-/// a `;` followed by more text would run the extra statement for real.
-/// Quotes (`'`, `"`, backtick) are respected, so `WHERE a = ';'` is fine.
-/// Input that starts with EXPLAIN or ANALYZE is rejected, because ANALYZE
-/// would execute the query.
+/// The text is pasted after `EXPLAIN`, so it has to be exactly one read-only
+/// statement. Databases disagree on comment, bracket and escape syntax
+/// (`--` needs a space in MySQL, `#` is a comment only in MySQL, `[..]` is an
+/// identifier only in SQLite, `\` escapes only in MySQL, `$tag$` only in
+/// Postgres), so any text that one of them could read differently from the
+/// others is rejected instead of guessed at:
+/// - comments (`--`, `/* */`, `#`), `[`, `$` and a backslash inside quotes
+/// - unterminated quotes
+/// - a `;` outside quotes, other than trailing ones
+///
+/// What is left is checked against an allow-list: the first keyword (after
+/// whitespace and `(`) must be SELECT, WITH, VALUES or TABLE. That also rules
+/// out EXPLAIN and ANALYZE (ANALYZE would execute the query) and PRAGMA.
+/// A WITH body must not contain DELETE, UPDATE, INSERT or MERGE, which would
+/// be data-modifying CTEs on Postgres.
 pub fn validate_plan_input(sql: &str) -> Result<String, String> {
     let trimmed = sql
         .trim()
@@ -56,36 +66,83 @@ pub fn validate_plan_input(sql: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Nothing to plan.".to_string());
     }
+    let code = plan_code_outside_quotes(trimmed)?;
 
-    let first_word = trimmed
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .next()
-        .unwrap_or("")
+    let first_word: String = code
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '(')
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
         .to_uppercase();
-    if first_word == "EXPLAIN" || first_word == "ANALYZE" {
+    if !matches!(first_word.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE") {
         return Err(
-            ":plan adds EXPLAIN itself and never uses ANALYZE. Give it just the query.".to_string(),
+            ":plan only takes a SELECT, WITH, VALUES or TABLE query (no EXPLAIN, ANALYZE or PRAGMA)."
+                .to_string(),
         );
     }
 
-    let mut quote: Option<char> = None;
-    for c in trimmed.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None => {
-                match c {
-                    '\'' | '"' | '`' => quote = Some(c),
-                    ';' => return Err(
-                        ":plan accepts a single statement. Remove the extra ';' and what follows."
-                            .to_string(),
-                    ),
-                    _ => {}
-                }
-            }
+    if first_word == "WITH" {
+        let writes = code
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| {
+                matches!(
+                    w.to_uppercase().as_str(),
+                    "DELETE" | "UPDATE" | "INSERT" | "MERGE"
+                )
+            });
+        if writes {
+            return Err(":plan does not accept WITH queries that modify data.".to_string());
         }
     }
     Ok(trimmed.to_string())
+}
+
+/// Returns the input with the contents of quoted text blanked out, or an
+/// error for anything described in `validate_plan_input`.
+fn plan_code_outside_quotes(sql: &str) -> Result<String, String> {
+    let unsupported = |what: &str| {
+        Err(format!(
+            ":plan does not accept {} (it reads differently across databases).",
+            what
+        ))
+    };
+    let mut code = String::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                code.push(' ');
+                loop {
+                    match chars.next() {
+                        None => return Err("Unterminated quote in :plan input.".to_string()),
+                        Some('\\') => return unsupported("a backslash inside quotes"),
+                        // A doubled quote is an escaped quote, not the end.
+                        Some(q) if q == c => {
+                            if chars.peek() == Some(&c) {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            ';' => {
+                return Err(
+                    ":plan accepts a single statement. Remove the extra ';' and what follows."
+                        .to_string(),
+                )
+            }
+            '#' => return unsupported("'#'"),
+            '[' => return unsupported("'['"),
+            '$' => return unsupported("'$'"),
+            '-' if chars.peek() == Some(&'-') => return unsupported("comments"),
+            '/' if chars.peek() == Some(&'*') => return unsupported("comments"),
+            _ => code.push(c),
+        }
+    }
+    Ok(code)
 }
 
 /// Generate the appropriate EXPLAIN SQL for the given database type.
@@ -237,6 +294,71 @@ mod tests {
         assert!(validate_plan_input("SELECT 1; DROP TABLE t").is_err());
         assert!(validate_plan_input("SELECT 1;DROP TABLE t;").is_err());
         assert!(validate_plan_input("SELECT 'a'; DROP TABLE t").is_err());
+    }
+
+    #[test]
+    fn plan_input_rejects_hidden_separators() {
+        for q in [
+            "SELECT 1 -- it's\n; DROP TABLE t",
+            "SELECT 1 /* ' */; DROP TABLE t",
+            "SELECT [a'b]; DROP TABLE t",
+            "SELECT 1--;DROP TABLE t",
+            "SELECT 1 # '\n; DROP TABLE t -- '",
+            "SELECT $a$ ; $a$; DROP TABLE t",
+            "SELECT 'a\\'; DROP TABLE t -- '",
+            "SELECT 1 /*! ; DROP TABLE t */",
+            "SELECT 'unterminated; DROP TABLE t",
+        ] {
+            assert!(validate_plan_input(q).is_err(), "should reject: {}", q);
+        }
+    }
+
+    #[test]
+    fn plan_input_checks_first_keyword_through_noise() {
+        for q in [
+            "/**/EXPLAIN SELECT 1",
+            "-- x\nANALYZE SELECT 1",
+            "(ANALYZE SELECT 1)",
+            " ( explain select 1)",
+            "PRAGMA foreign_keys = OFF",
+            "DROP TABLE t",
+            "DELETE FROM t",
+        ] {
+            assert!(validate_plan_input(q).is_err(), "should reject: {}", q);
+        }
+    }
+
+    #[test]
+    fn plan_input_allows_read_statements_only() {
+        for q in [
+            "SELECT 1",
+            "(SELECT 1)",
+            "with c as (select 1) select * from c",
+            "VALUES (1)",
+            "TABLE t",
+        ] {
+            assert!(validate_plan_input(q).is_ok(), "should accept: {}", q);
+        }
+    }
+
+    #[test]
+    fn plan_input_rejects_data_modifying_ctes() {
+        assert!(
+            validate_plan_input("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d").is_err()
+        );
+        assert!(
+            validate_plan_input("with u as (update t set a=1 returning *) select * from u")
+                .is_err()
+        );
+        assert!(
+            validate_plan_input("WITH i AS (INSERT INTO t VALUES (1) RETURNING *) SELECT 1")
+                .is_err()
+        );
+        // Words inside literals and longer identifiers are fine.
+        assert!(validate_plan_input(
+            "WITH c AS (SELECT 'delete' AS a, update_at FROM t) SELECT * FROM c"
+        )
+        .is_ok());
     }
 
     #[test]

@@ -129,7 +129,7 @@ querywise -f ./data.db -e "SELECT count(*) FROM users"
 ## Query Plan
 
 `:plan` runs the database's own `EXPLAIN` (`EXPLAIN QUERY PLAN` on SQLite) and shows the result.
-It never uses `ANALYZE`, so the query itself is not executed. Example on SQLite:
+It never uses `ANALYZE`, so the query itself is not executed. To keep it that way, `:plan` only accepts a single `SELECT`, `WITH`, `VALUES` or `TABLE` query without comments, `[`, `#` or `$`, and refuses `EXPLAIN`, `ANALYZE` and `PRAGMA`. Example on SQLite:
 
 ```
 > :plan SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.id
