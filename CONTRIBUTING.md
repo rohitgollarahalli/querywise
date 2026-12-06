@@ -84,7 +84,7 @@ src/
 │   ├── connection.rs    # Database pool, query execution, schema introspection
 │   ├── schema.rs        # SchemaInfo, TableInfo, ColumnInfo data structures
 │   ├── history.rs       # Persistent query history with dedup and fuzzy navigation
-│   └── query_cache.rs   # TTL-aware LRU cache with atomic file persistence
+│   └── query_cache.rs   # TTL cache with atomic file persistence (not used by the app yet)
 └── ui/
     ├── renderer.rs      # Four-panel ratatui layout (schema, chat, SQL, results)
     └── components/

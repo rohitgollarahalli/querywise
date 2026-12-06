@@ -57,7 +57,7 @@ Every other terminal database client assumes you already know SQL. QueryWise doe
 
 - PostgreSQL, MySQL, and SQLite via sqlx
 - Schema browser with table/column introspection and row counts
-- Connection pooling with health checks
+- Connection pooling via sqlx
 
 ### Terminal UI
 
@@ -65,13 +65,12 @@ Every other terminal database client assumes you already know SQL. QueryWise doe
 - SQL syntax highlighting (80+ keywords, 35+ functions, 20+ data types)
 - Persistent query history with up/down navigation
 - **Query bookmarks**: save the last query with `:bookmark <label>`, list with Ctrl+B or `:bookmarks`, load with `:run <label or number>`
-- TTL-aware LRU query cache with atomic persistence
 - CSV export with Ctrl+E
 - Safe mode blocks destructive queries
 
 ### Configurable
 
-- AI model selection via config.toml, environment variables, or `--model` CLI flag
+- Ollama model selection via `ollama_model` in config.toml, the `OLLAMA_MODEL` environment variable, or `--model` (config.toml wins if several are set; Anthropic and OpenAI use a fixed model)
 - Works fully offline with Ollama (codellama, mistral, deepseek-coder)
 - Keybinding-driven workflow designed for speed
 
@@ -156,7 +155,7 @@ anthropic_api_key = "sk-ant-..."
 # ollama_url = "http://localhost:11434"
 # ollama_model = "codellama"
 
-# default_ai_provider = "anthropic"  # or "openai" or "ollama"
+# default_ai_provider = "anthropic"  # or "openai" or "ollama"; used when --ai-provider is not given
 ```
 
 Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
@@ -197,7 +196,7 @@ src/
 │   ├── connection.rs    # Connect, execute, introspect (Postgres/MySQL/SQLite)
 │   ├── schema.rs        # SchemaInfo, TableInfo, ColumnInfo
 │   ├── history.rs       # Persistent query history (JSON, dedup, 1000 cap)
-│   ├── query_cache.rs   # TTL LRU cache with atomic save
+│   ├── query_cache.rs   # TTL cache with atomic save (not used by the app yet)
 │   ├── explain.rs       # EXPLAIN SQL per dialect, used by :plan
 │   ├── query_plan.rs    # Alternative EXPLAIN parser (not used by the app yet)
 │   └── bookmarks.rs     # Query bookmarks with persistence

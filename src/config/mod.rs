@@ -23,11 +23,35 @@ impl AppConfig {
         }
     }
 
+    /// The AI provider to use: the `--ai-provider` flag, else
+    /// `default_ai_provider` from config.toml, else "anthropic".
+    pub fn resolve_provider(&self, cli: Option<String>) -> String {
+        cli.or_else(|| self.default_ai_provider.clone())
+            .unwrap_or_else(|| "anthropic".to_string())
+    }
+
     pub fn config_path() -> Result<PathBuf> {
         let dir = dirs::config_dir()
             .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?
             .join("querywise");
         std::fs::create_dir_all(&dir)?;
         Ok(dir.join("config.toml"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_flag_beats_config_beats_default() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.resolve_provider(None), "anthropic");
+        config.default_ai_provider = Some("ollama".to_string());
+        assert_eq!(config.resolve_provider(None), "ollama");
+        assert_eq!(
+            config.resolve_provider(Some("openai".to_string())),
+            "openai"
+        );
     }
 }

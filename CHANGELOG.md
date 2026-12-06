@@ -17,7 +17,7 @@ rewritten and retried automatically.
 - `:explain` (plain-English breakdown) and `:plan` (execution plan) commands.
 - PostgreSQL, MySQL, and SQLite support via sqlx, with schema introspection.
 - Four-panel ratatui TUI with SQL syntax highlighting.
-- Persistent query history, query bookmarks (`:bookmark`, `:bookmarks`, `:run`), and a TTL-aware LRU query cache.
+- Persistent query history, query bookmarks (`:bookmark`, `:bookmarks`, `:run`).
 - CSV export and a safe mode that blocks destructive queries.
 - Fully offline operation with Ollama.
 

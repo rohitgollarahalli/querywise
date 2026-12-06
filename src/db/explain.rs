@@ -42,6 +42,52 @@ impl ExplainResult {
     }
 }
 
+/// Check user input for `:plan` and return the single statement to explain.
+///
+/// The text is pasted after `EXPLAIN`, so it must be exactly one statement:
+/// a `;` followed by more text would run the extra statement for real.
+/// Quotes (`'`, `"`, backtick) are respected, so `WHERE a = ';'` is fine.
+/// Input that starts with EXPLAIN or ANALYZE is rejected, because ANALYZE
+/// would execute the query.
+pub fn validate_plan_input(sql: &str) -> Result<String, String> {
+    let trimmed = sql
+        .trim()
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return Err("Nothing to plan.".to_string());
+    }
+
+    let first_word = trimmed
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("")
+        .to_uppercase();
+    if first_word == "EXPLAIN" || first_word == "ANALYZE" {
+        return Err(
+            ":plan adds EXPLAIN itself and never uses ANALYZE. Give it just the query.".to_string(),
+        );
+    }
+
+    let mut quote: Option<char> = None;
+    for c in trimmed.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => {
+                match c {
+                    '\'' | '"' | '`' => quote = Some(c),
+                    ';' => return Err(
+                        ":plan accepts a single statement. Remove the extra ';' and what follows."
+                            .to_string(),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Generate the appropriate EXPLAIN SQL for the given database type.
 ///
 /// Handles dialect differences:
@@ -177,6 +223,29 @@ fn extract_ms_value(line: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_input_accepts_one_statement() {
+        assert_eq!(validate_plan_input("SELECT 1;").unwrap(), "SELECT 1");
+        assert_eq!(validate_plan_input("  SELECT 1 ;; ").unwrap(), "SELECT 1");
+        assert!(validate_plan_input("SELECT * FROM t WHERE a = ';x'").is_ok());
+        assert!(validate_plan_input("SELECT \"a;b\" FROM t").is_ok());
+    }
+
+    #[test]
+    fn plan_input_rejects_extra_statements() {
+        assert!(validate_plan_input("SELECT 1; DROP TABLE t").is_err());
+        assert!(validate_plan_input("SELECT 1;DROP TABLE t;").is_err());
+        assert!(validate_plan_input("SELECT 'a'; DROP TABLE t").is_err());
+    }
+
+    #[test]
+    fn plan_input_rejects_explain_and_analyze() {
+        assert!(validate_plan_input("ANALYZE SELECT 1").is_err());
+        assert!(validate_plan_input("explain analyze select 1").is_err());
+        assert!(validate_plan_input("EXPLAIN SELECT 1").is_err());
+        assert!(validate_plan_input("").is_err());
+    }
 
     #[test]
     fn test_explain_sql_postgres() {

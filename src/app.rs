@@ -11,7 +11,7 @@ use std::io;
 use crate::ai::{AiAgent, AiProvider};
 use crate::config::AppConfig;
 use crate::db::bookmarks::BookmarkManager;
-use crate::db::explain::{explain_sql, parse_explain_output};
+use crate::db::explain::{explain_sql, parse_explain_output, validate_plan_input};
 use crate::db::{Database, HistoryEntry, QueryHistory, SchemaInfo};
 use crate::ui;
 
@@ -66,6 +66,32 @@ impl App {
         let query_history = QueryHistory::load();
         let history_count = query_history.len();
 
+        let (bookmarks, bookmark_warning) = match BookmarkManager::load() {
+            Ok(loaded) => loaded,
+            Err(e) => (
+                BookmarkManager::in_memory(),
+                Some(format!(
+                    "Bookmarks could not be loaded and will not be saved: {}",
+                    e
+                )),
+            ),
+        };
+        let mut chat_messages = vec![ChatMessage {
+            role: "info".to_string(),
+            content: format!(
+                "Connected! Found {} table{}. {} queries in history. Type a question or SQL.",
+                table_count,
+                if table_count == 1 { "" } else { "s" },
+                history_count,
+            ),
+        }];
+        if let Some(warning) = bookmark_warning {
+            chat_messages.push(ChatMessage {
+                role: "error".to_string(),
+                content: warning,
+            });
+        }
+
         Ok(Self {
             db,
             schema,
@@ -76,15 +102,7 @@ impl App {
             result_columns: Vec::new(),
             result_rows: Vec::new(),
             result_info: String::new(),
-            chat_messages: vec![ChatMessage {
-                role: "info".to_string(),
-                content: format!(
-                    "Connected! Found {} table{}. {} queries in history. Type a question or SQL.",
-                    table_count,
-                    if table_count == 1 { "" } else { "s" },
-                    history_count,
-                ),
-            }],
+            chat_messages,
             selected_table: 0,
             result_scroll: 0,
             schema_scroll: 0,
@@ -94,7 +112,7 @@ impl App {
             cursor_pos: 0,
             query_history,
             saved_input: String::new(),
-            bookmarks: BookmarkManager::new().unwrap_or_default(),
+            bookmarks,
         })
     }
 
@@ -498,6 +516,21 @@ impl App {
             self.error("Nothing to plan. Provide SQL or run a query first.".to_string());
             return Ok(());
         }
+        // Applies to the saved query too, since `:plan` alone plans `generated_sql`.
+        let sql = match validate_plan_input(&sql) {
+            Ok(sql) => sql,
+            Err(msg) => {
+                self.error(msg);
+                return Ok(());
+            }
+        };
+        if self.safe_mode && self.is_destructive_sql(&sql) {
+            self.error(
+                "Blocked: destructive query while safe mode is ON. Toggle with Ctrl+S to allow."
+                    .to_string(),
+            );
+            return Ok(());
+        }
         self.chat_messages.push(ChatMessage {
             role: "user".to_string(),
             content: format!(":plan {}", sql),
@@ -771,6 +804,58 @@ mod tests {
         assert_eq!(last.role, "info");
         assert!(last.content.contains("EXPLAIN for:"), "{}", last.content);
         assert!(last.content.contains("SEARCH"), "{}", last.content);
+    }
+
+    async fn table_exists(app: &App) -> bool {
+        app.db
+            .execute_query("SELECT name FROM sqlite_master WHERE name = 't'")
+            .await
+            .unwrap()
+            .row_count
+            == 1
+    }
+
+    #[tokio::test]
+    async fn plan_rejects_extra_statements() {
+        let mut app = test_app().await;
+        app.safe_mode = false; // prove the statement check, not safe mode, stops it
+        app.query_input = ":plan SELECT 1; DROP TABLE t".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.chat_messages.last().unwrap().role, "error");
+        assert!(table_exists(&app).await);
+    }
+
+    #[tokio::test]
+    async fn plan_without_argument_rechecks_the_saved_query() {
+        let mut app = test_app().await;
+        app.safe_mode = false;
+        app.generated_sql = "SELECT 1; DROP TABLE t".to_string();
+        app.query_input = ":plan".to_string();
+        app.submit_query().await.unwrap();
+        assert_eq!(app.chat_messages.last().unwrap().role, "error");
+        assert!(table_exists(&app).await);
+    }
+
+    #[tokio::test]
+    async fn plan_rejects_injected_analyze() {
+        let mut app = test_app().await;
+        for q in [":plan ANALYZE SELECT 1", ":plan EXPLAIN ANALYZE SELECT 1"] {
+            app.query_input = q.to_string();
+            app.submit_query().await.unwrap();
+            let last = app.chat_messages.last().unwrap();
+            assert_eq!(last.role, "error", "{}", q);
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_respects_safe_mode() {
+        let mut app = test_app().await;
+        app.query_input = ":plan DROP TABLE t".to_string();
+        app.submit_query().await.unwrap();
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert!(last.content.contains("safe mode"));
+        assert!(table_exists(&app).await);
     }
 
     #[tokio::test]

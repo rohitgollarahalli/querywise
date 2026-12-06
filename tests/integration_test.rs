@@ -187,14 +187,22 @@ async fn test_empty_result_set() {
 }
 
 #[tokio::test]
-async fn test_execution_time_tracked() {
+async fn test_execution_time_is_within_measured_wall_clock() {
     let db = setup_test_db().await;
+    // A recursive CTE gives the query some real work to time.
+    let start = std::time::Instant::now();
     let result = db
-        .execute_query("SELECT id, name FROM users")
+        .execute_query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000) \
+             SELECT COUNT(*) FROM n",
+        )
         .await
         .expect("query failed");
+    let wall_ms = start.elapsed().as_millis() as u64;
     assert!(
-        result.execution_time_ms < 10_000,
-        "execution time should be a sane millisecond value"
+        result.execution_time_ms <= wall_ms,
+        "reported {} ms but the call took {} ms",
+        result.execution_time_ms,
+        wall_ms
     );
 }

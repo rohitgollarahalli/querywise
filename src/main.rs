@@ -21,12 +21,14 @@ struct Cli {
     #[arg(short, long)]
     execute: Option<String>,
 
-    /// AI provider: anthropic, openai, ollama (default: anthropic)
-    #[arg(long, default_value = "anthropic")]
-    ai_provider: String,
+    /// AI provider: anthropic, openai, ollama (default: default_ai_provider from
+    /// config.toml, else anthropic)
+    #[arg(long)]
+    ai_provider: Option<String>,
 
-    /// Model to use with AI provider (e.g., codellama, mistral, gpt-4o)
-    /// Overrides config.toml and environment variables.
+    /// Ollama model name (e.g., codellama, mistral). Only used with
+    /// --ai-provider ollama; an ollama_model set in config.toml takes
+    /// precedence. Other providers use a fixed model.
     #[arg(short, long)]
     model: Option<String>,
 }
@@ -54,7 +56,9 @@ async fn main() -> Result<()> {
         std::env::set_var("OLLAMA_MODEL", model);
     }
 
-    let mut app = App::new(conn_url, cli.ai_provider).await?;
+    let config = querywise::config::AppConfig::load().unwrap_or_default();
+    let ai_provider = config.resolve_provider(cli.ai_provider);
+    let mut app = App::new(conn_url, ai_provider).await?;
 
     if let Some(query) = &cli.execute {
         app.execute_and_print(query).await?;
