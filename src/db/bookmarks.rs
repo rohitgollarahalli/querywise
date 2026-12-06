@@ -254,11 +254,20 @@ impl BookmarkManager {
 /// Write `data` to `path` atomically (temp file, then rename), readable only
 /// by the current user on Unix since saved queries can contain secrets.
 fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
-    use std::io::Write;
+    // Unique per process so two running instances do not share a temp file.
     let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
 
+    let result = write_temp(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_temp(tmp: &std::path::Path, data: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -266,7 +275,7 @@ fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp)?;
+    let mut file = options.open(tmp)?;
     #[cfg(unix)]
     {
         // `mode` only applies when the file is created; a leftover temp file
@@ -275,9 +284,7 @@ fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(data.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    file.sync_all()
 }
 
 impl Default for BookmarkManager {
@@ -471,8 +478,26 @@ mod persistence_tests {
         let path = temp_file("tmp");
         let (mut mgr, _) = BookmarkManager::load_from(path.clone()).unwrap();
         mgr.add("a".into(), "SELECT 1".into(), None).unwrap();
-        assert!(!path.with_extension("json.tmp").exists());
-        assert!(!path.parent().unwrap().join("bookmarks.json.tmp").exists());
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn failed_save_removes_its_temp_file() {
+        let path = temp_file("failsave");
+        // Renaming a file over a directory fails, after the temp file exists.
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_private(&path, "[]").is_err());
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

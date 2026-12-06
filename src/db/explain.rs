@@ -52,12 +52,14 @@ impl ExplainResult {
 /// others is rejected instead of guessed at:
 /// - comments (`--`, `/* */`, `#`), `[`, `$` and a backslash inside quotes
 /// - unterminated quotes
+/// - control characters other than tab, CR and LF, even inside quotes (a NUL
+///   byte makes SQLite never return)
 /// - a `;` outside quotes, other than trailing ones
 ///
 /// What is left is checked against an allow-list: the first keyword (after
 /// whitespace and `(`) must be SELECT, WITH, VALUES or TABLE. That also rules
 /// out EXPLAIN and ANALYZE (ANALYZE would execute the query) and PRAGMA.
-/// A WITH body must not contain DELETE, UPDATE, INSERT or MERGE, which would
+/// A WITH body must not contain DELETE, UPDATE, INSERT, REPLACE or MERGE, which would
 /// be data-modifying CTEs on Postgres.
 pub fn validate_plan_input(sql: &str) -> Result<String, String> {
     let trimmed = sql
@@ -87,7 +89,7 @@ pub fn validate_plan_input(sql: &str) -> Result<String, String> {
             .any(|w| {
                 matches!(
                     w.to_uppercase().as_str(),
-                    "DELETE" | "UPDATE" | "INSERT" | "MERGE"
+                    "DELETE" | "UPDATE" | "INSERT" | "REPLACE" | "MERGE"
                 )
             });
         if writes {
@@ -106,6 +108,12 @@ fn plan_code_outside_quotes(sql: &str) -> Result<String, String> {
             what
         ))
     };
+    if sql
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err(":plan does not accept control characters.".to_string());
+    }
     let mut code = String::new();
     let mut chars = sql.chars().peekable();
     while let Some(c) = chars.next() {
@@ -339,6 +347,24 @@ mod tests {
         ] {
             assert!(validate_plan_input(q).is_ok(), "should accept: {}", q);
         }
+    }
+
+    #[test]
+    fn plan_input_rejects_control_characters() {
+        for q in [
+            "SELECT 1\0",
+            "SELECT '\0'",
+            "SELECT 1\u{7}",
+            "SELECT \"a\u{1b}\"",
+        ] {
+            assert!(validate_plan_input(q).is_err(), "should reject: {:?}", q);
+        }
+        assert!(validate_plan_input("SELECT\t1\r\n").is_ok());
+    }
+
+    #[test]
+    fn plan_input_rejects_replace_cte() {
+        assert!(validate_plan_input("WITH r AS (REPLACE INTO t VALUES (1)) SELECT 1").is_err());
     }
 
     #[test]
