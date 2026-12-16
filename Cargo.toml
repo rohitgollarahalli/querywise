@@ -2,6 +2,7 @@
 name = "querywise"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "AI-powered universal database TUI client"
 license = "MIT"
 repository = "https://github.com/rohitgollarahalli/querywise"
@@ -42,6 +43,11 @@ toml = "0.8"
 csv = "1"
 arboard = "3"
 sqlparser = { version = "0.64.0", features = ["visitor"] }
+
+[features]
+# Exposes a hidden method that skips the SQL policy so integration tests can
+# check the database-level read-only layer on its own. Not for library users.
+test-db-layer = []
 
 [profile.release]
 opt-level = 3

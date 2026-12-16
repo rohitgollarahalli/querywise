@@ -126,9 +126,11 @@ impl Database {
     }
 
     /// Runs `sql` with only the database-level read-only layer, skipping the
-    /// SQL policy. Test-only, so library users cannot reach it.
-    #[cfg(test)]
-    async fn execute_read_only_unchecked(&self, sql: &str) -> Result<QueryResult> {
+    /// SQL policy. Test-only: compiled for unit tests and behind the `test-db-layer`
+    /// cargo feature (off by default), so normal library users cannot reach it.
+    #[cfg(any(test, feature = "test-db-layer"))]
+    #[doc(hidden)]
+    pub async fn execute_read_only_unchecked(&self, sql: &str) -> Result<QueryResult> {
         self.run(sql, true).await
     }
 
