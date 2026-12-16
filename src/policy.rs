@@ -150,7 +150,12 @@ const DENIED_FUNCTIONS: &[&str] = &[
 
 /// Prefixes of function families that are all denied.
 const DENIED_FUNCTION_PREFIXES: &[&str] = &[
-    "pg_advisory_",
+    "pg_replication_origin_",
+    "pg_stat_statements_reset",
+    "pg_restore_",
+    "pg_clear_",
+    "sys_get",
+    "sys_set",
     "pg_replication_slot",
     "pg_logical_slot_",
     "pg_ls_",
@@ -187,6 +192,11 @@ const ALLOWED_TABLE_FUNCTIONS: &[&str] = &[
     "regexp_split_to_table",
     "string_to_table",
     "pg_get_keywords",
+    "generate_subscripts",
+    "json_object_keys",
+    "jsonb_object_keys",
+    "jsonb_path_query",
+    "pg_show_all_settings",
     "json_tree",
     // SQLite pragma table-valued functions that only read.
     "pragma_table_info",
@@ -289,8 +299,20 @@ fn check_function_name(name: &ObjectName) -> Result<(), PolicyError> {
     if DENIED_FUNCTIONS.contains(&n.as_str())
         || DENIED_FUNCTION_PREFIXES.iter().any(|p| n.starts_with(p))
         || n.contains("replication_slot")
+        // Covers pg_advisory_*, pg_try_advisory_* and any variant.
+        || n.contains("advisory")
     {
         return Err(PolicyError::ForbiddenFunction(n));
+    }
+    Ok(())
+}
+
+/// A plain table name that looks like a SQLite pragma function. Refused unless
+/// it is on the read-only list, whatever the arguments.
+fn check_bare_pragma_name(name: &ObjectName) -> Result<(), PolicyError> {
+    let n = last_name(name).unwrap_or_default();
+    if n.starts_with("pragma_") && !ALLOWED_TABLE_FUNCTIONS.contains(&n.as_str()) {
+        return Err(PolicyError::ForbiddenTableFunction(n));
     }
     Ok(())
 }
@@ -381,6 +403,11 @@ impl Visitor for Walker {
                 // Not a plain function call: refuse rather than guess.
                 _ => Err(PolicyError::ForbiddenTableFunction("(expression)".into())),
             },
+            // A bare `pragma_xxx` (no parentheses) still runs the pragma in
+            // SQLite, so it must pass the same allowlist as the call form.
+            TableFactor::Table {
+                name, args: None, ..
+            } => check_bare_pragma_name(name),
             _ => Ok(()),
         };
         match res {
@@ -590,6 +617,13 @@ mod tests {
             blocked(sql, Postgres);
         }
         blocked("SELECT * FROM pragma_writable_thing('x')", Sqlite);
+        // Bare name (no args) must not skip the allowlist.
+        for d in [Sqlite, Postgres, MySql] {
+            blocked("SELECT * FROM pragma_optimize", d);
+            blocked("SELECT * FROM pragma_integrity_check", d);
+            blocked("SELECT * FROM main.PRAGMA_optimize", d);
+            blocked("SELECT * FROM pragma_optimize(-1)", d);
+        }
         blocked("SELECT * FROM t, LATERAL pg_read_file('x')", MySql);
         blocked("SELECT * FROM generate_series(1, pg_sleep(1))", Postgres);
     }
@@ -615,6 +649,30 @@ mod tests {
             Sqlite,
         );
         allowed("SELECT * FROM json_each('[1,2]')", Sqlite);
+        allowed("SELECT * FROM pragma_table_info", Sqlite);
+        allowed("SELECT * FROM generate_subscripts(ARRAY[1,2], 1)", Postgres);
+        allowed("SELECT * FROM json_object_keys('{\"a\":1}')", Postgres);
+        allowed("SELECT * FROM jsonb_object_keys('{\"a\":1}')", Postgres);
+        allowed("SELECT * FROM jsonb_path_query('{}', '$')", Postgres);
+        allowed("SELECT * FROM pg_show_all_settings()", Postgres);
+    }
+
+    #[test]
+    fn blocks_round_two_function_gaps() {
+        for sql in [
+            "SELECT pg_try_advisory_lock(1)",
+            "SELECT pg_try_advisory_xact_lock_shared(1)",
+            "SELECT pg_replication_origin_create('x')",
+            "SELECT pg_stat_statements_reset()",
+            "SELECT pg_restore_relation_stats('a', 1)",
+            "SELECT pg_restore_attribute_stats('a', 1)",
+            "SELECT pg_clear_relation_stats('a', 'b')",
+            "SELECT pg_clear_attribute_stats('a', 'b', 'c', false)",
+        ] {
+            blocked(sql, Postgres);
+        }
+        blocked("SELECT sys_get('x')", MySql);
+        blocked("SELECT sys_set('x', 'y')", MySql);
     }
 
     #[test]

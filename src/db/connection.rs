@@ -26,16 +26,23 @@ fn sanitize_identifier(name: &str) -> Result<String> {
 /// succeeded and `disarm` was called, dropping it closes the connection, so a
 /// cancelled or failed run never puts a read-only or mid-transaction
 /// connection back in the pool.
+///
+/// Exception: an in-memory SQLite database lives and dies with its single
+/// connection, so closing it would destroy all the data. There the guard
+/// keeps the connection (`close_on_drop` is false) and the caller makes sure
+/// `query_only` is set explicitly before every query instead.
 struct ReadOnlyGuard {
     conn: Option<PoolConnection<Any>>,
     armed: bool,
+    close_on_drop: bool,
 }
 
 impl ReadOnlyGuard {
-    fn new(conn: PoolConnection<Any>) -> Self {
+    fn new(conn: PoolConnection<Any>, close_on_drop: bool) -> Self {
         Self {
             conn: Some(conn),
             armed: true,
+            close_on_drop,
         }
     }
     fn conn(&mut self) -> &mut AnyConnection {
@@ -49,7 +56,7 @@ impl ReadOnlyGuard {
 impl Drop for ReadOnlyGuard {
     fn drop(&mut self) {
         if let Some(mut c) = self.conn.take() {
-            if self.armed {
+            if self.armed && self.close_on_drop {
                 c.close_on_drop();
             }
         }
@@ -60,6 +67,8 @@ pub struct Database {
     pool: AnyPool,
     pub db_type: String,
     read_only: AtomicBool,
+    /// In-memory SQLite: one connection that must never be closed.
+    in_memory: bool,
 }
 
 impl Database {
@@ -90,6 +99,7 @@ impl Database {
             pool,
             db_type,
             read_only: AtomicBool::new(false),
+            in_memory,
         })
     }
 
@@ -126,6 +136,15 @@ impl Database {
         let start = std::time::Instant::now();
         let rows: Vec<AnyRow> = if read_only {
             self.fetch_read_only(sql).await?
+        } else if self.in_memory {
+            // A cancelled read-only run may have left `query_only = ON` on the
+            // only connection (it cannot be closed without losing the data),
+            // so switch it off explicitly before a normal run.
+            let mut conn = self.pool.acquire().await?;
+            sqlx::raw_sql("PRAGMA query_only = OFF")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(sql).fetch_all(&mut *conn).await?
         } else {
             sqlx::query(sql).fetch_all(&self.pool).await?
         };
@@ -194,7 +213,7 @@ impl Database {
             "sqlite" => ("PRAGMA query_only = ON", "PRAGMA query_only = OFF"),
             _ => return Err(PolicyError::UnknownDatabase.into()),
         };
-        let mut guard = ReadOnlyGuard::new(self.pool.acquire().await?);
+        let mut guard = ReadOnlyGuard::new(self.pool.acquire().await?, !self.in_memory);
         // raw_sql sends plain text, not a prepared statement.
         sqlx::raw_sql(begin).execute(guard.conn()).await?;
         let result = sqlx::query(sql).fetch_all(guard.conn()).await;
@@ -483,5 +502,25 @@ mod tests {
         drop(held);
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_run_keeps_an_in_memory_database_usable() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT count(*) FROM c";
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            db.execute_read_only_unchecked(slow),
+        )
+        .await;
+        assert!(r.is_err(), "the query should have been cancelled");
+        // Writes work again and the earlier table survived.
+        db.execute_query("INSERT INTO t (name) VALUES ('a')")
+            .await
+            .unwrap();
+        assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "1");
     }
 }
