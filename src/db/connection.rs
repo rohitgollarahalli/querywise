@@ -1,7 +1,9 @@
 use super::schema::{ColumnInfo, SchemaInfo, TableInfo};
+use crate::policy::{check_read_only, DbKind, PolicyError};
 use anyhow::Result;
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{AnyPool, Column, Row, ValueRef};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sanitizes a SQL identifier to prevent injection attacks.
 /// Rejects names containing double quotes, null bytes, or backslashes
@@ -22,6 +24,7 @@ fn sanitize_identifier(name: &str) -> Result<String> {
 pub struct Database {
     pool: AnyPool,
     pub db_type: String,
+    read_only: AtomicBool,
 }
 
 impl Database {
@@ -48,12 +51,49 @@ impl Database {
             .connect(url)
             .await?;
 
-        Ok(Self { pool, db_type })
+        Ok(Self {
+            pool,
+            db_type,
+            read_only: AtomicBool::new(false),
+        })
     }
 
+    /// Turns read-only mode on or off. While on, `execute_query` refuses
+    /// anything but a single read statement (see `crate::policy`) and also
+    /// asks the database to refuse writes on the connection it uses.
+    pub fn set_read_only(&self, on: bool) {
+        self.read_only.store(on, Ordering::SeqCst);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Every query from the TUI and the `-e` flag goes through here, so the
+    /// read-only checks live in this one place.
     pub async fn execute_query(&self, sql: &str) -> Result<QueryResult> {
+        let read_only = self.is_read_only();
+        if read_only {
+            let kind = DbKind::from_db_type(&self.db_type).ok_or(PolicyError::UnknownDatabase)?;
+            check_read_only(sql, kind)?;
+        }
+        self.run(sql, read_only).await
+    }
+
+    /// Runs `sql` with only the database-level read-only layer, skipping the
+    /// SQL policy. For tests that prove the second layer holds on its own.
+    #[doc(hidden)]
+    pub async fn execute_read_only_unchecked(&self, sql: &str) -> Result<QueryResult> {
+        self.run(sql, true).await
+    }
+
+    async fn run(&self, sql: &str, read_only: bool) -> Result<QueryResult> {
         let start = std::time::Instant::now();
-        let rows: Vec<AnyRow> = sqlx::query(sql).fetch_all(&self.pool).await?;
+        let rows: Vec<AnyRow> = if read_only {
+            self.fetch_read_only(sql).await?
+        } else {
+            sqlx::query(sql).fetch_all(&self.pool).await?
+        };
         let duration = start.elapsed();
 
         let columns: Vec<String> = if !rows.is_empty() {
@@ -106,6 +146,28 @@ impl Database {
             row_count: rows.len(),
             execution_time_ms: duration.as_millis() as u64,
         })
+    }
+
+    /// Runs one query on a single pooled connection with the database's own
+    /// read-only switch on, then puts the connection back as it was:
+    /// Postgres and MySQL use a READ ONLY transaction that is always rolled
+    /// back, SQLite uses `PRAGMA query_only`.
+    async fn fetch_read_only(&self, sql: &str) -> Result<Vec<AnyRow>> {
+        let (begin, end) = match self.db_type.as_str() {
+            "postgresql" => ("BEGIN READ ONLY", "ROLLBACK"),
+            "mysql" => ("START TRANSACTION READ ONLY", "ROLLBACK"),
+            "sqlite" => ("PRAGMA query_only = ON", "PRAGMA query_only = OFF"),
+            _ => return Err(PolicyError::UnknownDatabase.into()),
+        };
+        let mut conn = self.pool.acquire().await?;
+        // raw_sql sends plain text, not a prepared statement.
+        sqlx::raw_sql(begin).execute(&mut *conn).await?;
+        let result = sqlx::query(sql).fetch_all(&mut *conn).await;
+        if sqlx::raw_sql(end).execute(&mut *conn).await.is_err() {
+            // Do not hand a connection in an unknown state back to the pool.
+            conn.close_on_drop();
+        }
+        Ok(result?)
     }
 
     pub async fn introspect(&self) -> Result<SchemaInfo> {

@@ -322,7 +322,7 @@ fn render_results_panel(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let safe = if app.safe_mode {
+    let safe = if app.safe_mode() {
         Span::styled(" SAFE ", Style::default().fg(Color::Black).bg(Color::Green))
     } else {
         Span::styled(" UNSAFE ", Style::default().fg(Color::Black).bg(Color::Red))

@@ -41,6 +41,7 @@ dirs = "6"
 toml = "0.8"
 csv = "1"
 arboard = "3"
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 
 [profile.release]
 opt-level = 3

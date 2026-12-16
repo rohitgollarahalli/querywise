@@ -21,6 +21,12 @@ struct Cli {
     #[arg(short, long)]
     execute: Option<String>,
 
+    /// Allow queries that change data or schema. Without it, safe (read-only)
+    /// mode is on: one read statement at a time, and the database refuses
+    /// writes. In the TUI, Ctrl+S toggles it.
+    #[arg(long)]
+    allow_writes: bool,
+
     /// AI provider: anthropic, openai, ollama (default: default_ai_provider from
     /// config.toml, else anthropic)
     #[arg(long)]
@@ -62,6 +68,10 @@ async fn main() -> Result<()> {
     }
     let ai_provider = config.resolve_provider(cli.ai_provider);
     let mut app = App::new(conn_url, ai_provider).await?;
+
+    if cli.allow_writes {
+        app.set_safe_mode(false);
+    }
 
     if let Some(query) = &cli.execute {
         app.execute_and_print(query).await?;

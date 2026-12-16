@@ -13,6 +13,7 @@ use crate::config::AppConfig;
 use crate::db::bookmarks::BookmarkManager;
 use crate::db::explain::{explain_sql, parse_explain_output, validate_plan_input};
 use crate::db::{Database, HistoryEntry, QueryHistory, SchemaInfo};
+use crate::policy::{check_read_only, DbKind};
 use crate::ui;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,7 +45,6 @@ pub struct App {
     pub selected_table: usize,
     pub result_scroll: usize,
     pub schema_scroll: usize,
-    pub safe_mode: bool,
     pub status: String,
     pub should_quit: bool,
     pub cursor_pos: usize,
@@ -92,6 +92,10 @@ impl App {
             });
         }
 
+        // Safe mode is on by default; it lives on the database handle so the
+        // TUI and the `-e` path share it.
+        db.set_read_only(true);
+
         Ok(Self {
             db,
             schema,
@@ -106,7 +110,6 @@ impl App {
             selected_table: 0,
             result_scroll: 0,
             schema_scroll: 0,
-            safe_mode: true,
             status: format!("Connected to {} | {} tables", conn_url, table_count),
             should_quit: false,
             cursor_pos: 0,
@@ -114,6 +117,15 @@ impl App {
             saved_input: String::new(),
             bookmarks,
         })
+    }
+
+    /// True while read-only (safe) mode is on.
+    pub fn safe_mode(&self) -> bool {
+        self.db.is_read_only()
+    }
+
+    pub fn set_safe_mode(&mut self, on: bool) {
+        self.db.set_read_only(on);
     }
 
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
@@ -161,16 +173,17 @@ impl App {
                 self.show_bookmarks();
             }
             (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
-                self.safe_mode = !self.safe_mode;
-                let mode = if self.safe_mode { "ON" } else { "OFF" };
+                let on = !self.safe_mode();
+                self.set_safe_mode(on);
+                let mode = if on { "ON" } else { "OFF" };
                 self.status = format!("Safe mode {}", mode);
                 self.chat_messages.push(ChatMessage {
                     role: "info".to_string(),
                     content: format!(
                         "Safe mode {}. {}",
                         mode,
-                        if self.safe_mode {
-                            "Destructive queries will be blocked."
+                        if on {
+                            "Only single read-only queries are allowed."
                         } else {
                             "All queries allowed. Be careful!"
                         }
@@ -363,13 +376,11 @@ impl App {
         };
 
         // Safe mode enforcement: block destructive queries
-        if self.safe_mode && self.is_destructive_sql(&sql) {
+        if let Some(reason) = self.blocked_by_safe_mode(&sql) {
             self.generated_sql = sql.clone();
             self.chat_messages.push(ChatMessage {
                 role: "error".to_string(),
-                content:
-                    "Blocked: destructive query while safe mode is ON. Toggle with Ctrl+S to allow."
-                        .to_string(),
+                content: format!("{} Safe mode is ON; toggle with Ctrl+S to allow.", reason),
             });
             self.status = "Query blocked (safe mode)".to_string();
             return Ok(());
@@ -424,10 +435,13 @@ impl App {
                             self.generated_sql = fixed.clone();
 
                             // Also enforce safe mode on the fixed query
-                            if self.safe_mode && self.is_destructive_sql(&fixed) {
+                            if let Some(reason) = self.blocked_by_safe_mode(&fixed) {
                                 self.chat_messages.push(ChatMessage {
                                     role: "error".to_string(),
-                                    content: "Blocked: auto-fixed query is destructive. Toggle safe mode with Ctrl+S.".to_string(),
+                                    content: format!(
+                                        "{} (auto-fixed query). Toggle safe mode with Ctrl+S.",
+                                        reason
+                                    ),
                                 });
                                 self.status = "Fix blocked (safe mode)".to_string();
                                 return Ok(());
@@ -524,11 +538,11 @@ impl App {
                 return Ok(());
             }
         };
-        if self.safe_mode && self.is_destructive_sql(&sql) {
-            self.error(
-                "Blocked: destructive query while safe mode is ON. Toggle with Ctrl+S to allow."
-                    .to_string(),
-            );
+        if let Some(reason) = self.blocked_by_safe_mode(&sql) {
+            self.error(format!(
+                "{} Safe mode is ON; toggle with Ctrl+S to allow.",
+                reason
+            ));
             return Ok(());
         }
         self.chat_messages.push(ChatMessage {
@@ -685,9 +699,16 @@ impl App {
         Ok(())
     }
 
-    /// Returns true if the SQL statement is destructive (modifies data or schema).
-    fn is_destructive_sql(&self, sql: &str) -> bool {
-        is_destructive(sql)
+    /// While safe mode is on, returns why `sql` is refused (None if allowed
+    /// or safe mode is off). `Database::execute_query` enforces the same
+    /// policy; checking here first keeps a refused query from being sent to
+    /// the AI auto-fix loop as if it were a database error.
+    fn blocked_by_safe_mode(&self, sql: &str) -> Option<String> {
+        if !self.safe_mode() {
+            return None;
+        }
+        let kind = DbKind::from_db_type(&self.db.db_type)?;
+        check_read_only(sql, kind).err().map(|e| e.to_string())
     }
 
     fn export_csv(&mut self) -> Result<()> {
@@ -746,28 +767,6 @@ impl App {
     }
 }
 
-/// Returns true if the statement is destructive, ignoring leading whitespace
-/// and comments so `-- note\nDROP TABLE t` is still caught.
-fn is_destructive(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map_or("", |(_, r)| r).trim_start();
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map_or("", |(_, r)| r).trim_start();
-        } else {
-            break;
-        }
-    }
-    let upper = rest.to_uppercase();
-    [
-        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE", "MERGE",
-        "GRANT", "REVOKE",
-    ]
-    .iter()
-    .any(|kw| upper.starts_with(kw))
-}
-
 /// Returns the text after `name` if `input` is exactly that command or the
 /// command followed by whitespace and arguments.
 fn command_arg<'a>(input: &'a str, name: &str) -> Option<&'a str> {
@@ -799,10 +798,12 @@ mod tests {
             .await
             .unwrap();
         app.bookmarks = BookmarkManager::in_memory();
+        app.set_safe_mode(false); // the table is created with a write
         app.db
             .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
             .await
             .unwrap();
+        app.set_safe_mode(true);
         app
     }
 
@@ -829,7 +830,7 @@ mod tests {
     #[tokio::test]
     async fn plan_rejects_extra_statements() {
         let mut app = test_app().await;
-        app.safe_mode = false; // prove the statement check, not safe mode, stops it
+        app.set_safe_mode(false); // prove the statement check, not safe mode, stops it
         app.query_input = ":plan SELECT 1; DROP TABLE t".to_string();
         app.submit_query().await.unwrap();
         assert_eq!(app.chat_messages.last().unwrap().role, "error");
@@ -839,7 +840,7 @@ mod tests {
     #[tokio::test]
     async fn plan_without_argument_rechecks_the_saved_query() {
         let mut app = test_app().await;
-        app.safe_mode = false;
+        app.set_safe_mode(false);
         app.generated_sql = "SELECT 1; DROP TABLE t".to_string();
         app.query_input = ":plan".to_string();
         app.submit_query().await.unwrap();
@@ -850,7 +851,7 @@ mod tests {
     #[tokio::test]
     async fn plan_cannot_smuggle_statements_past_comments_or_quotes() {
         let mut app = test_app().await;
-        app.safe_mode = false;
+        app.set_safe_mode(false);
         for q in [
             ":plan SELECT 1 -- it's\n; DROP TABLE t",
             ":plan SELECT 1 /* ' */; DROP TABLE t",
@@ -873,13 +874,17 @@ mod tests {
         assert!(table_exists(&app).await);
     }
 
-    #[test]
-    fn destructive_check_skips_leading_comments() {
-        let app_check = |sql: &str| is_destructive(sql);
-        assert!(app_check("-- hi\nDROP TABLE t"));
-        assert!(app_check("/* x */ delete from t"));
-        assert!(app_check("/* a */ -- b\n  UPDATE t SET a = 1"));
-        assert!(!app_check("-- DROP\nSELECT 1"));
+    #[tokio::test]
+    async fn execute_flag_path_honours_safe_mode() {
+        let app = test_app().await;
+        assert!(app.safe_mode());
+        let err = app
+            .execute_and_print("SELECT 1; DROP TABLE t")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("one statement"), "{}", err);
+        assert!(table_exists(&app).await);
+        app.execute_and_print("SELECT 1").await.unwrap();
     }
 
     #[tokio::test]

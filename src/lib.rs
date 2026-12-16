@@ -5,4 +5,5 @@ pub mod ai;
 pub mod app;
 pub mod config;
 pub mod db;
+pub mod policy;
 pub mod ui;
