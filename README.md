@@ -1,6 +1,6 @@
 # QueryWise
 
-**Talk to your database in plain English. Get SQL back in milliseconds.**
+**Talk to your database in plain English. Get SQL back and see the results.**
 
 [![CI](https://github.com/rohitgollarahalli/querywise/workflows/CI/badge.svg)](https://github.com/rohitgollarahalli/querywise/actions)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -9,7 +9,9 @@
 
 ---
 
-QueryWise is an AI-powered terminal database client built in Rust. Type a question in plain English, get SQL back, see results. When a query fails, it rewrites the SQL and retries automatically. No browser, no GUI, no context switching.
+QueryWise is an AI-powered terminal database client built in Rust. Type a question in plain English, get SQL back, see results. When a query fails, it rewrites the SQL and retries automatically.
+
+An example session:
 
 ```
 $ querywise -f mydb.sqlite
@@ -48,7 +50,7 @@ QueryWise turns plain-English questions into SQL, runs them, and retries with a 
 ### Terminal UI
 
 - Four-panel layout: Schema, AI Chat, SQL Preview, Results
-- SQL syntax highlighting (80+ keywords, 35+ functions, 20+ data types)
+- SQL syntax highlighting (70+ keywords, 30+ functions, 20+ data types)
 - Persistent query history with up/down navigation
 - **Query bookmarks**: save the last query with `:bookmark <label>`, list with Ctrl+B or `:bookmarks`, load with `:run <label or number>`
 - CSV export with Ctrl+E
@@ -57,8 +59,8 @@ QueryWise turns plain-English questions into SQL, runs them, and retries with a 
 ### Configurable
 
 - Ollama model selection via `ollama_model` in config.toml, the `OLLAMA_MODEL` environment variable, or `--model` (config.toml wins if several are set; Anthropic and OpenAI use a fixed model)
-- Works fully offline with Ollama (codellama, mistral, deepseek-coder)
-- Keybinding-driven workflow designed for speed
+- Works fully offline with Ollama (for example codellama or mistral)
+- Keyboard-driven: every action has a shortcut
 
 ## Installation
 
@@ -156,7 +158,7 @@ User Input (natural language or SQL)
 ├─ :explain ─────→ AI Agent ───→ Plain-English explanation
 ├─ :plan ────────→ EXPLAIN ────→ Execution plan
 │
-├─ SQL detected ──→ Safe mode check ──→ Execute
+├─ SQL detected ──→ Safe mode check (see #23) ──→ Execute
 │
 └─ Natural language ─→ AI Agent ──────────→ Generate SQL
                                               │
@@ -205,7 +207,7 @@ cargo clippy      # lint
 cargo fmt --check # format check
 ```
 
-Areas where help is needed: tab completion, multi-line editor, vim keybindings, demo GIF. See [ROADMAP.md](ROADMAP.md) for the full plan.
+Areas where help is needed: tab completion, multi-line editor, vim keybindings, demo GIF. The full plan is in the [roadmap issue](https://github.com/rohitgollarahalli/querywise/issues/32).
 
 ## Built With
 
