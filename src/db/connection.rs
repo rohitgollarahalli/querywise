@@ -211,7 +211,13 @@ impl Database {
     async fn fetch_read_only(&self, sql: &str) -> Result<Vec<AnyRow>> {
         let (begin, end) = match self.db_type.as_str() {
             "postgresql" => ("BEGIN READ ONLY", "ROLLBACK"),
-            "mysql" => ("START TRANSACTION READ ONLY", "ROLLBACK"),
+            // DDL on MySQL commits the open transaction before it runs, so a
+            // read-only transaction alone does not stop DROP or TRUNCATE. The
+            // session-level setting covers the new transaction the DDL runs in.
+            "mysql" => (
+                "SET SESSION transaction_read_only = ON; START TRANSACTION READ ONLY",
+                "ROLLBACK; SET SESSION transaction_read_only = OFF",
+            ),
             "sqlite" => ("PRAGMA query_only = ON", "PRAGMA query_only = OFF"),
             _ => return Err(PolicyError::UnknownDatabase.into()),
         };
