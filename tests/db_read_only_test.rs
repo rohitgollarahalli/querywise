@@ -2,7 +2,8 @@
 //!
 //! These tests need a running server, so they skip (with a note) unless
 //! `QW_TEST_POSTGRES_URL` / `QW_TEST_MYSQL_URL` is set. CI sets both in the
-//! `db-integration` job. The database-layer check needs the `test-db-layer`
+//! `db-integration` job, plus `QW_REQUIRE_DB=1` so a missing URL fails the
+//! job instead of skipping it. The database-layer check needs the `test-db-layer`
 //! cargo feature, so run them with:
 //!
 //!     cargo test --test db_read_only_test --features test-db-layer
@@ -10,6 +11,20 @@
 #![cfg(feature = "test-db-layer")]
 
 use querywise::db::Database;
+use querywise::policy::PolicyError;
+
+/// True if the error came from the SQL policy (layer 1), not the database.
+fn is_policy_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<PolicyError>().is_some()
+}
+
+/// True if the database refused the statement because the transaction or
+/// session is read-only. Postgres: SQLSTATE 25006 "read-only transaction".
+/// MySQL: error 1792 "...in a READ ONLY transaction".
+fn is_read_only_refusal(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_lowercase();
+    msg.contains("read-only transaction") || msg.contains("read only transaction")
+}
 
 /// Creates a uniquely named table with two rows and drops it when done.
 async fn with_table<F, Fut>(env_var: &str, tag: &str, body: F)
@@ -20,6 +35,9 @@ where
     let url = match std::env::var(env_var) {
         Ok(u) if !u.is_empty() => u,
         _ => {
+            if std::env::var("QW_REQUIRE_DB").as_deref() == Ok("1") {
+                panic!("{env_var} is not set but QW_REQUIRE_DB=1");
+            }
             println!("skipping: {env_var} is not set");
             return;
         }
@@ -71,7 +89,8 @@ async fn check_read_only(db: Database, table: String, is_postgres: bool) {
         format!("UPDATE {table} SET name = 'z'"),
         format!("DROP TABLE {table}"),
     ] {
-        assert!(db.execute_query(&sql).await.is_err(), "allowed: {sql}");
+        let err = db.execute_query(&sql).await.unwrap_err();
+        assert!(is_policy_error(&err), "{sql}: not a policy error: {err:#}");
     }
 
     // A second statement cannot ride along with a read.
@@ -88,15 +107,27 @@ async fn check_read_only(db: Database, table: String, is_postgres: bool) {
     } else {
         format!("WITH d AS (SELECT 1) DELETE FROM {table}")
     };
-    assert!(db.execute_query(&cte).await.is_err(), "allowed: {cte}");
+    let err = db.execute_query(&cte).await.unwrap_err();
+    assert!(is_policy_error(&err), "{cte}: not a policy error: {err:#}");
     assert_eq!(count(&db, &table).await, "2");
 
-    // Layer 2: with the policy skipped, the database itself refuses the write.
-    let res = db
-        .execute_read_only_unchecked(&format!("DELETE FROM {table}"))
-        .await;
-    assert!(res.is_err(), "database accepted a write in read-only mode");
-    assert_eq!(count(&db, &table).await, "2");
+    // Layer 2: with the policy skipped, the database itself refuses the
+    // write. DDL is included on purpose: on MySQL, DDL forces an implicit
+    // commit, which could end a read-only transaction before the statement runs.
+    for sql in [
+        format!("DELETE FROM {table}"),
+        format!("INSERT INTO {table} VALUES (3, 'c')"),
+        format!("UPDATE {table} SET name = 'z'"),
+        format!("TRUNCATE TABLE {table}"),
+        format!("DROP TABLE {table}"),
+    ] {
+        let err = db.execute_read_only_unchecked(&sql).await.unwrap_err();
+        assert!(
+            is_read_only_refusal(&err),
+            "{sql}: not refused as read-only: {err:#}"
+        );
+        assert_eq!(count(&db, &table).await, "2", "after {sql}");
+    }
 
     // With read-only off, writes go through.
     db.set_read_only(false);

@@ -78,6 +78,8 @@ QW_TEST_MYSQL_URL=mysql://user:pass@localhost/test \
   cargo test --test db_read_only_test --features test-db-layer -- --nocapture
 ```
 
+`test-db-layer` is for these tests only. It exposes a method that skips the SQL policy, so never turn it on in a build you ship or use (that includes `--all-features`).
+
 ## Project architecture
 
 ```

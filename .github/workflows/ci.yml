@@ -104,6 +104,7 @@ jobs:
     env:
       QW_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/querywise
       QW_TEST_MYSQL_URL: mysql://root:mysql@127.0.0.1:3306/querywise
+      QW_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
