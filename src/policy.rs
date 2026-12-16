@@ -3,11 +3,15 @@
 //! This is the first of two layers. It parses the SQL with `sqlparser` and
 //! only lets a single read statement through. The second layer is the
 //! database itself (a read-only transaction, or `PRAGMA query_only`), applied
-//! in `Database::execute_query`. A read-only database role is still the real
-//! permission boundary.
+//! in `Database::execute_query`.
+//!
+//! The function lists below are best-effort. Databases have too many
+//! functions with side effects to name them all, so a read-only database
+//! role is still the real permission boundary.
 
 use sqlparser::ast::{
-    Expr, ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableFactor, Visit, Visitor,
+    BinaryOperator, Expr, ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableFactor,
+    Visit, Visitor,
 };
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -66,6 +70,10 @@ pub enum PolicyError {
     LockingClause,
     #[error("blocked: the function {0}() has side effects (it can change state, run commands or touch files)")]
     ForbiddenFunction(String),
+    #[error("blocked: the function {0}() is not on the list of table functions allowed in FROM in read-only mode")]
+    ForbiddenTableFunction(String),
+    #[error("blocked: assigning a variable with := changes session state, so it is refused in read-only mode")]
+    VariableAssignment,
     #[error("blocked: MySQL executable comments (/*! ... */) run their contents as SQL, so they are refused in read-only mode")]
     ExecutableComment,
     #[error("blocked: unknown database type")]
@@ -91,6 +99,31 @@ const DENIED_FUNCTIONS: &[&str] = &[
     "pg_create_restore_point",
     "pg_notify",
     "pg_logical_emit_message",
+    "pg_promote",
+    "pg_export_snapshot",
+    "pg_import_system_collations",
+    "pg_log_backend_memory_contexts",
+    "pg_start_backup",
+    "pg_stop_backup",
+    "lowrite",
+    "loread",
+    "txid_current",
+    "pg_current_xact_id",
+    "query_to_xml",
+    "query_to_xml_and_xmlschema",
+    "query_to_xmlschema",
+    "cursor_to_xml",
+    "ts_stat",
+    "sys_exec",
+    "sys_eval",
+    "release_all_locks",
+    "is_free_lock",
+    "is_used_lock",
+    "master_pos_wait",
+    "source_pos_wait",
+    "wait_for_executed_gtid_set",
+    "wait_until_sql_thread_after_gtids",
+    "fts3_tokenizer",
     "lo_import",
     "lo_export",
     "lo_create",
@@ -116,7 +149,60 @@ const DENIED_FUNCTIONS: &[&str] = &[
 ];
 
 /// Prefixes of function families that are all denied.
-const DENIED_FUNCTION_PREFIXES: &[&str] = &["pg_advisory_", "pg_replication_slot", "dblink_"];
+const DENIED_FUNCTION_PREFIXES: &[&str] = &[
+    "pg_advisory_",
+    "pg_replication_slot",
+    "pg_logical_slot_",
+    "pg_ls_",
+    "pg_wal_",
+    "pg_stat_reset",
+    "pg_backup_",
+    "pg_file_",
+    "lo_",
+    "dblink_",
+];
+
+/// Table-valued functions allowed in FROM. Anything else in that position is
+/// refused, because a function there is still run by the server.
+const ALLOWED_TABLE_FUNCTIONS: &[&str] = &[
+    "generate_series",
+    "unnest",
+    "json_each",
+    "json_each_text",
+    "jsonb_each",
+    "jsonb_each_text",
+    "json_array_elements",
+    "json_array_elements_text",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "json_to_record",
+    "json_to_recordset",
+    "jsonb_to_record",
+    "jsonb_to_recordset",
+    "json_populate_record",
+    "json_populate_recordset",
+    "jsonb_populate_record",
+    "jsonb_populate_recordset",
+    "regexp_matches",
+    "regexp_split_to_table",
+    "string_to_table",
+    "pg_get_keywords",
+    "json_tree",
+    // SQLite pragma table-valued functions that only read.
+    "pragma_table_info",
+    "pragma_table_xinfo",
+    "pragma_index_list",
+    "pragma_index_info",
+    "pragma_index_xinfo",
+    "pragma_foreign_key_list",
+    "pragma_database_list",
+    "pragma_collation_list",
+    "pragma_function_list",
+    "pragma_module_list",
+    "pragma_pragma_list",
+    "pragma_table_list",
+    "pragma_compile_options",
+];
 
 /// Checks that `sql` is a single read-only statement.
 pub fn check_read_only(sql: &str, dialect: DbKind) -> Result<(), PolicyError> {
@@ -197,19 +283,34 @@ fn statement_name(stmt: &Statement) -> String {
 }
 
 fn check_function_name(name: &ObjectName) -> Result<(), PolicyError> {
-    let Some(last) = name.0.last() else {
+    let Some(n) = last_name(name) else {
         return Ok(());
-    };
-    let n = match last {
-        ObjectNamePart::Identifier(id) => id.value.to_ascii_lowercase(),
-        ObjectNamePart::Function(f) => f.name.value.to_ascii_lowercase(),
     };
     if DENIED_FUNCTIONS.contains(&n.as_str())
         || DENIED_FUNCTION_PREFIXES.iter().any(|p| n.starts_with(p))
+        || n.contains("replication_slot")
     {
         return Err(PolicyError::ForbiddenFunction(n));
     }
     Ok(())
+}
+
+fn last_name(name: &ObjectName) -> Option<String> {
+    name.0.last().map(|p| match p {
+        ObjectNamePart::Identifier(id) => id.value.to_ascii_lowercase(),
+        ObjectNamePart::Function(f) => f.name.value.to_ascii_lowercase(),
+    })
+}
+
+/// A function used as a table in FROM: denylist first, then the allowlist.
+fn check_table_function_name(name: &ObjectName) -> Result<(), PolicyError> {
+    check_function_name(name)?;
+    let n = last_name(name).unwrap_or_default();
+    if ALLOWED_TABLE_FUNCTIONS.contains(&n.as_str()) {
+        Ok(())
+    } else {
+        Err(PolicyError::ForbiddenTableFunction(n))
+    }
 }
 
 fn select_into_in(body: &SetExpr) -> bool {
@@ -252,26 +353,40 @@ impl Visitor for Walker {
     }
 
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<PolicyError> {
-        if let Expr::Function(f) = e {
-            if let Err(err) = check_function_name(&f.name) {
-                return ControlFlow::Break(err);
+        match e {
+            Expr::Function(f) => {
+                if let Err(err) = check_function_name(&f.name) {
+                    return ControlFlow::Break(err);
+                }
             }
+            Expr::BinaryOp {
+                op: BinaryOperator::Assignment,
+                ..
+            } => return ControlFlow::Break(PolicyError::VariableAssignment),
+            _ => {}
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<PolicyError> {
-        if let TableFactor::Table {
-            name,
-            args: Some(_),
-            ..
-        } = t
-        {
-            if let Err(err) = check_function_name(name) {
-                return ControlFlow::Break(err);
-            }
+        let res = match t {
+            TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            } => check_table_function_name(name),
+            TableFactor::Function { name, .. } => check_table_function_name(name),
+            TableFactor::TableFunction { expr, .. } => match expr {
+                Expr::Function(f) => check_table_function_name(&f.name),
+                // Not a plain function call: refuse rather than guess.
+                _ => Err(PolicyError::ForbiddenTableFunction("(expression)".into())),
+            },
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => ControlFlow::Break(e),
         }
-        ControlFlow::Continue(())
     }
 }
 
@@ -453,6 +568,148 @@ mod tests {
             blocked(&format!("SELECT {}", c), Sqlite);
             blocked(&format!("SELECT {}", mixed(c)), Sqlite);
         }
+    }
+
+    #[test]
+    fn blocks_table_functions_in_from_including_lateral() {
+        for sql in [
+            "SELECT * FROM t, LATERAL pg_read_file('/etc/passwd')",
+            "SELECT * FROM t CROSS JOIN LATERAL dblink_exec('dbname=x','delete from t')",
+            "SELECT * FROM t JOIN LATERAL dblink('a','b') AS d(x int) ON true",
+            "SELECT * FROM t, LATERAL nextval('s')",
+            "SELECT * FROM t, LATERAL PG_Read_File('/etc/passwd')",
+            "SELECT * FROM t, LATERAL pg_catalog.pg_ls_dir('/')",
+            "SELECT * FROM t, LATERAL my_custom_fn(1)",
+            "SELECT * FROM my_custom_fn(1)",
+            "SELECT * FROM pg_catalog.my_custom_fn(1) AS x",
+            "SELECT * FROM pg_read_file('/etc/passwd')",
+            "SELECT * FROM t, LATERAL f(1) WITH ORDINALITY x",
+            "SELECT * FROM ROWS FROM (pg_read_file('x'), generate_series(1,2)) AS r",
+            "SELECT * FROM t, LATERAL ROWS FROM (pg_read_file('x')) r",
+        ] {
+            blocked(sql, Postgres);
+        }
+        blocked("SELECT * FROM pragma_writable_thing('x')", Sqlite);
+        blocked("SELECT * FROM t, LATERAL pg_read_file('x')", MySql);
+        blocked("SELECT * FROM generate_series(1, pg_sleep(1))", Postgres);
+    }
+
+    #[test]
+    fn allows_safe_table_functions() {
+        allowed("SELECT * FROM generate_series(1,3)", Postgres);
+        allowed("SELECT * FROM generate_series(1,3) AS g(i)", Postgres);
+        allowed("SELECT * FROM pg_catalog.generate_series(1,3)", Postgres);
+        allowed(
+            "SELECT * FROM t, LATERAL generate_series(1, t.id)",
+            Postgres,
+        );
+        allowed(
+            "SELECT * FROM t, LATERAL jsonb_array_elements(t.j)",
+            Postgres,
+        );
+        allowed("SELECT * FROM unnest(ARRAY[1,2])", Postgres);
+        allowed("SELECT * FROM pragma_table_info('t')", Sqlite);
+        allowed("SELECT * FROM PRAGMA_INDEX_LIST('t')", Sqlite);
+        allowed(
+            "SELECT name FROM pragma_table_xinfo('t') WHERE pk = 1",
+            Sqlite,
+        );
+        allowed("SELECT * FROM json_each('[1,2]')", Sqlite);
+    }
+
+    #[test]
+    fn blocks_wider_function_families() {
+        let pg = [
+            "pg_ls_logdir()",
+            "pg_ls_waldir()",
+            "pg_promote()",
+            "pg_wal_replay_pause()",
+            "pg_wal_replay_resume()",
+            "pg_switch_wal()",
+            "pg_create_restore_point('x')",
+            "pg_drop_replication_slot('s')",
+            "pg_create_logical_replication_slot('s','x')",
+            "pg_create_physical_replication_slot('s')",
+            "pg_copy_logical_replication_slot('a','b')",
+            "pg_logical_slot_get_changes('s',null,null)",
+            "pg_replication_slot_advance('s', '0/0')",
+            "pg_logical_emit_message(true,'a','b')",
+            "pg_stat_reset()",
+            "pg_stat_reset_shared('bgwriter')",
+            "pg_backup_start('x')",
+            "pg_backup_stop()",
+            "pg_start_backup('x')",
+            "pg_stop_backup()",
+            "pg_import_system_collations('public')",
+            "pg_export_snapshot()",
+            "pg_file_write('/tmp/x','a',false)",
+            "pg_file_unlink('/tmp/x')",
+            "lo_from_bytea(0, 'x')",
+            "lo_open(1, 131072)",
+            "lowrite(1, 'x')",
+            "loread(1, 1)",
+            "lo_truncate(1, 0)",
+            "lo_get(1)",
+            "txid_current()",
+            "pg_current_xact_id()",
+            "pg_reload_conf()",
+            "pg_rotate_logfile()",
+            "pg_cancel_backend(1)",
+            "pg_terminate_backend(1)",
+            "pg_stat_file('x')",
+            "query_to_xml('delete from t', true, true, '')",
+            "query_to_xml_and_xmlschema('select 1', true, true, '')",
+            "query_to_xmlschema('select 1', true, true, '')",
+            "cursor_to_xml('c', 1, true, true, '')",
+            "ts_stat('select 1')",
+            "pg_log_backend_memory_contexts(1)",
+        ];
+        for c in pg {
+            for v in [c.to_string(), c.to_uppercase(), mixed(c)] {
+                blocked(&format!("SELECT {}", v), Postgres);
+                blocked(&format!("SELECT pg_catalog.{}", v), Postgres);
+            }
+        }
+        for c in [
+            "sys_exec('id')",
+            "sys_eval('id')",
+            "release_all_locks()",
+            "is_free_lock('a')",
+            "is_used_lock('a')",
+            "master_pos_wait('f', 1)",
+            "source_pos_wait('f', 1)",
+            "wait_for_executed_gtid_set('a')",
+            "wait_until_sql_thread_after_gtids('a')",
+        ] {
+            blocked(&format!("SELECT {}", c), MySql);
+            blocked(&format!("SELECT {}", mixed(c)), MySql);
+            blocked(&format!("SELECT db.{}", c), MySql);
+        }
+        blocked("SELECT fts3_tokenizer('x')", Sqlite);
+        blocked("SELECT FTS3_Tokenizer('x', x'00')", Sqlite);
+        // read-only helpers stay allowed
+        allowed("SELECT table_to_xml('t', true, false, '')", Postgres);
+        allowed("SELECT database_to_xml(true, false, '')", Postgres);
+        allowed("SELECT now(), current_database(), version()", Postgres);
+    }
+
+    #[test]
+    fn blocks_mysql_user_variable_assignment() {
+        blocked("SELECT @a := 5", MySql);
+        blocked("SELECT * FROM t WHERE (@a := id) > 0", MySql);
+        blocked("SELECT * FROM (SELECT @a := 1) s", MySql);
+        blocked("SELECT id FROM t ORDER BY (@n := @n + 1)", MySql);
+        allowed("SELECT @a", MySql);
+    }
+
+    #[test]
+    fn mysql_double_dash_without_space_is_minus_not_a_comment() {
+        // MySQL needs whitespace after `--` for a comment. If the parser
+        // read `--;` or `--1` as a comment it could hide a second statement.
+        allowed("SELECT 1 --1", MySql);
+        blocked("SELECT 1 --1; DROP TABLE t", MySql);
+        blocked("SELECT 1 --; DROP TABLE t", MySql);
+        allowed("SELECT 1 -- note", MySql);
     }
 
     fn mixed(s: &str) -> String {

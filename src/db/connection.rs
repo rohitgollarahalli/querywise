@@ -2,7 +2,8 @@ use super::schema::{ColumnInfo, SchemaInfo, TableInfo};
 use crate::policy::{check_read_only, DbKind, PolicyError};
 use anyhow::Result;
 use sqlx::any::{AnyPoolOptions, AnyRow};
-use sqlx::{AnyPool, Column, Row, ValueRef};
+use sqlx::pool::PoolConnection;
+use sqlx::{Any, AnyConnection, AnyPool, Column, Row, ValueRef};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sanitizes a SQL identifier to prevent injection attacks.
@@ -19,6 +20,40 @@ fn sanitize_identifier(name: &str) -> Result<String> {
         ));
     }
     Ok(format!("\"{}\"", name))
+}
+
+/// Holds a pooled connection while it is in read-only state. Unless the reset
+/// succeeded and `disarm` was called, dropping it closes the connection, so a
+/// cancelled or failed run never puts a read-only or mid-transaction
+/// connection back in the pool.
+struct ReadOnlyGuard {
+    conn: Option<PoolConnection<Any>>,
+    armed: bool,
+}
+
+impl ReadOnlyGuard {
+    fn new(conn: PoolConnection<Any>) -> Self {
+        Self {
+            conn: Some(conn),
+            armed: true,
+        }
+    }
+    fn conn(&mut self) -> &mut AnyConnection {
+        self.conn.as_mut().expect("connection present until drop")
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReadOnlyGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            if self.armed {
+                c.close_on_drop();
+            }
+        }
+    }
 }
 
 pub struct Database {
@@ -81,9 +116,9 @@ impl Database {
     }
 
     /// Runs `sql` with only the database-level read-only layer, skipping the
-    /// SQL policy. For tests that prove the second layer holds on its own.
-    #[doc(hidden)]
-    pub async fn execute_read_only_unchecked(&self, sql: &str) -> Result<QueryResult> {
+    /// SQL policy. Test-only, so library users cannot reach it.
+    #[cfg(test)]
+    async fn execute_read_only_unchecked(&self, sql: &str) -> Result<QueryResult> {
         self.run(sql, true).await
     }
 
@@ -159,13 +194,14 @@ impl Database {
             "sqlite" => ("PRAGMA query_only = ON", "PRAGMA query_only = OFF"),
             _ => return Err(PolicyError::UnknownDatabase.into()),
         };
-        let mut conn = self.pool.acquire().await?;
+        let mut guard = ReadOnlyGuard::new(self.pool.acquire().await?);
         // raw_sql sends plain text, not a prepared statement.
-        sqlx::raw_sql(begin).execute(&mut *conn).await?;
-        let result = sqlx::query(sql).fetch_all(&mut *conn).await;
-        if sqlx::raw_sql(end).execute(&mut *conn).await.is_err() {
-            // Do not hand a connection in an unknown state back to the pool.
-            conn.close_on_drop();
+        sqlx::raw_sql(begin).execute(guard.conn()).await?;
+        let result = sqlx::query(sql).fetch_all(guard.conn()).await;
+        // If the reset fails, or this future is dropped before it finishes,
+        // the guard closes the connection instead of pooling it.
+        if sqlx::raw_sql(end).execute(guard.conn()).await.is_ok() {
+            guard.disarm();
         }
         Ok(result?)
     }
@@ -364,5 +400,88 @@ mod tests {
         assert!(sanitize_identifier("users\"; DROP TABLE").is_err());
         assert!(sanitize_identifier("users\0evil").is_err());
         assert!(sanitize_identifier("users\\evil").is_err());
+    }
+
+    fn temp_db_url(name: &str) -> (std::path::PathBuf, String) {
+        let path = std::env::temp_dir().join(format!(
+            "querywise-conn-{}-{}-{}.db",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite:{}?mode=rwc", path.display());
+        (path, url)
+    }
+
+    async fn first_cell(db: &Database, sql: &str) -> String {
+        db.execute_query(sql).await.unwrap().rows[0][0].clone()
+    }
+
+    #[tokio::test]
+    async fn database_layer_blocks_writes_even_if_the_policy_is_skipped() {
+        let (path, url) = temp_db_url("layer2");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        db.execute_query("INSERT INTO t (name) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        // Bypasses the SQL policy on purpose: only PRAGMA query_only stands here.
+        let err = db
+            .execute_read_only_unchecked("DELETE FROM t")
+            .await
+            .unwrap_err()
+            .to_string()
+            .to_lowercase();
+        assert!(
+            err.contains("readonly") || err.contains("read-only") || err.contains("read only"),
+            "{}",
+            err
+        );
+        assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "2");
+        // The pragma must not stick to the pooled connection afterwards.
+        db.execute_query("INSERT INTO t (name) VALUES ('c')")
+            .await
+            .unwrap();
+        assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "3");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_only_run_does_not_leave_the_connection_read_only() {
+        let (path, url) = temp_db_url("cancel");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        // A slow query, dropped by the timeout after PRAGMA query_only = ON.
+        let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000) SELECT count(*) FROM c";
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            db.execute_read_only_unchecked(slow),
+        )
+        .await;
+        assert!(r.is_err(), "the query should have been cancelled");
+        // Check every pooled connection, not just the next one handed out.
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            held.push(db.pool.acquire().await.unwrap());
+        }
+        for conn in held.iter_mut() {
+            let row = sqlx::query("PRAGMA query_only")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            let v: i64 = row.try_get(0).unwrap();
+            assert_eq!(v, 0, "a pooled connection kept query_only = ON");
+        }
+        drop(held);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }

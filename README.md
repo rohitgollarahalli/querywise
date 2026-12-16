@@ -54,7 +54,7 @@ QueryWise turns plain-English questions into SQL, runs them, and retries with a 
 - Persistent query history with up/down navigation
 - **Query bookmarks**: save the last query with `:bookmark <label>`, list with Ctrl+B or `:bookmarks`, load with `:run <label or number>`
 - CSV export with Ctrl+E
-- Safe mode (on by default) allows one read-only statement at a time, checked with a SQL parser, and asks the database to refuse writes. `--allow-writes` or Ctrl+S turns it off. A read-only database role is still the real permission boundary.
+- Safe mode (on by default) allows one read-only statement at a time, checked with a SQL parser, and asks the database to refuse writes. `--allow-writes` or Ctrl+S turns it off. The list of blocked functions is best-effort, so use a read-only database role as the real permission boundary.
 
 ### Configurable
 

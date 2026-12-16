@@ -100,27 +100,3 @@ async fn turning_read_only_off_allows_writes_again() {
     db.execute_query("DELETE FROM t").await.unwrap();
     assert_eq!(count(&db).await, "0");
 }
-
-#[tokio::test]
-async fn database_layer_blocks_writes_even_if_the_policy_is_skipped() {
-    let tmp = TempDb::new("layer2");
-    let db = seeded(&tmp).await;
-    // Bypasses the SQL policy on purpose: only PRAGMA query_only stands here.
-    let err = db
-        .execute_read_only_unchecked("DELETE FROM t")
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().to_lowercase().contains("readonly")
-            || err.to_string().to_lowercase().contains("read-only")
-            || err.to_string().to_lowercase().contains("read only"),
-        "{}",
-        err
-    );
-    assert_eq!(count(&db).await, "2");
-    // The pragma must not stick to the pooled connection afterwards.
-    db.execute_query("INSERT INTO t (name) VALUES ('c')")
-        .await
-        .unwrap();
-    assert_eq!(count(&db).await, "3");
-}
