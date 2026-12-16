@@ -4,12 +4,10 @@ all-features = true
 [advisories]
 version = 2
 ignore = [
-    # rsa Marvin timing attack: only pulled by sqlx-mysql 0.8.6 (pins rsa ^0.9); no fixed 0.9.x, needs a sqlx release on rsa 0.10.
-    "RUSTSEC-2023-0071",
-    # Bundled SQLite CVE: sqlx-sqlite 0.8.6 pins libsqlite3-sys ^0.30.1; fix is in 0.39 and needs a newer sqlx. Local-file attack only.
-    "RUSTSEC-2026-0459",
-    # chrono unmaintained, no safe upgrade; direct dependency, migration to jiff/time tracked separately.
-    "RUSTSEC-2026-0543",
+    # All three tracked in #47. sqlx 0.9.1 fixes the first two but needs Rust 1.94 (our MSRV is 1.88).
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 Marvin timing attack, reached via sqlx-mysql 0.8.6 auth; no fixed 0.9.x; sqlx 0.9 moves to rsa 0.10 (#47)" },
+    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite bug triggered by a crafted .db/-wal file, a real path for a DB client; sqlx 0.8.6 pins libsqlite3-sys 0.30; until #47 only open SQLite files you trust" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no safe upgrade; direct dependency, replacement tracked in #47" },
 ]
 
 [licenses]

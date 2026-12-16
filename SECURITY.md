@@ -19,7 +19,11 @@ This is a one-maintainer project, so replies are best effort; we aim for a first
 
 ## Known dependency advisories
 
-`cargo deny check advisories` currently reports advisories in dependencies, including the TLS stack. They are tracked in #36 and that CI check does not block until they are fixed.
+The advisories CI check blocks on any new advisory. Three known ones are accepted for now, with reasons in `deny.toml`, and tracked in #47:
+
+- A bug in the SQLite library bundled through sqlx can be triggered by a crafted database file. Until #47 is fixed, only open SQLite files you trust with querywise.
+- A timing side channel in the `rsa` crate used by sqlx's MySQL login.
+- `chrono` is unmaintained.
 
 ## Supported versions
 
