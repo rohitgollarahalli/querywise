@@ -3,6 +3,14 @@ all-features = true
 
 [advisories]
 version = 2
+ignore = [
+    # rsa Marvin timing attack: only pulled by sqlx-mysql 0.8.6 (pins rsa ^0.9); no fixed 0.9.x, needs a sqlx release on rsa 0.10.
+    "RUSTSEC-2023-0071",
+    # Bundled SQLite CVE: sqlx-sqlite 0.8.6 pins libsqlite3-sys ^0.30.1; fix is in 0.39 and needs a newer sqlx. Local-file attack only.
+    "RUSTSEC-2026-0459",
+    # chrono unmaintained, no safe upgrade; direct dependency, migration to jiff/time tracked separately.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
