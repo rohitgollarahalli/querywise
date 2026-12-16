@@ -70,7 +70,7 @@ jobs:
       # need a dependency update first (tracked in a follow-up issue). Remove
       # continue-on-error once that lands.
       - uses: EmbarkStudios/cargo-deny-action@v2
-        continue-on-error: true
+        continue-on-error: true  # remove when #36 lands
         with:
           command: check advisories
 
