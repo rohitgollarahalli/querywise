@@ -199,7 +199,7 @@ src/
 
 ## Contributing
 
-Contributions welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup instructions.
+Contributions welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup instructions. To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ```bash
 cargo test        # run tests

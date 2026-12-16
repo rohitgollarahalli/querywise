@@ -13,6 +13,7 @@ This guide will get you from zero to your first merged PR.
 - [Code standards](#code-standards)
 - [Commit conventions](#commit-conventions)
 - [Pull request process](#pull-request-process)
+- [AI-assisted contributions](#ai-assisted-contributions)
 - [Getting help](#getting-help)
 
 ## Finding something to work on
@@ -34,7 +35,7 @@ The best place to start is the [Issues](https://github.com/rohitgollarahalli/que
 
 ### Prerequisites
 
-- **Rust 1.75 or later.** Install via [rustup](https://rustup.rs/): `rustup update stable`
+- **Rust 1.88 or later** (the minimum supported version, checked in CI). Install via [rustup](https://rustup.rs/): `rustup update stable`
 - **A database for testing.** SQLite works out of the box with no setup. PostgreSQL and MySQL are optional.
 - **An AI provider (optional).** Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or run [Ollama](https://ollama.ai) locally. QueryWise works without an AI provider; you just cannot use natural language queries.
 
@@ -62,12 +63,20 @@ cargo run -- -f ./test.db --ai-provider ollama --model codellama
 ### Run the test suite
 
 ```bash
-cargo test              # run all tests
-cargo clippy            # lint (must pass with zero warnings)
-cargo fmt --check       # formatting check
+cargo fmt --check                          # formatting
+cargo clippy --all-targets -- -D warnings  # lint, zero warnings
+cargo test                                 # all tests
 ```
 
-All three must pass before you open a PR. CI runs these automatically.
+All three must pass before you open a PR. CI runs them automatically, plus a minimum-Rust-version build, `cargo deny`, and read-only tests against real PostgreSQL and MySQL.
+
+The PostgreSQL and MySQL tests skip unless you point them at a server you do not mind creating a table in:
+
+```bash
+QW_TEST_POSTGRES_URL=postgres://user:pass@localhost/test \
+QW_TEST_MYSQL_URL=mysql://user:pass@localhost/test \
+  cargo test --test db_read_only_test --features test-db-layer -- --nocapture
+```
 
 ## Project architecture
 
@@ -123,7 +132,7 @@ src/
 3. **Make your changes.** Write code, add tests, update docs.
 4. **Test everything:**
    ```bash
-   cargo test && cargo clippy -- -D warnings && cargo fmt --check
+   cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
    ```
 5. **Commit with a conventional message** (see below)
 6. **Push and open a PR** against `main`
@@ -144,6 +153,8 @@ src/
 - Use `#[cfg(test)] mod tests { ... }` at the bottom of the file.
 - Integration tests go in the `tests/` directory at the project root.
 - Aim for test names that describe behavior: `test_sanitize_identifier_rejects_double_quotes` not `test_sanitize_1`.
+
+For a bug fix, write the failing test first, see it fail for the right reason, then fix the code. The test is the proof that the bug is gone and stays gone.
 
 ### Documentation
 
@@ -179,8 +190,8 @@ Keep the subject line under 72 characters. Use the body for details if needed.
 
 ## Pull request process
 
-1. **Link the issue.** If your PR addresses an open issue, include `Closes #N` in the PR description.
-2. **Keep PRs focused.** One feature or fix per PR. If you find an unrelated bug while working, open a separate issue.
+1. **Link the issue.** If your PR addresses an open issue, include `Fixes #N` in the PR description.
+2. **Keep PRs focused.** One topic per PR. If you find an unrelated bug while working, open a separate issue.
 3. **Describe what changed and why.** The PR description should explain your approach so reviewers can follow along.
 4. **All CI checks must pass.** The PR will not be reviewed until tests, clippy, and formatting all pass.
 5. **Be responsive to feedback.** The maintainer may request changes. This is normal and constructive.
@@ -199,11 +210,26 @@ Keep the subject line under 72 characters. Use the body for details if needed.
 - Failing CI
 - Changes that break existing functionality without discussion
 
+## AI-assisted contributions
+
+AI tools are fine to use. The rules are the same as for any code you submit:
+
+- You must understand every line and be able to explain it in review.
+- Run the tests yourself. Do not rely on the tool saying they pass.
+- If AI wrote a substantial part of the change, say so in the PR description.
+- Never submit generated code you have not read and reviewed.
+
+Maintainers may close low-effort generated PRs without a long discussion.
+
 ## Getting help
 
 - **Open an issue** with your question. There are no stupid questions.
 - **Start a discussion** in the [Issues](https://github.com/rohitgollarahalli/querywise/issues) tab if you want feedback on an approach before coding.
 - **Read the code.** The codebase is under 2,000 lines of Rust. You can read the entire thing in an afternoon.
+
+## Conduct and security
+
+Be kind: see the [Code of Conduct](CODE_OF_CONDUCT.md). To report a vulnerability, follow [SECURITY.md](SECURITY.md) and do not open a public issue.
 
 ## License
 
