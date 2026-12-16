@@ -214,9 +214,10 @@ impl Database {
             // DDL on MySQL commits the open transaction before it runs, so a
             // read-only transaction alone does not stop DROP or TRUNCATE. The
             // session-level setting covers the new transaction the DDL runs in.
+            // The statement form (not the variable) also works on MariaDB < 11.1.
             "mysql" => (
-                "SET SESSION transaction_read_only = ON; START TRANSACTION READ ONLY",
-                "ROLLBACK; SET SESSION transaction_read_only = OFF",
+                "SET SESSION TRANSACTION READ ONLY; START TRANSACTION READ ONLY",
+                "ROLLBACK; SET SESSION TRANSACTION READ WRITE",
             ),
             "sqlite" => ("PRAGMA query_only = ON", "PRAGMA query_only = OFF"),
             _ => return Err(PolicyError::UnknownDatabase.into()),
