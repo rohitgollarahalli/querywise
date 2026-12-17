@@ -16,6 +16,10 @@ pub struct AppConfig {
     pub statement_timeout_secs: Option<u64>,
 }
 
+/// Longest statement timeout: 24 days, which stays below Postgres's
+/// `statement_timeout` maximum of i32::MAX milliseconds (about 24.8 days).
+pub const MAX_STATEMENT_TIMEOUT_SECS: u64 = 2_073_600;
+
 impl AppConfig {
     pub fn load() -> Result<Self> {
         let path = Self::config_path()?;
@@ -91,7 +95,7 @@ impl AppConfig {
 
     pub fn resolved_statement_timeout(&self) -> std::time::Duration {
         match self.statement_timeout_secs {
-            Some(n) if n > 0 => std::time::Duration::from_secs(n),
+            Some(n) if n > 0 => std::time::Duration::from_secs(n.min(MAX_STATEMENT_TIMEOUT_SECS)),
             _ => crate::db::DEFAULT_STATEMENT_TIMEOUT,
         }
     }
@@ -129,6 +133,18 @@ mod tests {
         let c: AppConfig = toml::from_str("max_rows = 50\nstatement_timeout_secs = 5").unwrap();
         assert_eq!(c.resolved_max_rows(), 50);
         assert_eq!(c.resolved_statement_timeout().as_secs(), 5);
+    }
+
+    #[test]
+    fn statement_timeout_is_clamped_to_24_days() {
+        let mut c = AppConfig {
+            statement_timeout_secs: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(c.resolved_statement_timeout().as_secs(), 2_073_600);
+        assert!(c.resolved_statement_timeout().as_millis() < i32::MAX as u128);
+        c.statement_timeout_secs = Some(2_073_601);
+        assert_eq!(c.resolved_statement_timeout().as_secs(), 2_073_600);
     }
 
     #[test]

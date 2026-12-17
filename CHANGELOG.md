@@ -8,8 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Row cap (default 1000, `max_rows` in config.toml): rows are streamed and reading stops at the cap; the TUI result line and `-e` output say when results were cut.
-- Statement timeout (default 30 s, `statement_timeout_secs`): queries that run too long are cancelled with "query timed out after N s". Safe mode also sets `statement_timeout` on PostgreSQL.
+- Row cap (default 1000, `max_rows` in config.toml): rows are streamed and cut client-side at the cap; the TUI result line and `-e` output say when results were cut.
+- Statement timeout (default 30 s, `statement_timeout_secs`): QueryWise stops waiting after this long and reports "query timed out after N s". The database may still finish the query, so a write may still be applied. Timed-out queries are not sent to the AI auto-fix. In safe mode on PostgreSQL the server also stops the query (`statement_timeout`). Values above 24 days are capped.
 
 ## [0.1.0] - 2026-06-21
 

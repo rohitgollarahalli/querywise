@@ -10,8 +10,32 @@ use std::time::Duration;
 
 /// Default cap on rows returned by one query.
 pub const DEFAULT_MAX_ROWS: usize = 1000;
-/// Default time one query may run before it is cancelled.
+/// Default time QueryWise waits for one query before it gives up.
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Errors callers may want to tell apart from a plain database error.
+/// They travel inside `anyhow::Error`; use `downcast_ref::<QueryError>()`.
+#[derive(Debug, thiserror::Error)]
+pub enum QueryError {
+    /// QueryWise stopped waiting. The database may still finish the query.
+    #[error(
+        "query timed out after {}; the database may still finish it, so a write may still be applied",
+        format_timeout(*.after)
+    )]
+    Timeout { after: Duration },
+    /// No connection was free within the pool's acquire timeout.
+    #[error("the database is still busy (maybe with an earlier query that timed out); try again in a moment")]
+    Busy,
+}
+
+impl QueryError {
+    pub fn is_timeout(err: &anyhow::Error) -> bool {
+        matches!(
+            err.downcast_ref::<QueryError>(),
+            Some(QueryError::Timeout { .. })
+        )
+    }
+}
 
 /// Sanitizes a SQL identifier to prevent injection attacks.
 /// Rejects names containing double quotes, null bytes, or backslashes
@@ -29,10 +53,10 @@ fn sanitize_identifier(name: &str) -> Result<String> {
     Ok(format!("\"{}\"", name))
 }
 
-/// Holds a pooled connection while it is in read-only state. Unless the reset
-/// succeeded and `disarm` was called, dropping it closes the connection, so a
-/// cancelled or failed run never puts a read-only or mid-transaction
-/// connection back in the pool.
+/// Holds a pooled connection for one run. Unless the run ended cleanly and
+/// `disarm` was called, dropping it closes the connection, so a cancelled,
+/// timed-out, cut-short or failed run never puts a read-only, mid-transaction
+/// or mid-result connection back in the pool.
 ///
 /// Exception: an in-memory SQLite database lives and dies with its single
 /// connection, so closing it would destroy all the data. There the guard
@@ -110,7 +134,7 @@ impl Database {
             read_only: AtomicBool::new(false),
             in_memory,
             max_rows: AtomicUsize::new(DEFAULT_MAX_ROWS),
-            timeout_ms: AtomicU64::new(DEFAULT_STATEMENT_TIMEOUT.as_millis() as u64),
+            timeout_ms: AtomicU64::new(millis_saturating(DEFAULT_STATEMENT_TIMEOUT)),
         })
     }
 
@@ -120,7 +144,7 @@ impl Database {
     pub fn set_limits(&self, max_rows: usize, timeout: Duration) {
         self.max_rows.store(max_rows.max(1), Ordering::SeqCst);
         self.timeout_ms
-            .store((timeout.as_millis() as u64).max(1), Ordering::SeqCst);
+            .store(millis_saturating(timeout).max(1), Ordering::SeqCst);
     }
 
     fn timeout(&self) -> Duration {
@@ -162,34 +186,28 @@ impl Database {
         let start = std::time::Instant::now();
         let max_rows = self.max_rows.load(Ordering::SeqCst);
         let timeout = self.timeout();
-        // The timeout wraps the whole run. If it fires, the future is dropped:
-        // a read-only run then drops its guard still armed, which closes the
-        // connection instead of pooling it (see `ReadOnlyGuard`).
-        let fetched = tokio::time::timeout(timeout, async {
-            if read_only {
-                self.fetch_read_only(sql, max_rows, timeout).await
-            } else if self.in_memory {
-                // A cancelled read-only run may have left `query_only = ON` on
-                // the only connection (it cannot be closed without losing the
-                // data), so switch it off explicitly before a normal run.
-                let mut conn = self.pool.acquire().await?;
-                sqlx::raw_sql("PRAGMA query_only = OFF")
-                    .execute(&mut *conn)
-                    .await?;
-                collect_capped(sqlx::query(sql).fetch(&mut *conn), max_rows).await
-            } else {
-                collect_capped(sqlx::query(sql).fetch(&self.pool), max_rows).await
-            }
-        })
+        // Acquire outside the timeout: the pool has its own acquire timeout,
+        // and waiting for a busy pool must not be reported as a slow query.
+        let conn = self.pool.acquire().await.map_err(|e| match e {
+            sqlx::Error::PoolTimedOut => anyhow::Error::from(QueryError::Busy),
+            other => other.into(),
+        })?;
+        let mut guard = ReadOnlyGuard::new(conn, !self.in_memory);
+        // If the timeout fires, the inner future is dropped and the guard
+        // stays armed, so the connection is closed instead of pooled.
+        let fetched = tokio::time::timeout(
+            timeout,
+            self.run_on(guard.conn(), sql, read_only, max_rows, timeout),
+        )
         .await;
         let (rows, truncated) = match fetched {
-            Ok(r) => r?,
-            Err(_) => {
-                return Err(anyhow::anyhow!(
-                    "query timed out after {}",
-                    format_timeout(timeout)
-                ))
+            Ok((result, clean)) => {
+                if clean {
+                    guard.disarm();
+                }
+                result?
             }
+            Err(_) => return Err(QueryError::Timeout { after: timeout }.into()),
         };
         let duration = start.elapsed();
 
@@ -246,25 +264,50 @@ impl Database {
         })
     }
 
-    /// Runs one query on a single pooled connection with the database's own
-    /// read-only switch on, then puts the connection back as it was:
-    /// Postgres and MySQL use a READ ONLY transaction that is always rolled
-    /// back, SQLite uses `PRAGMA query_only`.
-    async fn fetch_read_only(
+    /// Runs one query on `conn`. In read-only mode it first switches the
+    /// database's own read-only switch on and afterwards puts the connection
+    /// back as it was: Postgres and MySQL use a READ ONLY transaction that is
+    /// always rolled back, SQLite uses `PRAGMA query_only`.
+    ///
+    /// Returns the result and whether the connection is clean enough to go
+    /// back in the pool.
+    async fn run_on(
         &self,
+        conn: &mut AnyConnection,
         sql: &str,
+        read_only: bool,
         max_rows: usize,
         timeout: Duration,
-    ) -> Result<(Vec<AnyRow>, bool)> {
+    ) -> (Result<(Vec<AnyRow>, bool)>, bool) {
+        let is_sqlite = self.db_type == "sqlite";
+        if !read_only {
+            if self.in_memory {
+                // A cancelled read-only run may have left `query_only = ON` on
+                // the only connection (it cannot be closed without losing the
+                // data), so switch it off explicitly before a normal run.
+                if let Err(e) = sqlx::raw_sql("PRAGMA query_only = OFF")
+                    .execute(&mut *conn)
+                    .await
+                {
+                    return (Err(e.into()), false);
+                }
+            }
+            let result = collect_capped(sqlx::query(sql).fetch(&mut *conn), max_rows).await;
+            // Same reasoning as below: a cut-short stream on Postgres/MySQL
+            // leaves the rest of the result in flight, so close the connection.
+            let clean = is_sqlite || !matches!(result, Ok((_, true)));
+            return (result, clean);
+        }
         let (begin, end) = match self.db_type.as_str() {
             // SET LOCAL ends with the transaction, so the server-side timeout
-            // never outlives this run. MySQL's max_execution_time only covers
-            // SELECT and is session-wide, so it would need its own reset; MySQL
+            // never outlives this run. It is capped at i32::MAX ms, the most
+            // Postgres accepts. MySQL's max_execution_time only covers SELECT
+            // and is session-wide, so it would need its own reset; MySQL
             // relies on the client-side timeout instead.
             "postgresql" => (
                 format!(
                     "BEGIN READ ONLY; SET LOCAL statement_timeout = {}",
-                    timeout.as_millis().max(1)
+                    postgres_timeout_ms(timeout)
                 ),
                 "ROLLBACK",
             ),
@@ -280,21 +323,24 @@ impl Database {
                 "PRAGMA query_only = ON".to_string(),
                 "PRAGMA query_only = OFF",
             ),
-            _ => return Err(PolicyError::UnknownDatabase.into()),
+            _ => return (Err(PolicyError::UnknownDatabase.into()), true),
         };
-        let mut guard = ReadOnlyGuard::new(self.pool.acquire().await?, !self.in_memory);
         // raw_sql sends plain text, not a prepared statement.
-        sqlx::raw_sql(&begin).execute(guard.conn()).await?;
-        // The stream is dropped inside `collect_capped`, before the reset below
-        // runs on the same connection, so stopping at the cap cannot leave the
-        // connection mid-query.
-        let result = collect_capped(sqlx::query(sql).fetch(guard.conn()), max_rows).await;
-        // If the reset fails, or this future is dropped before it finishes,
-        // the guard closes the connection instead of pooling it.
-        if sqlx::raw_sql(end).execute(guard.conn()).await.is_ok() {
-            guard.disarm();
+        if let Err(e) = sqlx::raw_sql(&begin).execute(&mut *conn).await {
+            return (Err(e.into()), false);
         }
-        result
+        // The stream is dropped inside `collect_capped`, before the reset below
+        // runs on the same connection.
+        let result = collect_capped(sqlx::query(sql).fetch(&mut *conn), max_rows).await;
+        // Postgres and MySQL keep sending the rest of a result the client
+        // stopped reading, so after a cut-short run the connection is not
+        // safe to reset or reuse: leave it unclean and the guard closes it.
+        // SQLite finalizes the statement when the stream is dropped.
+        if !is_sqlite && matches!(result, Ok((_, true))) {
+            return (result, false);
+        }
+        let clean = sqlx::raw_sql(end).execute(&mut *conn).await.is_ok();
+        (result, clean)
     }
 
     pub async fn introspect(&self) -> Result<SchemaInfo> {
@@ -482,6 +528,16 @@ where
         rows.push(row);
     }
     Ok((rows, false))
+}
+
+/// Milliseconds in `d`, saturating at `u64::MAX` instead of truncating.
+fn millis_saturating(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Value for Postgres `statement_timeout` (milliseconds, at most i32::MAX).
+fn postgres_timeout_ms(d: Duration) -> u64 {
+    millis_saturating(d).clamp(1, i32::MAX as u64)
 }
 
 fn format_timeout(d: Duration) -> String {
@@ -739,8 +795,9 @@ mod tests {
             let db = db_with_rows(&url, 1).await;
             db.set_limits(1000, std::time::Duration::from_millis(100));
             db.set_read_only(read_only);
-            let err = db.execute_query(SLOW).await.unwrap_err().to_string();
-            assert!(err.contains("timed out"), "{}", err);
+            let err = db.execute_query(SLOW).await.unwrap_err();
+            assert!(QueryError::is_timeout(&err), "{}", err);
+            assert!(err.to_string().contains("a write may still be applied"));
             db.set_read_only(false);
             db.set_limits(1000, std::time::Duration::from_secs(30));
             db.execute_query("INSERT INTO t (name) VALUES ('after')")
@@ -753,23 +810,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_in_memory_keeps_the_database_usable() {
+    async fn timeout_in_memory_is_typed_and_next_query_is_never_a_false_timeout() {
         let db = db_with_rows("sqlite::memory:", 1).await;
         db.set_limits(1000, std::time::Duration::from_millis(20));
         db.set_read_only(true);
         let err = db
             .execute_query(&SLOW.replace("50000000", "4000000"))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("timed out"), "{}", err);
+            .unwrap_err();
+        assert!(QueryError::is_timeout(&err), "{}", err);
         db.set_read_only(false);
         // The cancelled query may still be finishing on the one connection
-        // (it cannot be closed), so the next run waits for it.
-        db.set_limits(1000, std::time::Duration::from_secs(60));
-        db.execute_query("INSERT INTO t (name) VALUES ('after')")
+        // (it cannot be closed): the next run waits for it. It must either
+        // work or say the database is busy, never claim it timed out.
+        db.set_limits(1000, std::time::Duration::from_secs(30));
+        if let Err(e) = db
+            .execute_query("INSERT INTO t (name) VALUES ('after')")
             .await
+        {
+            assert!(
+                matches!(e.downcast_ref::<QueryError>(), Some(QueryError::Busy)),
+                "{}",
+                e
+            );
+        }
+    }
+
+    #[test]
+    fn set_limits_saturates_and_floors() {
+        let db = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Database::connect("sqlite::memory:"))
             .unwrap();
-        assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "2");
+        db.set_limits(0, Duration::ZERO);
+        assert_eq!(db.max_rows.load(Ordering::SeqCst), 1);
+        assert_eq!(db.timeout_ms.load(Ordering::SeqCst), 1);
+        db.set_limits(5, Duration::MAX);
+        assert_eq!(db.timeout_ms.load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(postgres_timeout_ms(Duration::MAX), i32::MAX as u64);
+        assert_eq!(postgres_timeout_ms(Duration::ZERO), 1);
+        assert_eq!(postgres_timeout_ms(Duration::from_secs(5)), 5000);
+    }
+
+    async fn assert_write_refused(db: &Database) {
+        let err = db
+            .execute_read_only_unchecked("INSERT INTO t (name) VALUES ('sneaky')")
+            .await
+            .unwrap_err()
+            .to_string()
+            .to_lowercase();
+        assert!(
+            err.contains("attempt to write a readonly database"),
+            "{}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_still_enforced_after_a_truncated_safe_run() {
+        let (path, url) = temp_db_url("ro-trunc");
+        let db = db_with_rows(&url, 10).await;
+        db.set_limits(2, Duration::from_secs(30));
+        db.set_read_only(true);
+        assert!(
+            db.execute_query("SELECT id FROM t")
+                .await
+                .unwrap()
+                .truncated
+        );
+        for _ in 0..6 {
+            assert_write_refused(&db).await;
+        }
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn read_only_still_enforced_after_a_timed_out_safe_run() {
+        let (path, url) = temp_db_url("ro-timeout");
+        let db = db_with_rows(&url, 1).await;
+        db.set_limits(1000, Duration::from_millis(50));
+        db.set_read_only(true);
+        let err = db.execute_query(SLOW).await.unwrap_err();
+        assert!(QueryError::is_timeout(&err), "{}", err);
+        for _ in 0..6 {
+            assert_write_refused(&db).await;
+        }
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }
