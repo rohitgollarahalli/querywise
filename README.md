@@ -144,7 +144,13 @@ anthropic_api_key = "sk-ant-..."
 # ollama_model = "codellama"
 
 # default_ai_provider = "anthropic"  # or "openai" or "ollama"; used when --ai-provider is not given
+
+# Limits for every query (TUI and -e)
+# max_rows = 1000                # most rows one query returns; extra rows are dropped and the result says it was cut. Missing or 0 = 1000
+# statement_timeout_secs = 30    # seconds before a query is cancelled with "query timed out". Missing or 0 = 30
 ```
+
+The row cap streams rows and stops reading at the limit, so a huge result never fills memory. The timeout is enforced by QueryWise for all databases; in safe mode PostgreSQL also gets `SET LOCAL statement_timeout`. MySQL relies on the client-side timeout only (`max_execution_time` covers SELECT only and is session-wide).
 
 Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 

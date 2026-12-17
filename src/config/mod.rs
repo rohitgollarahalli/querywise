@@ -10,6 +10,10 @@ pub struct AppConfig {
     pub ollama_url: Option<String>,
     pub ollama_model: Option<String>,
     pub default_ai_provider: Option<String>,
+    /// Most rows one query returns. Missing or 0 means the default (1000).
+    pub max_rows: Option<usize>,
+    /// Seconds one query may run. Missing or 0 means the default (30).
+    pub statement_timeout_secs: Option<u64>,
 }
 
 impl AppConfig {
@@ -78,6 +82,20 @@ impl AppConfig {
             .unwrap_or_else(|| "anthropic".to_string())
     }
 
+    pub fn resolved_max_rows(&self) -> usize {
+        match self.max_rows {
+            Some(n) if n > 0 => n,
+            _ => crate::db::DEFAULT_MAX_ROWS,
+        }
+    }
+
+    pub fn resolved_statement_timeout(&self) -> std::time::Duration {
+        match self.statement_timeout_secs {
+            Some(n) if n > 0 => std::time::Duration::from_secs(n),
+            _ => crate::db::DEFAULT_STATEMENT_TIMEOUT,
+        }
+    }
+
     pub fn config_path() -> Result<PathBuf> {
         let dir = dirs::config_dir()
             .ok_or_else(|| anyhow::anyhow!("Could not find config directory"))?
@@ -97,6 +115,20 @@ mod tests {
         let err = AppConfig::parse_for_warning(text).unwrap_err();
         assert!(err.contains("line 2"), "{}", err);
         assert!(!err.contains("SECRET"), "{}", err);
+    }
+
+    #[test]
+    fn limits_default_when_missing_or_zero() {
+        let mut c = AppConfig::default();
+        assert_eq!(c.resolved_max_rows(), 1000);
+        assert_eq!(c.resolved_statement_timeout().as_secs(), 30);
+        c.max_rows = Some(0);
+        c.statement_timeout_secs = Some(0);
+        assert_eq!(c.resolved_max_rows(), 1000);
+        assert_eq!(c.resolved_statement_timeout().as_secs(), 30);
+        let c: AppConfig = toml::from_str("max_rows = 50\nstatement_timeout_secs = 5").unwrap();
+        assert_eq!(c.resolved_max_rows(), 50);
+        assert_eq!(c.resolved_statement_timeout().as_secs(), 5);
     }
 
     #[test]

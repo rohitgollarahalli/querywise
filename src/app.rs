@@ -58,6 +58,10 @@ impl App {
         let db = Database::connect(&conn_url).await?;
         let schema = db.introspect().await?;
         let (config, config_warning) = AppConfig::load_with_warning();
+        db.set_limits(
+            config.resolved_max_rows(),
+            config.resolved_statement_timeout(),
+        );
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
             .map(AiAgent::new);
@@ -135,9 +139,16 @@ impl App {
             println!("{}", row.join("\t"));
         }
         println!(
-            "\n{} rows ({} ms)",
-            result.row_count, result.execution_time_ms
+            "\n{} ({} ms)",
+            result.rows_label(),
+            result.execution_time_ms
         );
+        if result.truncated {
+            println!(
+                "Results were cut at {} rows; raise max_rows in config.toml to see more.",
+                result.row_count
+            );
+        }
         Ok(())
     }
 
@@ -391,10 +402,7 @@ impl App {
 
         match self.db.execute_query(&sql).await {
             Ok(result) => {
-                let info = format!(
-                    "{} rows in {} ms",
-                    result.row_count, result.execution_time_ms
-                );
+                let info = format!("{} in {} ms", result.rows_label(), result.execution_time_ms);
                 self.chat_messages.push(ChatMessage {
                     role: "result".to_string(),
                     content: info.clone(),
@@ -450,8 +458,9 @@ impl App {
                             match self.db.execute_query(&fixed).await {
                                 Ok(result) => {
                                     let info = format!(
-                                        "{} rows in {} ms (auto-fixed)",
-                                        result.row_count, result.execution_time_ms
+                                        "{} in {} ms (auto-fixed)",
+                                        result.rows_label(),
+                                        result.execution_time_ms
                                     );
                                     self.chat_messages.push(ChatMessage {
                                         role: "result".to_string(),

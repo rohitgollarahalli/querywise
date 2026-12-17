@@ -17,6 +17,9 @@ crossterm = "0.28"
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
+# Streaming query results
+futures-util = "0.3"
+
 # Database drivers
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite"] }
 
