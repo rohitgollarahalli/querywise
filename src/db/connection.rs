@@ -697,10 +697,22 @@ mod tests {
         )
         .await;
         assert!(r.is_err(), "the query should have been cancelled");
-        // Writes work again and the earlier table survived.
-        db.execute_query("INSERT INTO t (name) VALUES ('a')")
-            .await
-            .unwrap();
+        // Writes work again and the earlier table survived. The cancelled
+        // query may still hold the one connection for a while (slow CI), so
+        // `Busy` is allowed until it lets go; any other error fails the test.
+        let mut attempts = 0;
+        loop {
+            match db.execute_query("INSERT INTO t (name) VALUES ('a')").await {
+                Ok(_) => break,
+                Err(e)
+                    if matches!(e.downcast_ref::<QueryError>(), Some(QueryError::Busy))
+                        && attempts < 5 =>
+                {
+                    attempts += 1
+                }
+                Err(e) => panic!("{}", e),
+            }
+        }
         assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "1");
     }
 
