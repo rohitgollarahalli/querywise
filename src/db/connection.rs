@@ -205,7 +205,21 @@ impl Database {
                 if clean {
                     guard.disarm();
                 }
-                result?
+                // Postgres safe mode also sets `statement_timeout`; if the
+                // server stops the query first (SQLSTATE 57014), report it as
+                // the same timeout so it is not sent to the AI auto-fix.
+                result.map_err(|e| {
+                    let server_timeout = e
+                        .downcast_ref::<sqlx::Error>()
+                        .and_then(|s| s.as_database_error())
+                        .and_then(|d| d.code())
+                        .is_some_and(|c| c == "57014");
+                    if server_timeout {
+                        QueryError::Timeout { after: timeout }.into()
+                    } else {
+                        e
+                    }
+                })?
             }
             Err(_) => return Err(QueryError::Timeout { after: timeout }.into()),
         };
@@ -810,7 +824,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_in_memory_is_typed_and_next_query_is_never_a_false_timeout() {
+    async fn timeout_in_memory_is_typed_and_the_database_recovers() {
         let db = db_with_rows("sqlite::memory:", 1).await;
         db.set_limits(1000, std::time::Duration::from_millis(20));
         db.set_read_only(true);
@@ -821,8 +835,10 @@ mod tests {
         assert!(QueryError::is_timeout(&err), "{}", err);
         db.set_read_only(false);
         // The cancelled query may still be finishing on the one connection
-        // (it cannot be closed): the next run waits for it. It must either
-        // work or say the database is busy, never claim it timed out.
+        // (it cannot be closed): the next run waits for it. Here it is short
+        // enough that the next run works or reports Busy. A first query that
+        // runs longer than the next timeout can still make the next run time
+        // out; that case is not covered.
         db.set_limits(1000, std::time::Duration::from_secs(30));
         if let Err(e) = db
             .execute_query("INSERT INTO t (name) VALUES ('after')")
