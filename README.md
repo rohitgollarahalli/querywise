@@ -229,5 +229,3 @@ The plan is in the [roadmap](https://github.com/rohitgollarahalli/querywise/issu
 ## License
 
 MIT. See [LICENSE](LICENSE) for details.
-
-Updates and release notes: [@sedZeplinn on X](https://x.com/sedZeplinn).
