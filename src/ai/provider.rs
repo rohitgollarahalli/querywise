@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -48,7 +48,16 @@ fn api_error(status: u16, body: &str) -> anyhow::Error {
 }
 
 fn parse_json_body<T: serde::de::DeserializeOwned>(body: &str) -> Result<T> {
-    serde_json::from_str(body).context("AI API returned a response that isn't JSON")
+    serde_json::from_str(body).map_err(|e| {
+        if e.is_syntax() || e.is_eof() {
+            anyhow::anyhow!("AI API returned a response that isn't JSON")
+        } else {
+            anyhow::anyhow!(
+                "AI API returned a response in an unexpected format: {}",
+                truncate_error_body(body)
+            )
+        }
+    })
 }
 
 fn parse_anthropic_response(status: u16, body: &str) -> Result<String> {
@@ -260,6 +269,20 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 "AI API returned a response that isn't JSON"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_wrong_shape_json_reports_unexpected_format() {
+        for body in [
+            r#"{"content":"x"}"#,
+            r#"{"type":"error","error":{"message":"overloaded"}}"#,
+        ] {
+            let error = parse_anthropic_response(200, body).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("AI API returned a response in an unexpected format: {body}")
             );
         }
     }
