@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -33,12 +33,45 @@ struct ContentBlock {
     text: Option<String>,
 }
 
-fn parse_openai_response(status: u16, body: &str) -> Result<String> {
+/// Cap an error response body so a large HTML error page from a proxy or
+/// gateway does not flood the chat pane. Truncates on a char boundary.
+fn truncate_error_body(body: &str) -> String {
+    const MAX_CHARS: usize = 500;
+    match body.char_indices().nth(MAX_CHARS) {
+        Some((byte_index, _)) => format!("{}… (truncated)", &body[..byte_index]),
+        None => body.to_string(),
+    }
+}
+
+fn api_error(status: u16, body: &str) -> anyhow::Error {
+    anyhow::anyhow!("AI API error ({}): {}", status, truncate_error_body(body))
+}
+
+fn parse_json_body<T: serde::de::DeserializeOwned>(body: &str) -> Result<T> {
+    serde_json::from_str(body).context("AI API returned a response that isn't JSON")
+}
+
+fn parse_anthropic_response(status: u16, body: &str) -> Result<String> {
     if !(200..300).contains(&status) {
-        return Err(anyhow::anyhow!("AI API error ({}): {}", status, body));
+        return Err(api_error(status, body));
     }
 
-    let data: serde_json::Value = serde_json::from_str(body)?;
+    let parsed: AnthropicResponse = parse_json_body(body)?;
+    Ok(parsed
+        .content
+        .first()
+        .and_then(|c| c.text.clone())
+        .unwrap_or_default()
+        .trim()
+        .to_string())
+}
+
+fn parse_openai_response(status: u16, body: &str) -> Result<String> {
+    if !(200..300).contains(&status) {
+        return Err(api_error(status, body));
+    }
+
+    let data: serde_json::Value = parse_json_body(body)?;
     data.get("choices")
         .and_then(|choices| choices.get(0))
         .and_then(|choice| choice.get("message"))
@@ -52,10 +85,10 @@ fn parse_openai_response(status: u16, body: &str) -> Result<String> {
 
 fn parse_ollama_response(status: u16, body: &str) -> Result<String> {
     if !(200..300).contains(&status) {
-        return Err(anyhow::anyhow!("AI API error ({}): {}", status, body));
+        return Err(api_error(status, body));
     }
 
-    let data: serde_json::Value = serde_json::from_str(body)?;
+    let data: serde_json::Value = parse_json_body(body)?;
     data.get("response")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
@@ -136,21 +169,9 @@ impl AiProvider {
                     .send()
                     .await?;
 
-                let status = resp.status();
+                let status = resp.status().as_u16();
                 let text = resp.text().await?;
-
-                if !status.is_success() {
-                    return Err(anyhow::anyhow!("AI API error ({}): {}", status, text));
-                }
-
-                let parsed: AnthropicResponse = serde_json::from_str(&text)?;
-                Ok(parsed
-                    .content
-                    .first()
-                    .and_then(|c| c.text.clone())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string())
+                parse_anthropic_response(status, &text)
             }
 
             AiProvider::OpenAi { api_key } => {
@@ -202,7 +223,46 @@ impl AiProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_ollama_response, parse_openai_response};
+    use super::{parse_anthropic_response, parse_ollama_response, parse_openai_response};
+
+    #[test]
+    fn anthropic_success_returns_trimmed_content() {
+        let body = r#"{"content":[{"text":"  SELECT 1;  "}]}"#;
+
+        assert_eq!(parse_anthropic_response(200, body).unwrap(), "SELECT 1;");
+    }
+
+    #[test]
+    fn http_error_body_is_truncated_for_all_providers() {
+        // Multi-byte chars also cover truncation on a char boundary.
+        let body = "あ".repeat(600);
+        for parse in [
+            parse_anthropic_response,
+            parse_openai_response,
+            parse_ollama_response,
+        ] {
+            let error = parse(502, &body).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("AI API error (502): {}… (truncated)", "あ".repeat(500))
+            );
+        }
+    }
+
+    #[test]
+    fn non_json_success_body_explains_the_problem_for_all_providers() {
+        for parse in [
+            parse_anthropic_response,
+            parse_openai_response,
+            parse_ollama_response,
+        ] {
+            let error = parse(200, "<html>proxy error</html>").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "AI API returned a response that isn't JSON"
+            );
+        }
+    }
 
     #[test]
     fn openai_success_returns_trimmed_content() {
