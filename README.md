@@ -40,7 +40,7 @@ Pasting a schema into a chatbot and copying the SQL back works until the chatbot
 - **Read-only by default.** Every statement is parsed before it runs, and the database itself is asked to refuse writes. See [Safety](#safety).
 - **You always see the SQL.** The generated query is shown next to its results, and `:explain` puts any query into plain English.
 - **Bounded.** Each query has a row cap and a timeout, so one bad question can't fill your memory or hang your terminal.
-- **Your rows stay put.** The model gets the schema, your question and the SQL, never the result rows. With Ollama, nothing leaves your machine at all.
+- **Your rows stay put.** The model gets the schema (with approximate table sizes), your question and the SQL, never the result rows. With Ollama, nothing leaves your machine at all.
 - **One binary.** No server and no browser tab.
 
 The direction is safe AI access to databases, including an MCP server so AI agents get the same guard rails. The plan is in the [roadmap (#32)](https://github.com/rohitgollarahalli/querywise/issues/32).
@@ -60,7 +60,7 @@ Honest limits:
 - Read-only doesn't mean cheap. A read can still be expensive (huge result sets, `randomblob`, wide `generate_series` ranges). The row cap and timeout bound what QueryWise waits for; the database may keep working (details under [Configuration](#configuration)).
 - Known issue: on SQLite, `SELECT *` on tables with DATETIME columns currently fails ([#20](https://github.com/rohitgollarahalli/querywise/issues/20)).
 
-What the AI provider sees: table and column definitions, your questions, the generated SQL, and the database's error message when a query is being fixed. Result rows are never sent, though an error message can quote a value (for example a duplicate key).
+What the AI provider sees: table and column definitions with an approximate row count per table, your questions, the generated SQL, and the database's error message when a query is being fixed. Result rows are never sent, though an error message can quote a value (for example a duplicate key).
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
@@ -101,6 +101,8 @@ querywise -f ./data.db --ai-provider ollama --model codellama
 # Run one query and exit
 querywise -f ./data.db -e "SELECT count(*) FROM users"
 ```
+
+`--model` only applies to Ollama. The model is picked in this order: `ollama_model` in config.toml, then `--model`, then the `OLLAMA_MODEL` environment variable. Anthropic and OpenAI use a fixed model.
 
 Type a question or plain SQL and press `Enter`. QueryWise detects which one you typed.
 
