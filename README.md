@@ -12,7 +12,7 @@ QueryWise is a terminal database client in one Rust binary. It works with Postgr
 ```
 $ querywise -f mydb.sqlite
 
-> show me users who signed up this week but never placed an order
+> which users signed up this week but never placed an order?
 
   SQL: SELECT u.* FROM users u
        LEFT JOIN orders o ON u.id = o.user_id
@@ -40,7 +40,7 @@ Pasting a schema into a chatbot and copying the SQL back works until the chatbot
 - **Read-only by default.** Every statement is parsed before it runs, and the database itself is asked to refuse writes. See [Safety](#safety).
 - **You always see the SQL.** The generated query is shown next to its results, and `:explain` puts any query into plain English.
 - **Bounded.** Each query has a row cap and a timeout, so one bad question can't fill your memory or hang your terminal.
-- **Your rows stay put.** The model gets the schema (with approximate table sizes), your question and the SQL, never the result rows. With Ollama, nothing leaves your machine at all.
+- **Your rows stay put.** The model gets the schema (with approximate table sizes), your question and the SQL, never the result rows. With a local Ollama, nothing leaves your machine at all.
 - **One binary.** No server and no browser tab.
 
 The direction is safe AI access to databases, including an MCP server so AI agents get the same guard rails. The plan is in the [roadmap (#32)](https://github.com/rohitgollarahalli/querywise/issues/32).
@@ -58,9 +58,9 @@ Honest limits:
 
 - The list of blocked functions is best-effort. **Use a read-only database role as the real permission boundary**; safe mode is a second layer, not a replacement.
 - Read-only doesn't mean cheap. A read can still be expensive (huge result sets, `randomblob`, wide `generate_series` ranges). The row cap and timeout bound what QueryWise waits for; the database may keep working (details under [Configuration](#configuration)).
-- Known issue: on SQLite, `SELECT *` on tables with DATETIME columns currently fails ([#20](https://github.com/rohitgollarahalli/querywise/issues/20)).
+- Known issue: on SQLite, `SELECT *` currently fails on tables with DATE, TIME, DATETIME, TIMESTAMP or BOOLEAN columns ([#20](https://github.com/rohitgollarahalli/querywise/issues/20)).
 
-What the AI provider sees: table and column definitions with an approximate row count per table, your questions, the generated SQL, and the database's error message when a query is being fixed. Result rows are never sent, though an error message can quote a value (for example a duplicate key).
+What the AI provider sees: table and column definitions with an approximate row count per table, your questions, the SQL (generated, or typed by you for `:explain` or a fix), and the database's error message when a query is being fixed. Result rows are never sent, though an error message can quote a value (for example a duplicate key).
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
@@ -104,7 +104,7 @@ querywise -f ./data.db -e "SELECT count(*) FROM users"
 
 `--model` only applies to Ollama. The model is picked in this order: `ollama_model` in config.toml, then `--model`, then the `OLLAMA_MODEL` environment variable. Anthropic and OpenAI use a fixed model.
 
-Type a question or plain SQL and press `Enter`. QueryWise detects which one you typed.
+Type a question or plain SQL and press `Enter`. Input that starts with a SQL keyword (`SELECT`, `WITH`, `SHOW` and so on) runs as SQL; anything else goes to the AI. For now that means a question starting with one of those words, like "show me…", is read as SQL ([#76](https://github.com/rohitgollarahalli/querywise/issues/76)).
 
 ## Usage
 
@@ -115,20 +115,20 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 | Key | Action |
 |---|---|
 | `Enter` | Run the question or SQL |
-| `Up` / `Down` | Move through query history (saved between sessions) |
+| `Up` / `Down` | In chat: move through query history (saved between sessions). Elsewhere: scroll |
 | `Tab` | Cycle panels: Schema → Chat → SQL Preview → Results |
 | `F1`–`F4` | Jump to a panel |
 | `Ctrl+B` | List bookmarks |
 | `Ctrl+S` | Toggle safe mode |
-| `Ctrl+E` | Export results to CSV |
-| `Ctrl+L` | Clear the chat and its context |
-| `Ctrl+Q` | Quit |
+| `Ctrl+E` | In Results: export to `~/querywise_export_<timestamp>.csv` |
+| `Ctrl+L` | In chat: clear the chat and its context |
+| `Ctrl+Q` / `Ctrl+C` | Quit |
 
 ### Commands
 
 | Command | What it does |
 |---|---|
-| `:explain <query>` | Explain a query in plain English (no argument: the last query) |
+| `:explain <query>` | Explain a query in plain English |
 | `:plan <query>` | Show the database's execution plan (no argument: the last query) |
 | `:bookmark <label>` | Save the last query |
 | `:bookmarks` | List bookmarks |
@@ -179,7 +179,7 @@ Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 
 ## How it works
 
-1. You type a question or SQL. QueryWise decides which it is.
+1. You type a question or SQL. Input starting with a SQL keyword is treated as SQL.
 2. A question goes to the AI provider with the schema and your earlier questions, and comes back as SQL.
 3. The SQL passes the safe-mode check, then runs with the row cap and timeout.
 4. If the query fails, the error goes back to the model, which rewrites the SQL, and QueryWise retries.

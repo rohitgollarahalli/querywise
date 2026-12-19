@@ -153,7 +153,7 @@ User input (natural language or SQL)
 ```
 
 1. User types input in the chat panel.
-2. `app.rs` decides whether the input is SQL or natural language.
+2. `app.rs looks_like_sql()` treats input starting with a SQL keyword as SQL and everything else as natural language (known gap: #76).
 3. Natural language goes to `ai/agent.rs generate_sql()` with the schema and earlier questions.
 4. In safe mode the SQL passes `policy.rs check_read_only()`, then runs inside a read-only transaction (`PRAGMA query_only` on SQLite) via `db/connection.rs execute_query()`, with the row cap and timeout.
 5. If execution fails and an AI provider is configured, `fix_query()` repairs the SQL and retries.
