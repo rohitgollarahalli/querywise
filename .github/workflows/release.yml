@@ -39,19 +39,29 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package (unix)
         if: runner.os != 'Windows'
+        shell: bash
+        # Tag and target come in through env, not ${{ }} in the script,
+        # so a tag name can't inject shell code.
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
           bin=querywise
-          dir=querywise_${{ github.ref_name }}_${{ matrix.target }}
+          dir="querywise_${REF_NAME}_${TARGET}"
           mkdir "$dir"
-          cp "target/${{ matrix.target }}/release/$bin" "$dir/"
+          cp "target/${TARGET}/release/$bin" "$dir/"
           cp README.md LICENSE "$dir/" 2>/dev/null || true
           tar -czf "$dir.tar.gz" "$dir"
       - name: Package (windows)
         if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
-          $dir = "querywise_${{ github.ref_name }}_${{ matrix.target }}"
+          $dir = "querywise_$($env:REF_NAME)_$($env:TARGET)"
           New-Item -ItemType Directory -Path $dir | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/querywise.exe" $dir
+          Copy-Item "target/$($env:TARGET)/release/querywise.exe" $dir
           Copy-Item README.md, LICENSE $dir -ErrorAction SilentlyContinue
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
       - name: Upload to release
