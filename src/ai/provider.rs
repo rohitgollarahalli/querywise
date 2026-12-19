@@ -44,7 +44,9 @@ fn parse_openai_response(status: u16, body: &str) -> Result<String> {
         .and_then(|choice| choice.get("message"))
         .and_then(|message| message.get("content"))
         .and_then(serde_json::Value::as_str)
-        .map(|content| content.trim().to_string())
+        .map(str::trim)
+        .filter(|content| !content.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("AI API response did not include an answer"))
 }
 
@@ -56,7 +58,9 @@ fn parse_ollama_response(status: u16, body: &str) -> Result<String> {
     let data: serde_json::Value = serde_json::from_str(body)?;
     data.get("response")
         .and_then(serde_json::Value::as_str)
-        .map(|content| content.trim().to_string())
+        .map(str::trim)
+        .filter(|content| !content.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("AI API response did not include an answer"))
 }
 
@@ -226,6 +230,30 @@ mod tests {
             .to_string();
 
         assert_eq!(error, "AI API response did not include an answer");
+    }
+
+    #[test]
+    fn openai_rejects_blank_answers() {
+        for content in ["", " \t\n"] {
+            let body = serde_json::json!({"choices": [{"message": {"content": content}}]});
+            let error = parse_openai_response(200, &body.to_string()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "AI API response did not include an answer"
+            );
+        }
+    }
+
+    #[test]
+    fn ollama_rejects_blank_answers() {
+        for response in ["", " \t\n"] {
+            let body = serde_json::json!({"response": response});
+            let error = parse_ollama_response(200, &body.to_string()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "AI API response did not include an answer"
+            );
+        }
     }
 
     #[test]
