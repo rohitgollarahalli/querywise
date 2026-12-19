@@ -104,7 +104,7 @@ querywise -f ./data.db -e "SELECT count(*) FROM users"
 
 `--model` only applies to Ollama. The model is picked in this order: `ollama_model` in config.toml, then `--model`, then the `OLLAMA_MODEL` environment variable. Anthropic and OpenAI use a fixed model.
 
-Type a question or plain SQL and press `Enter`. Input that starts with a SQL keyword (`SELECT`, `WITH`, `SHOW` and so on) runs as SQL; anything else goes to the AI. For now that means a question starting with one of those words, like "show me…", is read as SQL ([#76](https://github.com/rohitgollarahalli/querywise/issues/76)).
+Type a question or plain SQL and press `Enter`. Input whose first letters spell a SQL keyword (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`, `DESCRIBE` and a few more) runs as SQL; anything else goes to the AI. For now that means questions like "show me…", "describe the users table" or "updates since Monday" are read as SQL, so start them another way ("which…", "list…") until [#76](https://github.com/rohitgollarahalli/querywise/issues/76) is fixed.
 
 ## Usage
 
@@ -115,7 +115,7 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 | Key | Action |
 |---|---|
 | `Enter` | Run the question or SQL |
-| `Up` / `Down` | In chat: move through query history (saved between sessions). Elsewhere: scroll |
+| `Up` / `Down` | Chat: query history (saved between sessions). Schema: pick a table. Results: scroll |
 | `Tab` | Cycle panels: Schema → Chat → SQL Preview → Results |
 | `F1`–`F4` | Jump to a panel |
 | `Ctrl+B` | List bookmarks |
@@ -179,7 +179,7 @@ Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 
 ## How it works
 
-1. You type a question or SQL. Input starting with a SQL keyword is treated as SQL.
+1. You type a question or SQL. Input whose first letters spell a SQL keyword is treated as SQL.
 2. A question goes to the AI provider with the schema and your earlier questions, and comes back as SQL.
 3. The SQL passes the safe-mode check, then runs with the row cap and timeout.
 4. If the query fails, the error goes back to the model, which rewrites the SQL, and QueryWise retries.
