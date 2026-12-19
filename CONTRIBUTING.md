@@ -112,33 +112,52 @@ QW_TEST_MYSQL_URL=mysql://user:pass@localhost/test \
 
 ```
 src/
-├── main.rs              # CLI entrypoint (clap argument parsing)
-├── app.rs               # Core state machine, event loop, query orchestration
+├── main.rs              # CLI entrypoint (clap): -u, -f, -e, --allow-writes, --ai-provider, --model
+├── lib.rs               # Library crate; main.rs is a thin wrapper, tests use it too
+├── app.rs               # Event loop, input handling, query orchestration
+├── policy.rs            # Safe mode, layer 1: parse SQL, allow one read statement
 ├── config/
-│   └── mod.rs           # TOML config loading (~/.config/querywise/config.toml)
+│   ├── mod.rs           # TOML config (~/.config/querywise/config.toml), row cap, timeout
+│   └── connections.rs   # Saved connection strings (not used by the app yet)
 ├── ai/
-│   ├── agent.rs         # AI orchestration: generate_sql, fix_query, explain_query
-│   └── provider.rs      # HTTP clients for Anthropic, OpenAI, Ollama
+│   ├── agent.rs         # generate_sql(), fix_query(), explain_query()
+│   └── provider.rs      # HTTP clients for Anthropic, OpenAI, Ollama, with timeouts
 ├── db/
-│   ├── connection.rs    # Database pool, query execution, schema introspection
-│   ├── schema.rs        # SchemaInfo, TableInfo, ColumnInfo data structures
-│   ├── history.rs       # Persistent query history with dedup and fuzzy navigation
-│   └── query_cache.rs   # TTL cache with atomic file persistence (not used by the app yet)
+│   ├── connection.rs    # Connect, execute (safe mode layer 2: read-only transaction), introspect
+│   ├── schema.rs        # SchemaInfo, TableInfo, ColumnInfo
+│   ├── history.rs       # Persistent query history (JSON, dedup, 1000 cap)
+│   ├── bookmarks.rs     # Query bookmarks with persistence
+│   ├── explain.rs       # EXPLAIN SQL per dialect, used by :plan
+│   ├── query_cache.rs   # TTL cache with atomic save (not used by the app yet)
+│   └── query_plan.rs    # Alternative EXPLAIN parser (not used by the app yet)
 └── ui/
     ├── renderer.rs      # Four-panel ratatui layout (schema, chat, SQL, results)
+    ├── theme.rs         # Theme definitions (not wired into the renderer yet)
     └── components/
         └── sql_highlight.rs  # SQL tokenizer and syntax highlighting
 ```
 
 ### Key data flow
 
-1. User types input in the chat panel
-2. `app.rs submit_query()` determines if the input is SQL or natural language
-3. Natural language goes to `ai/agent.rs generate_sql()` which calls the configured provider
-4. Generated SQL passes through safe mode check (`is_destructive_sql()`)
-5. SQL is executed via `db/connection.rs execute_query()`
-6. If execution fails and an AI provider is configured, `fix_query()` auto-repairs and retries
-7. Results render in the results panel via `ui/renderer.rs`
+```
+User input (natural language or SQL)
+│
+├─ querywise -e "SQL" ──→ Safe mode check ──→ Execute
+├─ :explain ────────────→ AI agent ─────────→ Plain-English explanation
+├─ :plan ───────────────→ EXPLAIN ──────────→ Execution plan
+├─ SQL detected ────────→ Safe mode check ──→ Execute
+└─ Natural language ────→ AI agent ─────────→ Generate SQL → Safe mode check → Execute
+                                                                                  │
+                                                                     Success: show results, save to history
+                                                                     Failure: fix_query(), retry
+```
+
+1. User types input in the chat panel.
+2. `app.rs` decides whether the input is SQL or natural language.
+3. Natural language goes to `ai/agent.rs generate_sql()` with the schema and earlier questions.
+4. In safe mode the SQL passes `policy.rs check_read_only()`, then runs inside a read-only transaction (`PRAGMA query_only` on SQLite) via `db/connection.rs execute_query()`, with the row cap and timeout.
+5. If execution fails and an AI provider is configured, `fix_query()` repairs the SQL and retries.
+6. Results render in the results panel via `ui/renderer.rs`.
 
 ### Where to add new features
 

@@ -1,17 +1,13 @@
 # QueryWise
 
-**Talk to your database in plain English. Get SQL back and see the results.**
+**Ask your database a question in plain English. QueryWise writes the SQL, runs it read-only, and shows you both.**
 
-[![CI](https://github.com/rohitgollarahalli/querywise/workflows/CI/badge.svg)](https://github.com/rohitgollarahalli/querywise/actions)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Built with Rust](https://img.shields.io/badge/built_with-Rust-dea584.svg)](https://www.rust-lang.org/)
+[![CI](https://github.com/rohitgollarahalli/querywise/actions/workflows/ci.yml/badge.svg)](https://github.com/rohitgollarahalli/querywise/actions/workflows/ci.yml)
+[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-dea584.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Ratatui](https://img.shields.io/badge/Built_With_Ratatui-000?logo=ratatui&logoColor=fff)](https://ratatui.rs)
 
----
-
-QueryWise is an AI-powered terminal database client built in Rust. Type a question in plain English, get SQL back, see results. When a query fails, it rewrites the SQL and retries automatically.
-
-An example session:
+QueryWise is a terminal database client in one Rust binary. It works with PostgreSQL, MySQL and SQLite, and with Anthropic, OpenAI or a local Ollama model. When a query fails, it rewrites the SQL and tries again.
 
 ```
 $ querywise -f mydb.sqlite
@@ -26,95 +22,120 @@ $ querywise -f mydb.sqlite
   ✓ 12 rows in 3ms
 ```
 
+## Contents
+
+- [Why QueryWise](#why-querywise)
+- [Safety](#safety)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [How it works](#how-it-works)
+- [Contributing](#contributing)
+
 ## Why QueryWise
 
-QueryWise turns plain-English questions into SQL, runs them, and retries with a fix when a query fails. The direction is safe AI access to databases, and the plan is tracked in [issue #32](https://github.com/rohitgollarahalli/querywise/issues/32).
+Pasting a schema into a chatbot and copying the SQL back works until the chatbot writes a `DELETE`. QueryWise keeps the model next to the data but not in charge of it:
 
-## Features
+- **Read-only by default.** Every statement is parsed before it runs, and the database itself is asked to refuse writes. See [Safety](#safety).
+- **You always see the SQL.** The generated query is shown next to its results, and `:explain` puts any query into plain English.
+- **Bounded.** Each query has a row cap and a timeout, so one bad question can't fill your memory or hang your terminal.
+- **Your rows stay put.** The model gets the schema, your question and the SQL, never the result rows. With Ollama, nothing leaves your machine at all.
+- **One binary.** No server and no browser tab.
 
-### AI-Native
+The direction is safe AI access to databases, including an MCP server so AI agents get the same guard rails. The plan is in the [roadmap (#32)](https://github.com/rohitgollarahalli/querywise/issues/32).
 
-- **Natural language to SQL** via Anthropic Claude, OpenAI, or local Ollama models
-- **Self-healing queries**: auto-detects errors, rewrites SQL, retries
-- **`:explain` command**: plain-English breakdown of any SQL query
-- **`:plan` command**: show the database's execution plan for a query (plain EXPLAIN, never ANALYZE)
-- **Conversational context**: follow-up questions reference previous results
+## Safety
 
-### Database Support
+Safe mode is on by default.
 
-- PostgreSQL, MySQL, and SQLite via sqlx
-- Schema browser with table/column introspection and row counts
-- Connection pooling via sqlx
-- **Known issue:** on SQLite, `SELECT *` on tables with DATETIME columns currently fails ([#20](https://github.com/rohitgollarahalli/querywise/issues/20))
+- One statement at a time, checked with a SQL parser. Anything that changes data or schema is refused.
+- The database is asked to refuse writes too, so the parser is not the only line of defence.
+- `--allow-writes` on the command line, or `Ctrl+S` in the TUI, turns safe mode off.
+- Every query (TUI and `-e`) is limited to 1,000 rows and 30 seconds by default. Both are configurable; see [Configuration](#configuration).
 
-### Terminal UI
+Honest limits:
 
-- Four-panel layout: Schema, AI Chat, SQL Preview, Results
-- SQL syntax highlighting (70+ keywords, 30+ functions, 20+ data types)
-- Persistent query history with up/down navigation
-- **Query bookmarks**: save the last query with `:bookmark <label>`, list with Ctrl+B or `:bookmarks`, load with `:run <label or number>`
-- CSV export with Ctrl+E
-- Safe mode (on by default) allows one read-only statement at a time, checked with a SQL parser, and asks the database to refuse writes. `--allow-writes` or Ctrl+S turns it off. The list of blocked functions is best-effort, so use a read-only database role as the real permission boundary. Read-only does not limit query cost (huge result sets, `randomblob`, wide `generate_series` ranges); row and time limits are tracked in [#28](https://github.com/rohitgollarahalli/querywise/issues/28).
+- The list of blocked functions is best-effort. **Use a read-only database role as the real permission boundary**; safe mode is a second layer, not a replacement.
+- Read-only doesn't mean cheap. A read can still be expensive (huge result sets, `randomblob`, wide `generate_series` ranges). The row cap and timeout bound what QueryWise waits for; the database may keep working (details under [Configuration](#configuration)).
+- Known issue: on SQLite, `SELECT *` on tables with DATETIME columns currently fails ([#20](https://github.com/rohitgollarahalli/querywise/issues/20)).
 
-### Configurable
+What the AI provider sees: table and column definitions, your questions, the generated SQL, and the database's error message when a query is being fixed. Result rows are never sent, though an error message can quote a value (for example a duplicate key).
 
-- Ollama model selection via `ollama_model` in config.toml, the `OLLAMA_MODEL` environment variable, or `--model` (config.toml wins if several are set; Anthropic and OpenAI use a fixed model)
-- Works fully offline with Ollama (for example codellama or mistral)
-- Keyboard-driven: every action has a shortcut
+To report a security problem, see [SECURITY.md](SECURITY.md).
 
-## Installation
+## Install
+
+You need Rust 1.88 or newer ([rustup](https://rustup.rs)).
 
 ```bash
-# From source
+cargo install --locked --git https://github.com/rohitgollarahalli/querywise
+```
+
+Or build from a clone:
+
+```bash
 git clone https://github.com/rohitgollarahalli/querywise
 cd querywise
 cargo build --release
-
-# Binary at ./target/release/querywise
+# binary at ./target/release/querywise
 ```
 
-## Quick Start
+## Quick start
+
+Set an API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), or use Ollama with no key at all.
 
 ```bash
-# Connect to SQLite
+# SQLite
 querywise -f ./data.db
 
-# Connect to PostgreSQL
+# PostgreSQL
 querywise -u postgres://user:pass@localhost/mydb
 
-# Connect to MySQL
+# MySQL
 querywise -u mysql://user:pass@localhost/mydb
 
-# Use a local Ollama model (fully offline)
+# A local Ollama model, fully offline
 querywise -f ./data.db --ai-provider ollama --model codellama
 
-# Run a single query and exit
+# Run one query and exit
 querywise -f ./data.db -e "SELECT count(*) FROM users"
 ```
 
-## Keybindings
+Type a question or plain SQL and press `Enter`. QueryWise detects which one you typed.
+
+## Usage
+
+The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQL Preview (with syntax highlighting) and Results.
+
+### Keys
 
 | Key | Action |
 |---|---|
-| `Enter` | Run query or natural language question |
-| `Up` / `Down` | Navigate query history |
+| `Enter` | Run the question or SQL |
+| `Up` / `Down` | Move through query history (saved between sessions) |
 | `Tab` | Cycle panels: Schema → Chat → SQL Preview → Results |
-| `F1` `F2` `F3` `F4` | Jump directly to a panel |
-| `Ctrl+B` | List saved bookmarks |
+| `F1`–`F4` | Jump to a panel |
+| `Ctrl+B` | List bookmarks |
 | `Ctrl+S` | Toggle safe mode |
 | `Ctrl+E` | Export results to CSV |
-| `Ctrl+L` | Clear chat and conversation context |
+| `Ctrl+L` | Clear the chat and its context |
 | `Ctrl+Q` | Quit |
-| `:explain <query>` | Get AI explanation of SQL |
-| `:explain` | Explain the last generated query |
-| `:plan <query>` | Show the query execution plan |
-| `:plan` | Show the plan for the last query |
-| `:bookmark <label>` | Save the last query as a bookmark |
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `:explain <query>` | Explain a query in plain English (no argument: the last query) |
+| `:plan <query>` | Show the database's execution plan (no argument: the last query) |
+| `:bookmark <label>` | Save the last query |
 | `:bookmarks` | List bookmarks |
 | `:run <label or number>` | Load a bookmark into the input box |
 | `:unbookmark <label>` | Remove a bookmark |
 
-## Query Plan
+Follow-up questions build on your earlier questions and the SQL they produced ("now only the ones from Canada").
+
+### Query plans
 
 `:plan` runs the database's own `EXPLAIN` (`EXPLAIN QUERY PLAN` on SQLite) and shows the result.
 It never uses `ANALYZE`, so the query itself is not executed. To keep it that way, `:plan` only accepts a single `SELECT`, `WITH`, `VALUES` or `TABLE` query without comments, `[`, `#` or `$`, and refuses `EXPLAIN`, `ANALYZE` and `PRAGMA`. `WITH` queries that contain `DELETE`, `UPDATE`, `INSERT`, `REPLACE` or `MERGE`, and control characters (such as NUL), are refused too. Example on SQLite:
@@ -154,54 +175,14 @@ The row cap streams rows and cuts the result client-side at the limit, so a huge
 
 Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 
-## Architecture
+## How it works
 
-```
-User Input (natural language or SQL)
-│
-├─ querywise -e "SQL" ─→ Safe mode check ──→ Execute
-│
-├─ :explain ─────→ AI Agent ───→ Plain-English explanation
-├─ :plan ────────→ EXPLAIN ────→ Execution plan
-│
-├─ SQL detected ──→ Safe mode check ──→ Execute
-│
-└─ Natural language ─→ AI Agent ──────────→ Generate SQL
-                                              │
-                                    Safe mode check
-                                              │
-                                         Execute query
-                                              │
-                                  ┌─────────┴─────────┐
-                                  │                   │
-                               Success             Failure
-                                  │                   │
-                            Show results       Auto-fix query
-                            Save to history    Retry execution
-```
+1. You type a question or SQL. QueryWise decides which it is.
+2. A question goes to the AI provider with the schema and your earlier questions, and comes back as SQL.
+3. The SQL passes the safe-mode check, then runs with the row cap and timeout.
+4. If the query fails, the error goes back to the model, which rewrites the SQL, and QueryWise retries.
 
-```
-src/
-├── main.rs              # CLI: -u, -f, -e, --ai-provider, --model
-├── app.rs               # Event loop, input handling, query orchestration
-├── config/mod.rs        # TOML config
-├── ai/
-│   ├── agent.rs         # generate_sql(), fix_query(), explain_query()
-│   └── provider.rs      # Anthropic / OpenAI / Ollama with timeouts
-├── db/
-│   ├── connection.rs    # Connect, execute, introspect (Postgres/MySQL/SQLite)
-│   ├── schema.rs        # SchemaInfo, TableInfo, ColumnInfo
-│   ├── history.rs       # Persistent query history (JSON, dedup, 1000 cap)
-│   ├── query_cache.rs   # TTL cache with atomic save (not used by the app yet)
-│   ├── explain.rs       # EXPLAIN SQL per dialect, used by :plan
-│   ├── query_plan.rs    # Alternative EXPLAIN parser (not used by the app yet)
-│   └── bookmarks.rs     # Query bookmarks with persistence
-└── ui/
-    ├── renderer.rs      # 4-panel ratatui layout
-    ├── theme.rs         # Theme definitions (not wired into the renderer yet)
-    └── components/
-        └── sql_highlight.rs  # SQL tokenizer and syntax highlighting
-```
+The source layout and where to add features are in [CONTRIBUTING.md](CONTRIBUTING.md#project-architecture).
 
 ## Contributing
 
@@ -218,14 +199,10 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
 The plan is in the [roadmap](https://github.com/rohitgollarahalli/querywise/issues/32). To report a security problem, see [SECURITY.md](SECURITY.md).
 
-## Built With
+## Built with
 
-- [Rust](https://www.rust-lang.org/) - performance and safety
-- [Ratatui](https://ratatui.rs/) - terminal UI
-- [sqlx](https://github.com/launchbadge/sqlx) - async database access
-- [Tokio](https://tokio.rs/) - async runtime
-- [clap](https://github.com/clap-rs/clap) - CLI argument parsing
+[Rust](https://www.rust-lang.org/), [Ratatui](https://ratatui.rs/), [sqlx](https://github.com/launchbadge/sqlx), [Tokio](https://tokio.rs/) and [clap](https://github.com/clap-rs/clap).
 
 ## License
 
-MIT. See [LICENSE](LICENSE) for details.
+MIT. See [LICENSE](LICENSE).
