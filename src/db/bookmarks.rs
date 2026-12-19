@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::db::fsutil::write_private;
+
 const MAX_BOOKMARKS: usize = 100;
 
 /// A single bookmarked query.
@@ -249,42 +251,6 @@ impl BookmarkManager {
         }
         Ok(())
     }
-}
-
-/// Write `data` to `path` atomically (temp file, then rename), readable only
-/// by the current user on Unix since saved queries can contain secrets.
-fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> {
-    // Unique per process so two running instances do not share a temp file.
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp_name);
-
-    let result = write_temp(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-fn write_temp(tmp: &std::path::Path, data: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(tmp)?;
-    #[cfg(unix)]
-    {
-        // `mode` only applies when the file is created; a leftover temp file
-        // from a crash could be wider.
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(data.as_bytes())?;
-    file.sync_all()
 }
 
 impl Default for BookmarkManager {

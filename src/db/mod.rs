@@ -1,6 +1,7 @@
 pub mod bookmarks;
 mod connection;
 pub mod explain;
+pub(crate) mod fsutil;
 pub mod history;
 pub mod query_cache;
 pub mod query_plan;

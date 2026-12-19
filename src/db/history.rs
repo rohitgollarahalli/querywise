@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+use crate::db::fsutil::write_private;
+
 const MAX_HISTORY_ENTRIES: usize = 1000;
 const HISTORY_FILE: &str = "history.json";
 
@@ -43,7 +45,11 @@ pub struct QueryHistory {
 impl QueryHistory {
     /// Load history from disk, or create a new empty history if the file doesn't exist.
     pub fn load() -> Self {
-        let path = Self::history_path();
+        Self::load_from(Self::history_path())
+    }
+
+    /// Load history from a specific path (also used by tests).
+    fn load_from(path: PathBuf) -> Self {
         let entries = if path.exists() {
             fs::read_to_string(&path)
                 .ok()
@@ -187,7 +193,9 @@ impl QueryHistory {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(&self.entries)?;
-        fs::write(&self.path, json)?;
+        // History can hold names, emails and secrets typed into queries, so
+        // write it atomically with private permissions (same as bookmarks).
+        write_private(&self.path, &json)?;
         Ok(())
     }
 
@@ -232,6 +240,19 @@ impl QueryHistory {
 mod tests {
     use super::*;
     use chrono::Local;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_history_path(name: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qw-history-{}-{}-{}",
+            name,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("history.json")
+    }
 
     fn make_entry(input: &str, sql: &str, success: bool) -> HistoryEntry {
         HistoryEntry {
@@ -329,5 +350,64 @@ mod tests {
             let _ = h.push(make_entry(&format!("query {}", i), "SELECT 1", true));
         }
         assert!(h.len() <= MAX_HISTORY_ENTRIES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_writes_history_with_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_history_path("mode");
+        let mut h = QueryHistory {
+            entries: Vec::new(),
+            path: path.clone(),
+            nav_index: None,
+        };
+
+        h.push(make_entry("email me", "SELECT 'a@b.com'", true))
+            .unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "history must not be readable by other users");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftover_wide_temp_file_is_fixed_to_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_history_path("tmp-mode");
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(format!(".{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_name);
+        std::fs::write(&tmp, "leftover").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        let mut h = QueryHistory {
+            entries: Vec::new(),
+            path: path.clone(),
+            nav_index: None,
+        };
+        h.push(make_entry("query", "SELECT 1", true)).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "leftover temp file must be tightened");
+        assert!(!tmp.exists(), "temp file must be consumed by the rename");
+    }
+
+    #[test]
+    fn existing_history_file_still_loads() {
+        let path = temp_history_path("load");
+        let mut h = QueryHistory {
+            entries: Vec::new(),
+            path: path.clone(),
+            nav_index: None,
+        };
+        h.push(make_entry("show users", "SELECT * FROM users", true))
+            .unwrap();
+
+        let loaded = QueryHistory::load_from(path);
+        let recent = loaded.recent(1);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].input, "show users");
+        assert_eq!(recent[0].sql, "SELECT * FROM users");
     }
 }
