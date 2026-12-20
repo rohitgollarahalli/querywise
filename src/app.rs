@@ -325,8 +325,7 @@ impl App {
         self.cursor_pos = 0;
 
         // Handle :explain command
-        if input.starts_with(":explain ") || input.starts_with(":explain\t") {
-            let target = input.trim_start_matches(":explain").trim();
+        if let Some(target) = command_arg(&input, ":explain") {
             return self.handle_explain(target).await;
         }
 
@@ -806,6 +805,12 @@ mod tests {
         assert_eq!(command_arg(":plan", ":plan"), Some(""));
         assert_eq!(command_arg(":plan SELECT 1", ":plan"), Some("SELECT 1"));
         assert_eq!(command_arg(":planet", ":plan"), None);
+        assert_eq!(command_arg(":explain", ":explain"), Some(""));
+        assert_eq!(
+            command_arg(":explain SELECT 1", ":explain"),
+            Some("SELECT 1")
+        );
+        assert_eq!(command_arg(":explainx", ":explain"), None);
         assert_eq!(command_arg(":bookmarks", ":bookmark"), None);
         assert_eq!(command_arg("select 1", ":plan"), None);
     }
@@ -959,6 +964,47 @@ mod tests {
         app.query_input = ":unbookmark all rows".to_string();
         app.submit_query().await.unwrap();
         assert_eq!(app.bookmarks.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn bare_explain_handles_empty_and_last_generated_query() {
+        let mut app = test_app().await;
+        app.query_input = ":explain".to_string();
+        app.submit_query().await.unwrap();
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert!(
+            last.content.contains("Nothing to explain"),
+            "{}",
+            last.content
+        );
+
+        app.generated_sql = "SELECT 1".to_string();
+        app.query_input = ":explain".to_string();
+        app.submit_query().await.unwrap();
+        assert!(app
+            .chat_messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == ":explain SELECT 1"));
+    }
+
+    #[tokio::test]
+    async fn explain_with_sql_and_non_matching_prefix() {
+        let mut app = test_app().await;
+        app.query_input = ":explain SELECT 1".to_string();
+        app.submit_query().await.unwrap();
+        assert!(app
+            .chat_messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == ":explain SELECT 1"));
+
+        let mut app2 = test_app().await;
+        app2.query_input = ":explainx".to_string();
+        app2.submit_query().await.unwrap();
+        assert!(!app2
+            .chat_messages
+            .iter()
+            .any(|m| m.content.contains("Nothing to explain")));
     }
 }
 
