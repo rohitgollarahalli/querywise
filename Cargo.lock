@@ -2164,6 +2164,7 @@ dependencies = [
  "csv",
  "dirs",
  "futures-util",
+ "libsqlite3-sys",
  "ratatui 0.30.2",
  "reqwest",
  "serde",

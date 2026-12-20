@@ -150,6 +150,62 @@ impl CellText for SqliteRow {
     }
 }
 
+/// SQLite authorizer for safe-mode runs. `PRAGMA query_only` alone does not
+/// stop `ATTACH` (which creates files), `VACUUM INTO` (writes a file even though
+/// the database is "read only") or `PRAGMA query_only = OFF` (turns the guard
+/// off). This is installed only while a safe-mode statement runs.
+/// <https://www.sqlite.org/c3ref/set_authorizer.html>
+unsafe extern "C" fn read_only_authorizer(
+    _ctx: *mut std::os::raw::c_void,
+    action: std::os::raw::c_int,
+    arg1: *const std::os::raw::c_char,
+    _arg2: *const std::os::raw::c_char,
+    _db: *const std::os::raw::c_char,
+    _trigger: *const std::os::raw::c_char,
+) -> std::os::raw::c_int {
+    use libsqlite3_sys::{SQLITE_ATTACH, SQLITE_DENY, SQLITE_DETACH, SQLITE_OK, SQLITE_PRAGMA};
+    match action {
+        SQLITE_ATTACH | SQLITE_DETACH => SQLITE_DENY,
+        SQLITE_PRAGMA => {
+            // arg1 is the pragma name.
+            let name = if arg1.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                std::ffi::CStr::from_ptr(arg1).to_string_lossy()
+            };
+            if name.eq_ignore_ascii_case("query_only") {
+                SQLITE_DENY
+            } else {
+                SQLITE_OK
+            }
+        }
+        _ => SQLITE_OK,
+    }
+}
+
+/// Installs (`on`) or removes the safe-mode authorizer if `conn` is a SQLite
+/// connection; does nothing for other drivers.
+async fn set_sqlite_authorizer<C: std::any::Any>(conn: &mut C, on: bool) -> Result<()> {
+    let Some(sqlite) = (conn as &mut dyn std::any::Any).downcast_mut::<sqlx::SqliteConnection>()
+    else {
+        return Ok(());
+    };
+    let mut handle = sqlite.lock_handle().await?;
+    let raw = handle.as_raw_handle().as_ptr();
+    let cb: Option<_> = if on {
+        Some(read_only_authorizer as unsafe extern "C" fn(_, _, _, _, _, _) -> _)
+    } else {
+        None
+    };
+    // SAFETY: `raw` is the live connection handle, locked by `handle` for the
+    // duration of the call; the callback is a plain function and uses no context.
+    let rc = unsafe { libsqlite3_sys::sqlite3_set_authorizer(raw, cb, std::ptr::null_mut()) };
+    if rc != libsqlite3_sys::SQLITE_OK {
+        anyhow::bail!("could not set the SQLite authorizer (code {rc})");
+    }
+    Ok(())
+}
+
 pub struct Database {
     pool: Pool,
     pub db_type: String,
@@ -358,6 +414,13 @@ impl Database {
         for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
     {
         let is_sqlite = self.db_type == "sqlite";
+        if is_sqlite {
+            // A cancelled safe-mode run on the single in-memory connection can
+            // leave the authorizer installed; start every run without it.
+            if let Err(e) = set_sqlite_authorizer(&mut *conn, false).await {
+                return (Err(e), false);
+            }
+        }
         if !read_only {
             if self.in_memory {
                 // A cancelled read-only run may have left `query_only = ON` on
@@ -407,9 +470,20 @@ impl Database {
         if let Err(e) = sqlx::raw_sql(&begin).execute(&mut *conn).await {
             return (Err(e.into()), false);
         }
+        // Installed after `query_only` is on, because the authorizer denies
+        // that pragma. In-memory databases are covered too: the authorizer is
+        // per connection and removed again below.
+        if is_sqlite {
+            if let Err(e) = set_sqlite_authorizer(&mut *conn, true).await {
+                return (Err(e), false);
+            }
+        }
         // The stream is dropped inside `collect_capped`, before the reset below
         // runs on the same connection.
         let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), max_rows).await;
+        if is_sqlite && set_sqlite_authorizer(&mut *conn, false).await.is_err() {
+            return (result, false);
+        }
         // Postgres and MySQL keep sending the rest of a result the client
         // stopped reading, so after a cut-short run the connection is not
         // safe to reset or reuse: leave it unclean and the guard closes it.

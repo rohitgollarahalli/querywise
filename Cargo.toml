@@ -46,6 +46,9 @@ toml = "0.8"
 csv = "1"
 arboard = "3"
 sqlparser = { version = "0.64.0", features = ["visitor"] }
+# Same version sqlx-sqlite 0.8 uses (its docs say to pin them together): needed
+# for sqlite3_set_authorizer, which sqlx does not expose.
+libsqlite3-sys = "0.30"
 
 [features]
 # Exposes a hidden method that skips the SQL policy so integration tests can
