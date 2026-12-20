@@ -4,7 +4,8 @@ use anyhow::Result;
 use futures_util::TryStreamExt;
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::pool::PoolConnection;
-use sqlx::{Any, AnyConnection, AnyPool, Column, Row, ValueRef};
+use sqlx::sqlite::{SqlitePoolOptions, SqliteRow};
+use sqlx::{AnyPool, Column, Executor, IntoArguments, Row, SqlitePool, TypeInfo, ValueRef};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -62,21 +63,21 @@ fn sanitize_identifier(name: &str) -> Result<String> {
 /// connection, so closing it would destroy all the data. There the guard
 /// keeps the connection (`close_on_drop` is false) and the caller makes sure
 /// `query_only` is set explicitly before every query instead.
-struct ReadOnlyGuard {
-    conn: Option<PoolConnection<Any>>,
+struct ReadOnlyGuard<DB: sqlx::Database> {
+    conn: Option<PoolConnection<DB>>,
     armed: bool,
     close_on_drop: bool,
 }
 
-impl ReadOnlyGuard {
-    fn new(conn: PoolConnection<Any>, close_on_drop: bool) -> Self {
+impl<DB: sqlx::Database> ReadOnlyGuard<DB> {
+    fn new(conn: PoolConnection<DB>, close_on_drop: bool) -> Self {
         Self {
             conn: Some(conn),
             armed: true,
             close_on_drop,
         }
     }
-    fn conn(&mut self) -> &mut AnyConnection {
+    fn conn(&mut self) -> &mut DB::Connection {
         self.conn.as_mut().expect("connection present until drop")
     }
     fn disarm(&mut self) {
@@ -84,7 +85,7 @@ impl ReadOnlyGuard {
     }
 }
 
-impl Drop for ReadOnlyGuard {
+impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
     fn drop(&mut self) {
         if let Some(mut c) = self.conn.take() {
             if self.armed && self.close_on_drop {
@@ -94,8 +95,63 @@ impl Drop for ReadOnlyGuard {
     }
 }
 
+/// The connection pool. SQLite uses sqlx's own driver because the Any driver
+/// refuses columns declared DATE, TIME, DATETIME, TIMESTAMP or BOOLEAN while it
+/// reads a row. Postgres and MySQL use the Any driver.
+enum Pool {
+    Any(AnyPool),
+    Sqlite(SqlitePool),
+}
+
+/// Turns one cell of a result row into the text QueryWise shows.
+trait CellText: Row {
+    fn cell_text(&self, i: usize) -> String;
+}
+
+impl CellText for AnyRow {
+    fn cell_text(&self, i: usize) -> String {
+        self.try_get_raw(i)
+            .ok()
+            .and_then(|v| {
+                if v.is_null() {
+                    Some("NULL".to_string())
+                } else {
+                    // Try common types
+                    self.try_get::<String, _>(i)
+                        .ok()
+                        .or_else(|| self.try_get::<i64, _>(i).ok().map(|v| v.to_string()))
+                        .or_else(|| self.try_get::<f64, _>(i).ok().map(|v| v.to_string()))
+                        .or_else(|| self.try_get::<bool, _>(i).ok().map(|v| v.to_string()))
+                        .or_else(|| Some("<binary>".to_string()))
+                }
+            })
+            .unwrap_or_else(|| "NULL".to_string())
+    }
+}
+
+impl CellText for SqliteRow {
+    /// Reads the value by its storage class, not by the declared column type,
+    /// so a DATE column holding '2026-01-01' shows `2026-01-01` and a BOOLEAN
+    /// holding 1 shows `1`.
+    fn cell_text(&self, i: usize) -> String {
+        let Ok(raw) = self.try_get_raw(i) else {
+            return "NULL".to_string();
+        };
+        if raw.is_null() {
+            return "NULL".to_string();
+        }
+        let text = match raw.type_info().name() {
+            "INTEGER" => self.try_get::<i64, _>(i).ok().map(|v| v.to_string()),
+            "REAL" => self.try_get::<f64, _>(i).ok().map(|v| v.to_string()),
+            "TEXT" => self.try_get::<String, _>(i).ok(),
+            _ => None,
+        };
+        text.unwrap_or_else(|| "<binary>".to_string())
+    }
+}
+
 pub struct Database {
-    pool: AnyPool,
+    pool: Pool,
     pub db_type: String,
     read_only: AtomicBool,
     /// In-memory SQLite: one connection that must never be closed.
@@ -122,11 +178,25 @@ impl Database {
         // Every connection to an in-memory SQLite URL gets its own empty
         // database, so a pool larger than one would not see its own tables.
         let in_memory = db_type == "sqlite" && url.contains(":memory:");
-        let pool = AnyPoolOptions::new()
-            .max_connections(if in_memory { 1 } else { 5 })
-            .acquire_timeout(std::time::Duration::from_secs(10))
-            .connect(url)
-            .await?;
+        let max_connections = if in_memory { 1 } else { 5 };
+        let acquire_timeout = std::time::Duration::from_secs(10);
+        let pool = if db_type == "sqlite" {
+            Pool::Sqlite(
+                SqlitePoolOptions::new()
+                    .max_connections(max_connections)
+                    .acquire_timeout(acquire_timeout)
+                    .connect(url)
+                    .await?,
+            )
+        } else {
+            Pool::Any(
+                AnyPoolOptions::new()
+                    .max_connections(max_connections)
+                    .acquire_timeout(acquire_timeout)
+                    .connect(url)
+                    .await?,
+            )
+        };
 
         Ok(Self {
             pool,
@@ -183,12 +253,30 @@ impl Database {
     }
 
     async fn run(&self, sql: &str, read_only: bool) -> Result<QueryResult> {
+        match &self.pool {
+            Pool::Any(pool) => self.run_in(pool, sql, read_only).await,
+            Pool::Sqlite(pool) => self.run_in(pool, sql, read_only).await,
+        }
+    }
+
+    async fn run_in<DB>(
+        &self,
+        pool: &sqlx::Pool<DB>,
+        sql: &str,
+        read_only: bool,
+    ) -> Result<QueryResult>
+    where
+        DB: sqlx::Database,
+        DB::Row: CellText,
+        for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+        for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
+    {
         let start = std::time::Instant::now();
         let max_rows = self.max_rows.load(Ordering::SeqCst);
         let timeout = self.timeout();
         // Acquire outside the timeout: the pool has its own acquire timeout,
         // and waiting for a busy pool must not be reported as a slow query.
-        let conn = self.pool.acquire().await.map_err(|e| match e {
+        let conn = pool.acquire().await.map_err(|e| match e {
             sqlx::Error::PoolTimedOut => anyhow::Error::from(QueryError::Busy),
             other => other.into(),
         })?;
@@ -197,7 +285,7 @@ impl Database {
         // stays armed, so the connection is closed instead of pooled.
         let fetched = tokio::time::timeout(
             timeout,
-            self.run_on(guard.conn(), sql, read_only, max_rows, timeout),
+            self.run_on::<DB>(guard.conn(), sql, read_only, max_rows, timeout),
         )
         .await;
         let (rows, truncated) = match fetched {
@@ -237,36 +325,7 @@ impl Database {
 
         let data: Vec<Vec<String>> = rows
             .iter()
-            .map(|row| {
-                columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        row.try_get_raw(i)
-                            .ok()
-                            .and_then(|v| {
-                                if v.is_null() {
-                                    Some("NULL".to_string())
-                                } else {
-                                    // Try common types
-                                    row.try_get::<String, _>(i)
-                                        .ok()
-                                        .or_else(|| {
-                                            row.try_get::<i64, _>(i).ok().map(|v| v.to_string())
-                                        })
-                                        .or_else(|| {
-                                            row.try_get::<f64, _>(i).ok().map(|v| v.to_string())
-                                        })
-                                        .or_else(|| {
-                                            row.try_get::<bool, _>(i).ok().map(|v| v.to_string())
-                                        })
-                                        .or_else(|| Some("<binary>".to_string()))
-                                }
-                            })
-                            .unwrap_or_else(|| "NULL".to_string())
-                    })
-                    .collect()
-            })
+            .map(|row| (0..columns.len()).map(|i| row.cell_text(i)).collect())
             .collect();
 
         Ok(QueryResult {
@@ -285,14 +344,19 @@ impl Database {
     ///
     /// Returns the result and whether the connection is clean enough to go
     /// back in the pool.
-    async fn run_on(
+    async fn run_on<DB>(
         &self,
-        conn: &mut AnyConnection,
+        conn: &mut DB::Connection,
         sql: &str,
         read_only: bool,
         max_rows: usize,
         timeout: Duration,
-    ) -> (Result<(Vec<AnyRow>, bool)>, bool) {
+    ) -> (Result<(Vec<DB::Row>, bool)>, bool)
+    where
+        DB: sqlx::Database,
+        for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+        for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
+    {
         let is_sqlite = self.db_type == "sqlite";
         if !read_only {
             if self.in_memory {
@@ -306,7 +370,7 @@ impl Database {
                     return (Err(e.into()), false);
                 }
             }
-            let result = collect_capped(sqlx::query(sql).fetch(&mut *conn), max_rows).await;
+            let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), max_rows).await;
             // Same reasoning as below: a cut-short stream on Postgres/MySQL
             // leaves the rest of the result in flight, so close the connection.
             let clean = is_sqlite || !matches!(result, Ok((_, true)));
@@ -345,7 +409,7 @@ impl Database {
         }
         // The stream is dropped inside `collect_capped`, before the reset below
         // runs on the same connection.
-        let result = collect_capped(sqlx::query(sql).fetch(&mut *conn), max_rows).await;
+        let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), max_rows).await;
         // Postgres and MySQL keep sending the rest of a result the client
         // stopped reading, so after a cut-short run the connection is not
         // safe to reset or reuse: leave it unclean and the guard closes it.
@@ -372,12 +436,15 @@ impl Database {
     }
 
     async fn introspect_postgres(&self) -> Result<Vec<TableInfo>> {
+        let Pool::Any(pool) = &self.pool else {
+            anyhow::bail!("not a Postgres or MySQL connection");
+        };
         let table_rows: Vec<AnyRow> = sqlx::query(
             "SELECT table_name FROM information_schema.tables \
              WHERE table_schema = 'public' AND table_type = 'BASE TABLE' \
              ORDER BY table_name",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(pool)
         .await?;
 
         let mut tables = Vec::new();
@@ -388,7 +455,7 @@ impl Database {
             let safe_name = sanitize_identifier(&table_name)?;
             let count_row: AnyRow =
                 sqlx::query(&format!("SELECT COUNT(*)::text as cnt FROM {}", safe_name))
-                    .fetch_one(&self.pool)
+                    .fetch_one(pool)
                     .await?;
             let count: String = count_row.try_get("cnt")?;
 
@@ -402,6 +469,9 @@ impl Database {
     }
 
     async fn get_postgres_columns(&self, table: &str) -> Result<Vec<ColumnInfo>> {
+        let Pool::Any(pool) = &self.pool else {
+            anyhow::bail!("not a Postgres or MySQL connection");
+        };
         let rows: Vec<AnyRow> = sqlx::query(
             "SELECT c.column_name, c.data_type, c.is_nullable, \
              CASE WHEN pk.column_name IS NOT NULL THEN 'YES' ELSE 'NO' END as is_pk \
@@ -416,7 +486,7 @@ impl Database {
              ORDER BY c.ordinal_position",
         )
         .bind(table)
-        .fetch_all(&self.pool)
+        .fetch_all(pool)
         .await?;
 
         Ok(rows
@@ -431,12 +501,15 @@ impl Database {
     }
 
     async fn introspect_mysql(&self) -> Result<Vec<TableInfo>> {
+        let Pool::Any(pool) = &self.pool else {
+            anyhow::bail!("not a Postgres or MySQL connection");
+        };
         let table_rows: Vec<AnyRow> = sqlx::query(
             "SELECT table_name FROM information_schema.tables \
              WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' \
              ORDER BY table_name",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(pool)
         .await?;
 
         let mut tables = Vec::new();
@@ -450,7 +523,7 @@ impl Database {
                  ORDER BY ordinal_position",
             )
             .bind(&table_name)
-            .fetch_all(&self.pool)
+            .fetch_all(pool)
             .await?;
 
             let columns: Vec<ColumnInfo> = col_rows
@@ -469,7 +542,7 @@ impl Database {
                 "SELECT CAST(COUNT(*) AS CHAR) as cnt FROM {}",
                 safe_name
             ))
-            .fetch_one(&self.pool)
+            .fetch_one(pool)
             .await?;
             let count: String = count_row.try_get("cnt")?;
 
@@ -483,12 +556,15 @@ impl Database {
     }
 
     async fn introspect_sqlite(&self) -> Result<Vec<TableInfo>> {
-        let table_rows: Vec<AnyRow> = sqlx::query(
+        let Pool::Sqlite(pool) = &self.pool else {
+            anyhow::bail!("not a SQLite connection");
+        };
+        let table_rows: Vec<SqliteRow> = sqlx::query(
             "SELECT name FROM sqlite_master \
              WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
              ORDER BY name",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(pool)
         .await?;
 
         let mut tables = Vec::new();
@@ -497,9 +573,10 @@ impl Database {
 
             let safe_name = sanitize_identifier(&table_name)?;
 
-            let col_rows: Vec<AnyRow> = sqlx::query(&format!("PRAGMA table_info({})", safe_name))
-                .fetch_all(&self.pool)
-                .await?;
+            let col_rows: Vec<SqliteRow> =
+                sqlx::query(&format!("PRAGMA table_info({})", safe_name))
+                    .fetch_all(pool)
+                    .await?;
 
             let columns: Vec<ColumnInfo> = col_rows
                 .iter()
@@ -511,9 +588,9 @@ impl Database {
                 })
                 .collect();
 
-            let count_row: AnyRow =
+            let count_row: SqliteRow =
                 sqlx::query(&format!("SELECT COUNT(*) as cnt FROM {}", safe_name))
-                    .fetch_one(&self.pool)
+                    .fetch_one(pool)
                     .await?;
             let count: i64 = count_row.try_get("cnt").unwrap_or(0);
 
@@ -530,9 +607,9 @@ impl Database {
 /// Reads rows from `stream` until it ends or one more than `max_rows` has
 /// arrived (that extra row only proves there was more). The stream is dropped
 /// on return, which releases the connection it borrows.
-async fn collect_capped<S>(mut stream: S, max_rows: usize) -> Result<(Vec<AnyRow>, bool)>
+async fn collect_capped<R, S>(mut stream: S, max_rows: usize) -> Result<(Vec<R>, bool)>
 where
-    S: futures_util::Stream<Item = Result<AnyRow, sqlx::Error>> + Unpin,
+    S: futures_util::Stream<Item = Result<R, sqlx::Error>> + Unpin,
 {
     let mut rows = Vec::new();
     while let Some(row) = stream.try_next().await? {
@@ -615,6 +692,13 @@ mod tests {
         (path, url)
     }
 
+    fn sqlite_pool(db: &Database) -> &SqlitePool {
+        match &db.pool {
+            Pool::Sqlite(p) => p,
+            Pool::Any(_) => panic!("expected a SQLite pool"),
+        }
+    }
+
     async fn first_cell(db: &Database, sql: &str) -> String {
         db.execute_query(sql).await.unwrap().rows[0][0].clone()
     }
@@ -669,7 +753,7 @@ mod tests {
         // Check every pooled connection, not just the next one handed out.
         let mut held = Vec::new();
         for _ in 0..5 {
-            held.push(db.pool.acquire().await.unwrap());
+            held.push(sqlite_pool(&db).acquire().await.unwrap());
         }
         for conn in held.iter_mut() {
             let row = sqlx::query("PRAGMA query_only")

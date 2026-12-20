@@ -58,7 +58,6 @@ Honest limits:
 
 - The list of blocked functions is best-effort. **Use a read-only database role as the real permission boundary**; safe mode is a second layer, not a replacement.
 - Read-only doesn't mean cheap. A read can still be expensive (huge result sets, `randomblob`, wide `generate_series` ranges). The row cap and timeout bound what QueryWise waits for; the database may keep working (details under [Configuration](#configuration)).
-- Known issue: on SQLite, `SELECT *` currently fails on tables with DATE, TIME, DATETIME, TIMESTAMP or BOOLEAN columns ([#20](https://github.com/rohitgollarahalli/querywise/issues/20)).
 
 What the AI provider sees: table and column definitions with an approximate row count per table, your questions, the SQL (generated, or typed by you for `:explain` or a fix), and the database's error message when a query is being fixed. Result rows are never sent, though an error message can quote a value (for example a duplicate key).
 

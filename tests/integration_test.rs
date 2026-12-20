@@ -93,13 +93,15 @@ async fn test_schema_introspection() {
 async fn test_select_query() {
     let db = setup_test_db().await;
     let result = db
-        .execute_query("SELECT name, email FROM users ORDER BY name")
+        .execute_query("SELECT * FROM users ORDER BY name")
         .await
         .expect("query failed");
 
-    assert_eq!(result.columns.len(), 2, "should return 2 columns");
+    assert_eq!(result.columns.len(), 5, "should return 5 columns");
     assert_eq!(result.rows.len(), 3, "should return 3 rows");
-    assert_eq!(result.rows[0][0], "Alice", "first row should be Alice");
+    assert_eq!(result.rows[0][1], "Alice", "first row should be Alice");
+    // created_at is a DATETIME column filled by its default.
+    assert_eq!(result.rows[0][4].len(), 19, "{:?}", result.rows[0][4]);
 }
 
 #[tokio::test]
@@ -206,4 +208,123 @@ async fn test_execution_time_does_not_exceed_wall_clock_upper_bound_only() {
         result.execution_time_ms,
         wall_ms
     );
+}
+
+const TYPED_TABLE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, tm TIME, \
+     dt DATETIME, ts TIMESTAMP, flag BOOLEAN, price DECIMAL(10,2))";
+const TYPED_ROW: &str = "INSERT INTO t VALUES (1, '2026-01-01', '12:30:00', \
+     '2026-01-01 00:00:00', '2026-01-02 03:04:05', 1, 1.5)";
+
+fn expected_typed_row() -> Vec<String> {
+    [
+        "1",
+        "2026-01-01",
+        "12:30:00",
+        "2026-01-01 00:00:00",
+        "2026-01-02 03:04:05",
+        "1",
+        "1.5",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+#[tokio::test]
+async fn test_select_star_date_time_bool_columns() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.execute_query(TYPED_TABLE).await.unwrap();
+    db.execute_query(TYPED_ROW).await.unwrap();
+    for read_only in [false, true, false] {
+        db.set_read_only(read_only);
+        let r = db
+            .execute_query("SELECT * FROM t")
+            .await
+            .unwrap_or_else(|e| panic!("read_only={read_only}: {e}"));
+        assert_eq!(r.columns, ["id", "d", "tm", "dt", "ts", "flag", "price"]);
+        assert_eq!(r.rows, vec![expected_typed_row()], "read_only={read_only}");
+    }
+}
+
+#[tokio::test]
+async fn test_select_star_typed_columns_on_file_database() {
+    let path = std::env::temp_dir().join(format!("qw-typed-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = Database::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+        .await
+        .unwrap();
+    db.execute_query(TYPED_TABLE).await.unwrap();
+    db.execute_query(TYPED_ROW).await.unwrap();
+    for read_only in [true, false] {
+        db.set_read_only(read_only);
+        let r = db.execute_query("SELECT * FROM t").await.unwrap();
+        assert_eq!(r.rows, vec![expected_typed_row()]);
+    }
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn test_null_in_datetime_column_shows_null() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.execute_query("CREATE TABLE t (id INTEGER, dt DATETIME, flag BOOLEAN)")
+        .await
+        .unwrap();
+    db.execute_query("INSERT INTO t VALUES (1, NULL, NULL)")
+        .await
+        .unwrap();
+    let r = db.execute_query("SELECT * FROM t").await.unwrap();
+    assert_eq!(r.rows, vec![vec!["1", "NULL", "NULL"]]);
+}
+
+#[tokio::test]
+async fn test_select_star_empty_table_with_typed_columns() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.execute_query(TYPED_TABLE).await.unwrap();
+    for read_only in [false, true] {
+        db.set_read_only(read_only);
+        let r = db.execute_query("SELECT * FROM t").await.unwrap();
+        assert!(r.rows.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_in_memory_create_select_star_and_introspect() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.execute_query("CREATE TABLE ev (id INTEGER PRIMARY KEY, at DATETIME, ok BOOLEAN)")
+        .await
+        .unwrap();
+    db.execute_query("INSERT INTO ev VALUES (1, '2026-03-04 05:06:07', 0)")
+        .await
+        .unwrap();
+    let r = db.execute_query("SELECT * FROM ev").await.unwrap();
+    assert_eq!(r.rows, vec![vec!["1", "2026-03-04 05:06:07", "0"]]);
+    let schema = db.introspect().await.unwrap();
+    let t = schema.tables.iter().find(|t| t.name == "ev").unwrap();
+    assert_eq!(t.row_count, 1);
+    let types: Vec<_> = t.columns.iter().map(|c| c.data_type.as_str()).collect();
+    assert_eq!(types, ["INTEGER", "DATETIME", "BOOLEAN"]);
+}
+
+#[tokio::test]
+async fn test_sqlite_storage_classes_render_as_stored() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let r = db
+        .execute_query("SELECT NULL, 7, 2.5, 'x', X'00ff'")
+        .await
+        .unwrap();
+    assert_eq!(r.rows, vec![vec!["NULL", "7", "2.5", "x", "<binary>"]]);
+}
+
+#[tokio::test]
+async fn test_value_shown_by_what_is_stored_not_declared_type() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.execute_query("CREATE TABLE t (d DATE, flag BOOLEAN, dt DATETIME)")
+        .await
+        .unwrap();
+    db.execute_query("INSERT INTO t VALUES (20260101, 'yes', 1.5)")
+        .await
+        .unwrap();
+    let r = db.execute_query("SELECT * FROM t").await.unwrap();
+    assert_eq!(r.rows, vec![vec!["20260101", "yes", "1.5"]]);
 }
