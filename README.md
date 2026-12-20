@@ -50,7 +50,7 @@ The direction is safe AI access to databases, including an MCP server so AI agen
 Safe mode is on by default.
 
 - One statement at a time, checked with a SQL parser. Anything that changes data or schema is refused.
-- The database is asked to refuse writes too, so the parser is not the only line of defence. On SQLite this includes `PRAGMA query_only` plus an authorizer that refuses `ATTACH`, `DETACH` and changes to `query_only`.
+- The database is asked to refuse writes too, so the parser is not the only line of defence. On SQLite this includes `PRAGMA query_only` plus an authorizer that refuses `ATTACH`, `DETACH`, `VACUUM INTO` and any `PRAGMA` that changes a setting (including switching `query_only` off).
 - `--allow-writes` on the command line, or `Ctrl+S` in the TUI, turns safe mode off.
 - Every query (TUI and `-e`) is limited to 1,000 rows and 30 seconds by default. Both are configurable; see [Configuration](#configuration).
 

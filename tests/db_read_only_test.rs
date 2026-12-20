@@ -277,4 +277,115 @@ mod sqlite_layer {
             .unwrap();
         assert_eq!(count(&db).await, "3");
     }
+
+    fn file_hash(path: &std::path::Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::fs::read(path).unwrap().hash(&mut h);
+        h.finish()
+    }
+
+    /// File database in rollback-journal mode, so a `-wal` file can only
+    /// appear if something switched the journal mode.
+    async fn delete_mode_db(tag: &str) -> (Database, PathBuf) {
+        let path = tmp_path(tag, "db");
+        let db = Database::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        db.execute_query("PRAGMA journal_mode=DELETE")
+            .await
+            .unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        db.execute_query("INSERT INTO t (name) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        for ext in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn pragma_journal_mode_wal_is_refused_and_writes_nothing() {
+        let (db, path) = delete_mode_db("jm").await;
+        let before = file_hash(&path);
+        let r = db
+            .execute_read_only_unchecked("PRAGMA journal_mode=WAL")
+            .await;
+        let wal = format!("{}-wal", path.display());
+        let after = file_hash(&path);
+        let wal_exists = std::path::Path::new(&wal).exists();
+        let mode = db.execute_query("PRAGMA journal_mode").await.unwrap().rows[0][0].clone();
+        cleanup(&path);
+        assert!(r.is_err(), "journal_mode=WAL ran in safe mode");
+        assert_eq!(before, after, "database file changed");
+        assert!(!wal_exists, "-wal file was created");
+        assert_eq!(mode.to_lowercase(), "delete");
+    }
+
+    #[tokio::test]
+    async fn pragma_foreign_keys_off_is_refused_and_fk_still_enforced() {
+        let (db, path) = file_db("fk").await;
+        db.execute_query("PRAGMA foreign_keys = ON").await.unwrap();
+        db.execute_query("CREATE TABLE c (id INTEGER PRIMARY KEY, t_id INTEGER REFERENCES t(id))")
+            .await
+            .unwrap();
+        let r = db
+            .execute_read_only_unchecked("PRAGMA foreign_keys = OFF")
+            .await;
+        assert!(r.is_err(), "foreign_keys=OFF ran in safe mode");
+        let bad = db.execute_query("INSERT INTO c (t_id) VALUES (999)").await;
+        cleanup(&path);
+        assert!(bad.is_err(), "FK violation was accepted after safe mode");
+    }
+
+    #[tokio::test]
+    async fn pragma_locking_mode_and_ignore_check_constraints_are_refused() {
+        let (db, path) = file_db("lock").await;
+        for sql in [
+            "PRAGMA locking_mode=EXCLUSIVE",
+            "PRAGMA ignore_check_constraints=1",
+            "PRAGMA journal_mode=OFF",
+            "PRAGMA wal_checkpoint",
+            "PRAGMA optimize",
+        ] {
+            assert!(
+                db.execute_read_only_unchecked(sql).await.is_err(),
+                "{sql} ran in safe mode"
+            );
+        }
+        let mem = Database::connect("sqlite::memory:").await.unwrap();
+        assert!(mem
+            .execute_read_only_unchecked("PRAGMA ignore_check_constraints=1")
+            .await
+            .is_err());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn pragma_and_schema_reads_still_work_in_safe_mode() {
+        let (db, path) = file_db("reads").await;
+        for sql in [
+            "PRAGMA table_info(t)",
+            "SELECT * FROM pragma_table_info('t')",
+            "PRAGMA journal_mode",
+            "PRAGMA foreign_keys",
+            "PRAGMA index_list(t)",
+            "PRAGMA foreign_key_list(t)",
+        ] {
+            let r = db.execute_read_only_unchecked(sql).await;
+            assert!(r.is_ok(), "{sql} failed in safe mode: {:?}", r.err());
+        }
+        // Schema introspection through the app's normal path.
+        // Run a safe-mode statement first so the connection has been through it.
+        let schema = db.introspect().await.unwrap();
+        let t = schema.tables.iter().find(|t| t.name == "t").unwrap();
+        assert!(t.columns.iter().any(|c| c.name == "name"));
+        cleanup(&path);
+    }
 }

@@ -150,44 +150,99 @@ impl CellText for SqliteRow {
     }
 }
 
+/// Pragmas that only read schema or run a check. Safe mode lets these through
+/// even with an argument (`PRAGMA table_info(t)`, `pragma_table_info('t')`),
+/// which the general "no value" rule below would otherwise refuse.
+const INTROSPECTION_PRAGMAS: &[&str] = &[
+    "table_info",
+    "table_xinfo",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "table_list",
+    "database_list",
+    "collation_list",
+    "function_list",
+    "module_list",
+    "pragma_list",
+    "compile_options",
+    "integrity_check",
+    "quick_check",
+    "foreign_key_check",
+];
+
+/// Pragmas that act (write, checkpoint, free memory) even without a value, so
+/// the "no value means a plain read" rule must not let them through.
+const ACTING_PRAGMAS: &[&str] = &[
+    "optimize",
+    "shrink_memory",
+    "wal_checkpoint",
+    "incremental_vacuum",
+];
+
+/// Decides whether safe mode allows `PRAGMA name [= value | (value)]`.
+/// `value` is the authorizer's `arg2`: the pragma's argument, or `None`.
+fn pragma_allowed(name: &str, value: Option<&str>) -> bool {
+    let is = |list: &[&str]| list.iter().any(|p| name.eq_ignore_ascii_case(p));
+    if name.eq_ignore_ascii_case("query_only") {
+        return false;
+    }
+    if is(INTROSPECTION_PRAGMAS) {
+        return true;
+    }
+    value.is_none() && !is(ACTING_PRAGMAS)
+}
+
 /// SQLite authorizer for safe-mode runs. `PRAGMA query_only` alone does not
 /// stop `ATTACH` (which creates files), `VACUUM INTO` (writes a file even though
-/// the database is "read only") or `PRAGMA query_only = OFF` (turns the guard
-/// off). This is installed only while a safe-mode statement runs.
+/// the database is "read only"), `PRAGMA query_only = OFF` (turns the guard
+/// off) or other setting-changing pragmas (`journal_mode`, `foreign_keys`,
+/// `locking_mode`, ...) that write the file or stick to the pooled connection.
+/// This is installed only while a safe-mode statement runs.
 /// <https://www.sqlite.org/c3ref/set_authorizer.html>
+/// For `SQLITE_PRAGMA`, arg1 is the pragma name and arg2 its argument or NULL:
+/// <https://www.sqlite.org/c3ref/c_alter_table.html>
 unsafe extern "C" fn read_only_authorizer(
     _ctx: *mut std::os::raw::c_void,
     action: std::os::raw::c_int,
     arg1: *const std::os::raw::c_char,
-    _arg2: *const std::os::raw::c_char,
+    arg2: *const std::os::raw::c_char,
     _db: *const std::os::raw::c_char,
     _trigger: *const std::os::raw::c_char,
 ) -> std::os::raw::c_int {
     use libsqlite3_sys::{SQLITE_ATTACH, SQLITE_DENY, SQLITE_DETACH, SQLITE_OK, SQLITE_PRAGMA};
+    let text = |p: *const std::os::raw::c_char| {
+        (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+    };
     match action {
         SQLITE_ATTACH | SQLITE_DETACH => SQLITE_DENY,
         SQLITE_PRAGMA => {
-            // arg1 is the pragma name.
-            let name = if arg1.is_null() {
-                std::borrow::Cow::Borrowed("")
-            } else {
-                std::ffi::CStr::from_ptr(arg1).to_string_lossy()
-            };
-            if name.eq_ignore_ascii_case("query_only") {
-                SQLITE_DENY
-            } else {
+            let name = text(arg1).unwrap_or_default();
+            if pragma_allowed(&name, text(arg2).as_deref()) {
                 SQLITE_OK
+            } else {
+                SQLITE_DENY
             }
         }
         _ => SQLITE_OK,
     }
 }
 
-/// Installs (`on`) or removes the safe-mode authorizer if `conn` is a SQLite
-/// connection; does nothing for other drivers.
-async fn set_sqlite_authorizer<C: std::any::Any>(conn: &mut C, on: bool) -> Result<()> {
+/// Installs (`on`) or removes the safe-mode authorizer on a SQLite connection;
+/// does nothing for other drivers. If `is_sqlite` but the connection is not a
+/// `SqliteConnection`, that is an error: skipping would silently switch the
+/// layer off.
+async fn set_sqlite_authorizer<C: std::any::Any>(
+    conn: &mut C,
+    on: bool,
+    is_sqlite: bool,
+) -> Result<()> {
     let Some(sqlite) = (conn as &mut dyn std::any::Any).downcast_mut::<sqlx::SqliteConnection>()
     else {
+        if is_sqlite {
+            anyhow::bail!("SQLite database without a SQLite connection; cannot set the authorizer");
+        }
         return Ok(());
     };
     let mut handle = sqlite.lock_handle().await?;
@@ -417,7 +472,7 @@ impl Database {
         if is_sqlite {
             // A cancelled safe-mode run on the single in-memory connection can
             // leave the authorizer installed; start every run without it.
-            if let Err(e) = set_sqlite_authorizer(&mut *conn, false).await {
+            if let Err(e) = set_sqlite_authorizer(&mut *conn, false, is_sqlite).await {
                 return (Err(e), false);
             }
         }
@@ -474,14 +529,18 @@ impl Database {
         // that pragma. In-memory databases are covered too: the authorizer is
         // per connection and removed again below.
         if is_sqlite {
-            if let Err(e) = set_sqlite_authorizer(&mut *conn, true).await {
+            if let Err(e) = set_sqlite_authorizer(&mut *conn, true, is_sqlite).await {
                 return (Err(e), false);
             }
         }
         // The stream is dropped inside `collect_capped`, before the reset below
         // runs on the same connection.
         let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), max_rows).await;
-        if is_sqlite && set_sqlite_authorizer(&mut *conn, false).await.is_err() {
+        if is_sqlite
+            && set_sqlite_authorizer(&mut *conn, false, is_sqlite)
+                .await
+                .is_err()
+        {
             return (result, false);
         }
         // Postgres and MySQL keep sending the rest of a result the client

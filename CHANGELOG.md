@@ -13,7 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- SQLite safe mode: the database layer now holds without the SQL policy. While a safe-mode statement runs, an authorizer refuses `ATTACH`, `DETACH` (this also stops `VACUUM INTO`, which writes a file even on a read-only database) and `PRAGMA query_only`, so a statement can no longer switch the guard off or create files (#84).
+- SQLite safe mode: the database layer now holds without the SQL policy. While a safe-mode statement runs, SQLite refuses `ATTACH`, `DETACH` and `VACUUM INTO` (which writes a file even on a read-only database) and any `PRAGMA` that changes a setting, including switching `query_only` off. Plain pragma reads and schema introspection still work (#84).
 - SQLite: `SELECT *` no longer fails on tables with DATE, TIME, DATETIME, TIMESTAMP or BOOLEAN columns. Values are shown as SQLite stored them (#20).
 
 ## [0.1.0] - 2026-06-21
