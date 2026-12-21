@@ -194,40 +194,56 @@ Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 
 ## Masking sensitive columns
 
-Mark columns whose values must not leave the process, and QueryWise replaces them in every result: in the TUI, in `-e` and in CSV export. Add one `[[mask]]` table per rule to config.toml:
+Mark columns whose values must not leave the process, and QueryWise replaces them in every result: in the TUI, in `-e` and in CSV export. Add one `[[mask]]` table per rule to config.toml. The three `mask_*` keys are top-level keys, so they go **above** the first `[[mask]]` (in TOML, a key written after a `[[mask]]` header belongs to that rule, and an unknown key in a rule stops all queries):
 
 ```toml
+mask_filters           = "refuse"   # refuse (default) | allow, see below
+mask_trusted_relations = ["reporting.daily"]  # views or tables you know are clean
+mask_trusted_functions = ["my_round"]         # functions that only transform their arguments
+
 [[mask]]
 schema  = "public"             # optional; glob
 table   = "users"              # required; glob
 columns = ["email", "phone*"]  # required, not empty; globs
 mode    = "redact"             # redact (default) | hash | partial
 # keep  = 4                    # partial only: trailing characters kept, 1 to 8
-
-mask_filters           = "refuse"   # refuse (default) | allow, see below
-mask_trusted_relations = ["reporting.daily"]  # views or tables you know are clean
-mask_trusted_functions = ["my_round"]         # functions that only transform their arguments
 ```
 
-Globs know `*` and `?` and ignore case. Modes: `redact` shows `***`. `hash` shows `h:` and 12 hex characters of a keyed hash, so equal values still match across queries and sessions (the key is in `<data dir>/querywise/mask.key`; keep it, because a new key changes every hash). `partial` shows `***` and the last `keep` characters, and only when the value has at least `2 * keep` characters. `hash` and `partial` apply only when the result column is a plain copy of the masked column; anything computed (`lower(email)`, a cast, `substr`) is always `***`. NULL in a masked column also shows `***`.
+Globs know `*` and `?` and ignore case. Modes: `redact` shows `***`. `hash` shows `h:` and 12 hex characters of a keyed hash, so equal values still match across queries and sessions (the key is in `<data dir>/querywise/mask.key`; keep it, because a new key changes every hash). `partial` shows `***` and the last `keep` characters, and only when the value has at least `2 * keep` characters. `hash` and `partial` apply only when the result column is a plain copy of the masked column; anything else is `***`. NULL in a masked column also shows `***`.
 
 How it works:
 
-- QueryWise parses the query and works out which output columns can show a masked value, through aliases, `*`, joins, subqueries, CTEs, `UNION`, whole-row references (`SELECT u FROM users u`, `to_jsonb(u)`) and functions. `count(*)` and `count(col)` stay readable.
-- **When it cannot tell, it masks.** That covers a table or view that is not in the loaded schema, a function that is not known to be a plain transformation (it might read a masked column that the SQL never names), a name it cannot resolve, SQL that does not parse, several statements, more than 64 KiB of SQL, and a result whose columns do not match what the schema said (a table changed after connect). In the last three cases the whole result is masked. Views are treated as unknown; list one in `mask_trusted_relations` if it holds nothing sensitive, and its columns are still masked by name.
-- **Filtering on a masked column is refused.** `SELECT id FROM users WHERE email LIKE 'a%'` returns no email, but the rows that come back answer a yes/no question about it, and repeated questions spell the value out. The same goes for `ORDER BY`, `HAVING`, `LIMIT (subquery)`, `count(CASE ...)`, `INTERSECT`/`EXCEPT` and comparisons with a literal. A masked column may be an output, be counted, be grouped on as it is, and be compared with another plain column in a join. Set `mask_filters = "allow"` to turn the refusal off; results stay masked.
-- **Database errors are scrubbed.** Postgres and MySQL can quote a value in an error (an invalid cast of a masked column, for example). If the query reads a masked column, the error text is replaced by `database error (detail hidden: the query reads masked columns)`, plus the SQLSTATE when the driver gives one. That text is what the chat pane, the AI auto-fix and the audit log get.
+- QueryWise parses the query and works out which output columns can show a masked value, through aliases, `*`, joins, subqueries, CTEs, `UNION ALL`, whole-row references (`SELECT u FROM users u`) and functions.
+- **When it cannot tell, it masks.** That covers a table or view that is not in the loaded schema, a function that is not known to be a plain transformation (it might read a masked column that the SQL never names), a name it cannot resolve, SQL that does not parse, several statements, and a result whose columns do not match what the schema said (a table changed after connect). In the last three cases the whole result is masked. A name that the database could read in more than one way (a column of an outer query or of a relation whose columns are not known, an output alias, a CTE named like a table or defined later in the same `WITH`) is taken in every reading, and is masked if any of them is. Views are treated as unknown; list one in `mask_trusted_relations` if it holds nothing sensitive, and its columns are still masked by name.
+- **A masked column can only be selected as it is.** With the default `mask_filters = "refuse"`, a query may use a masked column (or one QueryWise cannot trace) in two ways:
+  1. as a plain item of a select list: `email`, `u.email`, `email AS e`, `*`, `u.*`, a whole row, or a scalar subquery that returns one. It comes back masked. `UNION ALL` of such columns is fine too.
+  2. as one side of an equality between two masked columns of two different table references, in `ON`, in `WHERE` (joined to the rest with `AND`), in `USING` or in a `NATURAL JOIN`: `users u JOIN leads l ON u.email = l.email`, or a self-join.
+
+  Every other use is refused before the query runs, with a message that names the clause:
+  - `WHERE`, `ON`, `HAVING`, `QUALIFY`, `LIMIT`/`OFFSET` (the rows that come back answer a yes/no question about the value, and repeated questions spell it out);
+  - `ORDER BY`, also by alias or position, and the `ORDER BY`/`PARTITION BY` of a window (the order of the rows compares the values);
+  - `GROUP BY`, also by alias or position; `SELECT DISTINCT` and `DISTINCT ON` when a masked column is in the output; `UNION`, `INTERSECT` and `EXCEPT` (everything but `UNION ALL`) when one is in the compared columns: all of these compare values, and SQLite returns the result in their order;
+  - the arguments of a table function (`json_each(...)`, `generate_series(...)`, `unnest(...)`);
+  - equality with a column that is not masked (selecting that column would show the value it matched), or between two columns of the same table reference;
+  - **any expression**: a function call, an aggregate (`max(email)`, `count(email)`, `count(DISTINCT email)`), a cast, an operator, `CASE`, a window function. Its output would be `***` anyway, but an expression can fail for some values and not for others (`CASE WHEN email LIKE 'b%' THEN abs(-9223372036854775808) END`, an invalid cast), and whether the query failed is visible; `max(email)` next to a bare column also makes SQLite pick that column from the matching row. `count(*)` stays readable.
+
+  Set `mask_filters = "allow"` to turn all of these refusals off. Results stay masked (computed values as `***`, `count(col)` as a number), but row counts, row order and errors can then tell the reader about the values.
+- **A query QueryWise cannot analyse is refused too** (under `mask_filters = "refuse"`): one longer than 64 KiB, one that uses syntax the analysis does not follow, or when the analysis could not run (it needs a thread with 256 MiB of address space). With every column masked, the number of rows would still answer a filter that nobody checked. Under `"allow"` such a query runs with every column masked. SQL that does not parse, and several statements at once, are refused by safe mode.
+- **Database errors are scrubbed.** Postgres and MySQL can quote a value in an error. If the query reads a masked column, the error text is replaced by `database error (detail hidden: the query reads masked columns)`, plus the SQLSTATE when the driver gives one. That text is what the chat pane, the AI auto-fix and the audit log get.
 - The schema sent to the AI keeps names and types, marks masked columns with `-- masked` and never has values.
 - The audit log records how many columns were masked (`masked_columns`), never which values.
-- **In the TUI you can look.** `Ctrl+U` shows real values on your own screen (status bar: `MASK OFF`); it is logged when auditing is on, and masks stay on if the log cannot be written. Error text stays hidden even then. `-e` has no such switch.
-- A mistake in any mask key (`[[masks]]`, an unknown field, a bad `mode`, empty `columns`, `keep` outside 1 to 8 or without `partial`) stops all queries with a message that names the problem. It never falls back to "no masking".
+- **In the TUI you can look.** `Ctrl+U` shows real values on your own screen (status bar: `MASK OFF`) and switches the refusals above off for as long as it is on; it is logged when auditing is on, and masks stay on if the log cannot be written. Error text stays hidden even then. `-e` has no such switch.
+- **Mistakes in the config.** An unknown key at the top level of config.toml (`[[masks]]`, `[[msak]]`, `mask_filter`, or any other key QueryWise does not know), an unknown field in a rule, a bad `mode`, empty `columns`, or `keep` outside 1 to 8 or without `partial` stops all queries with a message that names the problem. A rule whose `table` (with its `schema`) matches no table of the connected database, or a column pattern that matches no column of the matching tables, does **not** stop queries, because the same config may serve several databases: it masks nothing here, and QueryWise warns. `-e` prints `warning: mask rule matches nothing: ...` on stderr before the result; the TUI shows it in the status bar at startup and as an error line in the chat pane. Read those warnings: a misspelt table or column name looks exactly like this.
 
 Honest limits:
 
-- Grouping and joining on a masked column still show how values are distributed and which rows share a value. `hash` on a column with few different values is guessable. Timing is not covered. Anything you list under `mask_trusted_*` is trusted.
+- The join in point 2 shows which rows share a value, and how many do. A query can also be written to fail only when such a pair exists. `hash` on a column with few different values is guessable. Timing is not covered. Anything you list under `mask_trusted_*` is trusted.
+- A function QueryWise does not know, called on clear arguments (`my_udf(id)`), runs and its result is masked. If that function reads a masked column by itself, whether it fails is not hidden.
+- Masking is built for safe (read-only) mode. With safe mode off (`--allow-writes`, `Ctrl+S`), a statement can copy a masked column into a table no rule covers (`CREATE TABLE t AS SELECT email ...`; reading `t` then shows the values), and a statement that is not a query, or that QueryWise cannot parse, runs with its result masked but without the checks above.
+- The refusals are broad on purpose, so some harmless queries are refused or masked more than needed: `count(email)`, `lower(email)` (shown as `***` before, now refused), a query whose names QueryWise cannot place.
 - This is not a database permission. A read-only role without access to the column is the real boundary; masking is for what reaches an AI or a screen.
 - Masking needs the schema to know what a name means, so a table that QueryWise could not read in full is masked by default. Following a view's definition is not done yet.
-- Tested against SQLite. The Postgres and MySQL behaviour (header names, error texts, `ANSI_QUOTES`) follows the analysis rules but has not been run against live servers in this change.
+- Tested against SQLite. The Postgres and MySQL behaviour (header names, error texts, `ANSI_QUOTES`, which names a subquery or CTE can see) follows the analysis rules but has not been run against live servers in this change.
 
 ## Audit log
 
@@ -245,7 +261,7 @@ Turn on `audit = true` in config.toml and QueryWise appends JSON lines for every
 - There is no field for result values; rows are never written. `masked_columns` counts how many result columns masking replaced (it is left out when none were).
 - The file is append-only from QueryWise's side. It is created with mode 0600 (Unix) in a directory created with 0700. QueryWise refuses to open a log that is a symbolic link, and if an existing file is looser than 0600 it tightens it to 0600, or refuses if it cannot. Only the file itself is checked: if a parent directory in the path is a symbolic link it is followed, and a hard link to another file is not detected (known limits; put the log in a directory only you can write). Nothing stops a user with write access from editing the file; it records what QueryWise did, it is not tamper-proof.
 - **Fails closed.** If auditing is on and the log cannot be opened, or the `started` line cannot be written, the query is not run and you get an error, in the TUI and in `-e`. A refusal that cannot be recorded is still a refusal, and the error says the log is unavailable and names the file. If the result line cannot be written after a query ran, the result is withheld; the `started` line stays in the file as evidence that the query was sent. For a write, that means a `started` line with no result line: assume it may have been applied.
-- **A config file that cannot be used stops all queries.** If config.toml exists but cannot be read (permission denied, not valid UTF-8, any I/O error) or cannot be parsed (a syntax error, or a wrong type such as `audit = "true"`), QueryWise runs no queries, because it cannot know whether the file turned auditing on. `-e` exits with an error that names the file and the reason; the TUI locks and shows the same message. QueryWise does not guess from the text of a broken file. Fix the file or move it away and start again. A config file that does not exist means the defaults.
+- **A config file that cannot be used stops all queries.** If config.toml exists but cannot be read (permission denied, not valid UTF-8, any I/O error) or cannot be parsed (a syntax error, a wrong type such as `audit = "true"`, or a key QueryWise does not know, such as a misspelt `audti`), QueryWise runs no queries, because it cannot know whether the file turned auditing on. `-e` exits with an error that names the file and the reason; the TUI locks and shows the same message. QueryWise does not guess from the text of a broken file. Fix the file or move it away and start again. A config file that does not exist means the defaults.
 - If the file ends in a half-written line (an earlier write failed part-way), QueryWise starts the next record on a new line, so the half line stays separate and every complete line still parses.
 - The guarantee is "every query through a `Gate` that has auditing on". The `querywise` binary always builds its gate from config.toml. A program that embeds the library and builds `Gate::new(db, None)` gets no audit log at all.
 - The log is never trimmed or rotated by QueryWise; rotate it yourself.
