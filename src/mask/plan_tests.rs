@@ -763,3 +763,15 @@ fn plan_more_bypass_attempts() {
         assert!(refused(sql), "should be refused: {sql}");
     }
 }
+
+#[test]
+fn deep_input_at_the_size_limit() {
+    // As many terms as fit under the size cap: a tree about 20,000 levels
+    // deep, analysed on the test thread's own small stack plus ours.
+    let n = (plan::MAX_SQL_BYTES - 40) / 3;
+    let sql = format!("SELECT {}id FROM users", "id+".repeat(n));
+    assert!(sql.len() < plan::MAX_SQL_BYTES);
+    assert_eq!(run(&sql, &["?column?"]), "-");
+    let sql = format!("SELECT {}email FROM users", "email||".repeat(n / 2));
+    assert_eq!(run(&sql, &["?column?"]), "R");
+}
