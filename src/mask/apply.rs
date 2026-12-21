@@ -93,9 +93,10 @@ pub fn mask_cell(mode: MaskMode, key: Option<&MaskKey>, value: &str) -> String {
     // SQL NULL arrives as the text "NULL" (the driver layer has no separate
     // null), so it cannot be told from the string 'NULL'. It must not stand
     // out among the masked values of its column:
-    // - `hash`: it is hashed like any value. A `***` among hashes would mark
-    //   exactly the NULL rows. All NULLs share one hash, as all rows with
-    //   the same value do; which hash is NULL's the output does not say.
+    // - `hash`: it is hashed like any value, so the NULL rows are not the
+    //   only ones without a hash. All NULLs share one hash, and which hash
+    //   that is can be found out (an outer join that matches nothing shows
+    //   it), so which rows are NULL is visible under `hash`. A known limit.
     // - `partial`: nothing of it is shown, like any value too short to show
     //   a tail of (its tail would be "LL").
     if value == "NULL" && matches!(mode, MaskMode::Partial(_)) {

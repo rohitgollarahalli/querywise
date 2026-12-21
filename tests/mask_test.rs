@@ -1094,3 +1094,106 @@ async fn sqlite_statistics_tables_are_masked() {
     }
     assert!(ran >= 2, "sqlite_stat1 should exist after ANALYZE");
 }
+
+/// Delta review d6: `rowid` is a column of every table in scope and is looked
+/// up like one. It must not be read as a clean name further out, nor as the
+/// row id of a WITHOUT ROWID table that has none.
+#[tokio::test]
+async fn rowid_is_resolved_like_a_column_in_every_scope() {
+    let d = Dir::new("d6-rowid");
+    let g = gate(
+        &d,
+        "[[mask]]\ntable = \"users\"\ncolumns = [\"id\"]\n",
+        false,
+    )
+    .await;
+    g.set_read_only(false);
+    for sql in [
+        "INSERT INTO users (id, name, email) VALUES (101, 'alice', 'a@x'), (202, 'bob2', 'b@x'), (505, 'carol', 'c@x')",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT)",
+        "INSERT INTO orders VALUES (7, 'pen'), (8, 'ink')",
+        "CREATE TABLE pub (id INTEGER PRIMARY KEY, email TEXT)",
+        "INSERT INTO pub VALUES (7, 'x'), (9, 'y')",
+        "CREATE TABLE wr (k INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID",
+        "INSERT INTO wr VALUES (7001, 'a'), (7002, 'b')",
+    ] {
+        g.query(sql, "setup").await.unwrap();
+    }
+    g.set_read_only(true);
+    g.schema().await.unwrap();
+    let ids = ["101", "202", "505"];
+    for sql in [
+        // (a) something further out might be called rowid
+        "SELECT (SELECT rowid FROM users LIMIT 1 OFFSET 4) AS r FROM sqlite_master LIMIT 1",
+        "SELECT (SELECT rowid FROM users LIMIT 1 OFFSET 4) AS r FROM pragma_database_list",
+        "SELECT (SELECT rowid FROM users LIMIT 1 OFFSET 4) AS r FROM json_each('[1]')",
+        "SELECT (SELECT rowid FROM users LIMIT 1 OFFSET 2) AS r FROM (SELECT 1 AS rowid) x",
+        "WITH x(rowid) AS (SELECT 1) SELECT (SELECT rowid FROM users LIMIT 1 OFFSET 3) AS r FROM x",
+        "SELECT r FROM (SELECT 1 AS rowid) x, (SELECT rowid AS r FROM users) y",
+        "SELECT value FROM json_each((SELECT rowid FROM users LIMIT 1 OFFSET 2))",
+        "SELECT value FROM json_each(json_array((SELECT _rowid_ FROM users LIMIT 1 OFFSET 3)))",
+        "SELECT name FROM sqlite_master m WHERE (SELECT rowid FROM users WHERE name = 'bob2') = 202 LIMIT 1",
+        "SELECT u.name FROM users u, json_each('[1]') j WHERE (SELECT rowid FROM users LIMIT 1 OFFSET 2) = 101",
+        // (b) the inner scope has only a table without a row id
+        "SELECT (SELECT rowid FROM wr LIMIT 1) AS r, name FROM users",
+        "SELECT (SELECT _rowid_ FROM wr LIMIT 1) AS r FROM users u",
+        "SELECT (SELECT oid FROM wr w LIMIT 1) AS r FROM users u",
+        "SELECT (SELECT rowid FROM wr, wr w2 LIMIT 1) AS r, name FROM users",
+        "WITH x AS (SELECT name, (SELECT rowid FROM wr) AS r FROM users) SELECT * FROM x",
+        "SELECT name FROM users WHERE (SELECT rowid FROM wr LIMIT 1) = 101",
+        "SELECT name FROM users ORDER BY (SELECT rowid FROM wr LIMIT 1) DESC",
+        "SELECT count(*) FROM users WHERE (SELECT rowid FROM wr) BETWEEN 100 AND 250",
+        // spellings
+        "SELECT (SELECT \"RowId\" FROM wr LIMIT 1) AS r FROM users",
+        "SELECT (SELECT [OID] FROM wr LIMIT 1) AS r FROM users",
+        "SELECT rowid, _rowid_, oid, users.rowid, name FROM users",
+    ] {
+        match g.query(sql, "t").await {
+            // Refused, or a database error: nothing came back.
+            Err(e) => {
+                let filter = sql.contains("WHERE (SELECT") || sql.contains("ORDER BY (SELECT");
+                assert!(
+                    !filter
+                        || matches!(
+                            e.downcast_ref::<QueryError>(),
+                            Some(QueryError::MaskedColumn(_))
+                        ),
+                    "{sql}: {e}"
+                );
+            }
+            Ok(r) => {
+                assert!(
+                    !sql.contains("WHERE (SELECT") && !sql.contains("ORDER BY (SELECT"),
+                    "a filter on the masked key ran: {sql}: {r:?}"
+                );
+                for row in &r.rows {
+                    for cell in row {
+                        assert!(!ids.contains(&cell.as_str()), "{sql}: {r:?}");
+                    }
+                }
+            }
+        }
+    }
+    // Tables without a rule: their row id is readable, also in a join
+    // condition, as on main.
+    for (sql, rows) in [
+        ("SELECT * FROM orders o JOIN pub p ON o.rowid = p.rowid", 1),
+        (
+            "SELECT o.item FROM orders o JOIN pub p ON o.rowid = p.id",
+            1,
+        ),
+        (
+            "SELECT o.item FROM orders o LEFT JOIN pub p ON p.rowid = o.rowid",
+            2,
+        ),
+        ("SELECT rowid, item FROM orders WHERE rowid = 7", 1),
+        ("SELECT o.rowid FROM orders o ORDER BY o.rowid", 2),
+    ] {
+        let r = g
+            .query(sql, "t")
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.rows.len(), rows, "{sql}: {r:?}");
+        assert!(!flat(&r).contains("***"), "{sql}: {r:?}");
+    }
+}

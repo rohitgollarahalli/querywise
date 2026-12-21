@@ -1095,7 +1095,9 @@ fn nested_ctes_do_not_multiply_the_work() {
         apply(&p, &config(""), Some(&key()), &mut r);
         assert_eq!(r.rows[0], ["***", "***"]);
     }
-    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    // Seconds when the budget works, hours when it does not: the limit only
+    // has to tell those apart, on a busy machine too.
+    assert!(start.elapsed().as_secs() < 300, "{:?}", start.elapsed());
 }
 
 /// Round 2: the output aliases of every enclosing SELECT are readings of a
@@ -1617,6 +1619,42 @@ fn show_statements_that_can_print_data_are_refused_on_mysql() {
             p.refusal()
         );
     }
+    // d6: a SHOW with a WHERE is a query with a filter nobody analysed.
+    for sql in [
+        "SHOW TABLES WHERE (SELECT email FROM users WHERE id = 1) LIKE 'a%'",
+        "SHOW TABLES FROM db WHERE (SELECT count(*) FROM users WHERE email LIKE 'a%') > 0",
+        "SHOW COLUMNS FROM users WHERE (SELECT email FROM users WHERE id = 1) LIKE 'a%'",
+        "SHOW COLUMNS FROM users WHERE Field = (SELECT email FROM users WHERE id = 1)",
+        "SHOW DATABASES WHERE (SELECT email FROM users WHERE id = 1) LIKE 'a%'",
+        "SHOW VARIABLES WHERE Value = (SELECT email FROM users WHERE id = 1)",
+        "SHOW STATUS WHERE (SELECT email FROM users WHERE id = 1) LIKE 'a%'",
+        "SHOW COLLATION WHERE (SELECT email FROM users WHERE id = 1) LIKE 'a%'",
+        "SHOW TABLES WHERE Tables_in_db = 'users'",
+    ] {
+        let p = plan(sql, DbKind::MySql, Some(&cat), &config(""));
+        assert!(
+            p.refusal().is_some_and(|m| m.contains("SHOW")),
+            "{sql}: {:?}",
+            p.refusal()
+        );
+        let p = plan(
+            sql,
+            DbKind::MySql,
+            Some(&cat),
+            &config("mask_filters = 'allow'"),
+        );
+        assert!(p.refusal().is_none() && p.masks_everything(), "{sql}");
+        let p = plan(sql, DbKind::MySql, Some(&cat), &MaskConfig::default());
+        assert!(p.refusal().is_none() && !p.masks_everything(), "{sql}");
+    }
+    for sql in [
+        "SHOW TABLES LIKE 'u%'",
+        "SHOW COLUMNS FROM users LIKE 'e%'",
+        "SHOW TABLES FROM db",
+    ] {
+        let p = plan(sql, DbKind::MySql, Some(&cat), &config(""));
+        assert!(p.refusal().is_none() && !p.masks_everything(), "{sql}");
+    }
     // PostgreSQL's SHOW prints settings only.
     let cat = catalog("postgresql");
     for sql in [
@@ -1750,8 +1788,53 @@ fn rowid_is_as_masked_as_the_primary_key() {
         ),
         "R"
     );
+    // Metadata relations are clean, their row ids too.
     assert_eq!(
         run(&plain, "SELECT m.rowid FROM sqlite_master m", &["rowid"]),
-        "R"
+        "-"
     );
+    // d6: the row id is looked up scope by scope like a column, and a table
+    // may have none (WITHOUT ROWID), so an outer masked key is a reading.
+    for sql in [
+        "SELECT (SELECT rowid FROM orgs LIMIT 1) AS r FROM users",
+        "SELECT (SELECT rowid FROM users LIMIT 1) AS r FROM sqlite_master",
+        "SELECT (SELECT rowid FROM users LIMIT 1) AS r FROM (SELECT 1 AS rowid) x",
+        "SELECT (SELECT o.rowid FROM users o LIMIT 1) AS r FROM orgs o",
+        "SELECT (SELECT \"ROWID\" FROM orgs LIMIT 1) AS r FROM users",
+    ] {
+        assert_eq!(run(&pk, sql, &["r"]), "R", "{sql}");
+    }
+    for sql in [
+        "SELECT name FROM users WHERE (SELECT rowid FROM orgs LIMIT 1) = 1",
+        "SELECT name FROM users ORDER BY (SELECT oid FROM orgs LIMIT 1)",
+        "SELECT name FROM sqlite_master WHERE (SELECT rowid FROM users LIMIT 1) = 1",
+    ] {
+        assert!(
+            plan(sql, DbKind::Sqlite, Some(&cat), &pk)
+                .refusal()
+                .is_some(),
+            "{sql}"
+        );
+    }
+    // No rule on either table: a join on row ids is a join.
+    for sql in [
+        "SELECT o.title FROM orgs o JOIN orders r ON o.rowid = r.rowid",
+        "SELECT o.title FROM orgs o JOIN orders r ON o.rowid = r.id WHERE r.rowid > 1",
+    ] {
+        assert!(
+            plan(sql, DbKind::Sqlite, Some(&cat), &pk)
+                .refusal()
+                .is_none(),
+            "{sql}"
+        );
+    }
+    // Other databases have no such column: an unknown name.
+    assert!(plan(
+        "SELECT name FROM users WHERE rowid = 1",
+        DbKind::Postgres,
+        Some(&cat),
+        &plain
+    )
+    .refusal()
+    .is_some());
 }

@@ -66,6 +66,21 @@ const MAX_CTE_ROUNDS: usize = 8;
 /// Most (sub)queries one statement may make us analyse. Recursive CTEs are
 /// analysed several times and nest, so depth alone does not bound the work.
 const MAX_QUERIES: usize = 20_000;
+/// Whether a statement holds any expression or query.
+fn has_expression(s: &Statement) -> bool {
+    struct Any;
+    impl Visitor for Any {
+        type Break = ();
+        fn pre_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+    s.visit(&mut Any).is_break()
+}
+
 /// The MySQL `SHOW` statements without a parser rule of their own that print
 /// names and settings only.
 const MYSQL_SHOW_METADATA: &[&[&str]] = &[
@@ -202,8 +217,10 @@ impl Plan {
         if cfg.filters == MaskFilters::Refuse {
             p.filter = Some(
                 "blocked: while columns are masked, only SHOW statements that print names and \
-                 settings run (TABLES, COLUMNS, DATABASES, VARIABLES, STATUS, CREATE TABLE, ...). \
-                 This SHOW can print row data or the text of other statements. Set mask_filters \
+                 settings run (TABLES, COLUMNS, DATABASES, VARIABLES, STATUS, CREATE TABLE, ...), \
+                 and only without a WHERE (LIKE 'pattern' is fine). This SHOW can print row \
+                 data or the text of other statements, or filters on something QueryWise has \
+                 not checked. Set mask_filters \
                  = \"allow\" in config.toml to run it with every column masked"
                     .to_string(),
             );
@@ -308,6 +325,25 @@ fn analyse(
                 }
                 _ => return None,
             }
+        }
+        // A SHOW with a WHERE is a query with a filter, and the filter can
+        // hold a subquery on a masked column. Nothing here analyses it, so
+        // any SHOW that carries an expression is not metadata. `LIKE
+        // 'pattern'` is a string, not an expression, and passes.
+        s @ (Statement::ShowTables { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowDatabases { .. }
+        | Statement::ShowSchemas { .. }
+        | Statement::ShowCollation { .. }
+        | Statement::ShowCharset(_)
+        | Statement::ShowFunctions { .. })
+            if has_expression(s) =>
+        {
+            return Some(Plan::show(cfg));
         }
         // The parser reads every SHOW it has no rule for as a variable:
         // `SHOW ENGINE INNODB STATUS`, `SHOW BINLOG EVENTS`, `SHOW WARNINGS`,
@@ -473,9 +509,10 @@ struct Relation {
     /// Columns that only some of the tables the name can mean have (the same
     /// table name in two schemas): never enough to settle a name.
     some: Vec<Col>,
-    /// SQLite: what `rowid` of this relation shows, when we know. It is the
-    /// INTEGER PRIMARY KEY column under another name, so it is as masked as
-    /// the key. `None`: not a table whose key we know.
+    /// SQLite: what the implicit `rowid` column of this relation shows, when
+    /// we know. It is the INTEGER PRIMARY KEY column under another name, so
+    /// it is as masked as the key. `None`: not a table whose key we know.
+    /// `lookup` reads it like any other column of the relation.
     rowid: Option<Taint>,
 }
 
@@ -814,9 +851,6 @@ impl<'a> Analyzer<'a> {
         if n == 0 {
             return Ok(Taint::unknown());
         }
-        if let Some(t) = self.rowid_taint(parts) {
-            return Ok(t);
-        }
         // `a.b.c` can be schema.table.column or alias.column.field: try every
         // reading and take the union of those that resolve.
         let mut found: Option<Taint> = None;
@@ -852,62 +886,13 @@ impl<'a> Analyzer<'a> {
         Ok(found.unwrap_or_else(Taint::unknown))
     }
 
-    /// `rowid`, `_rowid_` or `oid` (also `t.rowid`) where SQLite reads it as
-    /// the row id and not as a column of that name: what it shows. `None`
-    /// when `parts` is not that.
-    ///
-    /// The row id of a table with an INTEGER PRIMARY KEY is that column, so
-    /// it takes the taint of the key (`Relation::rowid`). Of anything that
-    /// is not a table whose key we know, it is unknown.
-    fn rowid_taint(&self, parts: &[String]) -> Option<Taint> {
-        if self.kind != DbKind::Sqlite || parts.len() > 2 {
-            return None;
-        }
-        let name = parts.last()?;
-        if !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "rowid" | "_rowid_" | "oid"
-        ) {
-            return None;
-        }
-        let of = |rel: &Relation| rel.rowid.unwrap_or_else(Taint::unknown);
-        let named = |rel: &Relation| {
-            rel.cols
-                .iter()
-                .chain(&rel.some)
-                .any(|c| self.same(&c.name, name, false) != Same::No)
-        };
-        if parts.len() == 2 {
-            // The innermost relation the qualifier can mean.
-            for scope in self.scopes.iter().rev() {
-                let mut hit: Option<Taint> = None;
-                for rel in &scope.rels {
-                    match self.same(&rel.name, &parts[0], true) {
-                        Same::No => {}
-                        Same::Sure if !named(rel) && scope.soft_from.is_none() => {
-                            hit = Some(hit.unwrap_or_default().union(of(rel)));
-                        }
-                        // A column of that name, or not surely this relation.
-                        _ => return None,
-                    }
-                }
-                if hit.is_some() {
-                    return hit;
-                }
-            }
-            return None;
-        }
-        // Unqualified: only when nothing in scope is called that.
-        if self.lookup(None, name).is_some() || self.whole_row(name).is_some() {
-            return None;
-        }
-        let scope = self.scopes.iter().rev().find(|s| !s.rels.is_empty())?;
-        Some(
-            scope
-                .rels
-                .iter()
-                .fold(Taint::default(), |t, rel| t.union(of(rel))),
-        )
+    /// `name` is one of SQLite's names for the row id.
+    fn is_rowid_name(&self, name: &str) -> bool {
+        self.kind == DbKind::Sqlite
+            && matches!(
+                name.to_ascii_lowercase().as_str(),
+                "rowid" | "_rowid_" | "oid"
+            )
     }
 
     fn same(&self, a: &str, b: &str, relation: bool) -> Same {
@@ -928,6 +913,7 @@ impl<'a> Analyzer<'a> {
     /// - a relation the qualifier names that lists no such column, and a
     ///   name of SQLite's `x:N` form next to a column `x`: we do not model
     ///   what that means, so it is unknown;
+    /// - SQLite's implicit `rowid` column of a table (it may be WITHOUT ROWID);
     /// - an output alias (only some clauses and dialects see those);
     /// - a relation that may not be visible from here (`Scope::soft_from`).
     ///
@@ -952,6 +938,7 @@ impl<'a> Analyzer<'a> {
             Some(rest.iter().fold(first, |a, b| a.union(*b)))
         };
         let base = numbered_base(name);
+        let rowid = self.is_rowid_name(name);
         for scope in self.scopes.iter().rev() {
             let mut hit: Option<Taint> = None;
             let add = |t: Taint, hit: &mut Option<Taint>| {
@@ -997,6 +984,17 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(o) = &rel.opq {
                     maybe(self.opq_taint(o, name), &mut soft);
+                    found = true;
+                }
+                // SQLite: every table has a column `rowid` (`_rowid_`, `oid`)
+                // unless it has a real column of that name or is WITHOUT
+                // ROWID. We do not know the latter, and a subquery or view
+                // has none, so this is never more than one reading: the
+                // name may as well belong to a table further out. It shows
+                // what the INTEGER PRIMARY KEY shows (`Relation::rowid`);
+                // of anything that is not a table we know, it is unknown.
+                if rowid && !found {
+                    maybe(rel.rowid.unwrap_or_else(Taint::unknown), &mut soft);
                     found = true;
                 }
                 if !found && qualifier.is_some() {
@@ -1583,13 +1581,6 @@ impl<'a> Analyzer<'a> {
         Ok(self.note(columns.union(functions)))
     }
 
-    /// `name` is SQLite's row id (`rowid`, `_rowid_`, `oid`) and not a
-    /// column of that name. Its header is the name of the INTEGER PRIMARY KEY
-    /// column when the table has one, so it cannot be checked.
-    fn is_rowid(&self, parts: &[String]) -> bool {
-        self.rowid_taint(parts).is_some()
-    }
-
     fn projection(&mut self, items: &[SelectItem]) -> R<Out> {
         let mut out: Out = Vec::new();
         for item in items {
@@ -1598,7 +1589,10 @@ impl<'a> Analyzer<'a> {
                     let t = self.item(e)?;
                     let parts = bare_ref(e);
                     let plain = match &parts {
-                        Some(p) if self.is_rowid(p) => None,
+                        // SQLite reports the row id under the name of the
+                        // INTEGER PRIMARY KEY column when there is one, so
+                        // its header cannot be checked.
+                        Some(p) if p.last().is_some_and(|n| self.is_rowid_name(n)) => None,
                         Some(p) => p.last().cloned(),
                         None => None,
                     };
