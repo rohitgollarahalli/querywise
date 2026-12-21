@@ -47,13 +47,14 @@ pub struct LoadedConfig {
 pub const MAX_STATEMENT_TIMEOUT_SECS: u64 = 2_073_600;
 
 impl AppConfig {
+    /// Load config.toml, or an error for any file that `load_checked` would
+    /// refuse queries for. Never falls back to defaults for a file that
+    /// exists but cannot be read.
     pub fn load() -> Result<Self> {
-        let path = Self::config_path()?;
-        if path.exists() {
-            let content = std::fs::read_to_string(&path)?;
-            Ok(toml::from_str(&content)?)
-        } else {
-            Ok(Self::default())
+        let loaded = Self::load_checked();
+        match loaded.refuse_queries {
+            Some(message) => Err(anyhow::anyhow!(message)),
+            None => Ok(loaded.config),
         }
     }
 
@@ -73,18 +74,18 @@ impl AppConfig {
         // no file can exist then. The directory is not created here, so a
         // config behind a directory we cannot search reaches `load_file` and
         // its permission error refuses queries instead of being skipped.
-        let path =
-            match dirs::config_dir() {
-                Some(dir) => dir.join("querywise").join("config.toml"),
-                None => return LoadedConfig {
+        let path = match dirs::config_dir() {
+            Some(dir) => dir.join("querywise").join("config.toml"),
+            None => {
+                return LoadedConfig {
                     config: Self::default(),
                     warning: Some(
-                        "No config directory (HOME and XDG_CONFIG_HOME are unset); using defaults"
-                            .to_string(),
+                        "Could not find this system's config directory; using defaults".to_string(),
                     ),
                     refuse_queries: None,
-                },
-            };
+                }
+            }
+        };
         match Self::load_file(&path) {
             Ok(config) => LoadedConfig {
                 config,
