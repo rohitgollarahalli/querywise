@@ -126,6 +126,16 @@ impl SchemaInfo {
                 self.warnings
             ));
         }
+        if self
+            .tables
+            .iter()
+            .any(|t| t.columns.iter().any(|c| c.masked))
+        {
+            ddl.push_str(
+                "-- NOTE: columns marked `-- masked` hold sensitive data. Their values are hidden \
+                 from you, and queries that filter, sort or compute on them are refused.\n",
+            );
+        }
         if !ddl.is_empty() {
             ddl.push('\n');
         }
@@ -147,10 +157,12 @@ impl SchemaInfo {
                 None => ddl.push_str(&format!("-- {what}: {shown}\n")),
             }
             ddl.push_str(&format!("CREATE TABLE {name} (\n"));
+            let last = table.columns.len().saturating_sub(1);
             let cols: Vec<String> = table
                 .columns
                 .iter()
-                .map(|c| {
+                .enumerate()
+                .map(|(i, c)| {
                     let mut parts = format!("  {} {}", self.quote(&c.name), c.data_type);
                     if c.is_primary_key {
                         parts.push_str(" PRIMARY KEY");
@@ -158,10 +170,16 @@ impl SchemaInfo {
                     if !c.is_nullable {
                         parts.push_str(" NOT NULL");
                     }
+                    if i != last {
+                        parts.push(',');
+                    }
+                    if c.masked {
+                        parts.push_str(" -- masked");
+                    }
                     parts
                 })
                 .collect();
-            ddl.push_str(&cols.join(",\n"));
+            ddl.push_str(&cols.join("\n"));
             ddl.push_str("\n);\n\n");
         }
         ddl
@@ -369,5 +387,40 @@ mod tests {
             ddl.contains("CREATE TABLE \"a\nDROP TABLE x;\r\u{7}b\" ("),
             "{ddl:?}"
         );
+    }
+
+    #[test]
+    fn ddl_marks_masked_columns_and_keeps_the_commas() {
+        let mut email = col("email");
+        email.masked = true;
+        let mut t = t(None, "users", TableKind::Table);
+        t.columns = vec![col("id"), email, col("name")];
+        let ddl = info(vec![t], false).to_ddl();
+        assert!(ddl.contains("\"email\" text, -- masked\n"), "{ddl}");
+        assert!(ddl.contains("\"id\" text,\n"), "{ddl}");
+        assert!(ddl.contains("\"name\" text\n);"), "{ddl}");
+        assert!(ddl.contains("cannot") || ddl.contains("hidden"), "{ddl}");
+        // No masked column, no note and no marks.
+        let mut plain = t_users();
+        plain.columns = vec![col("id")];
+        let ddl = info(vec![plain], false).to_ddl();
+        assert!(!ddl.contains("masked"), "{ddl}");
+    }
+
+    fn t_users() -> TableInfo {
+        t(None, "users", TableKind::Table)
+    }
+
+    #[test]
+    fn ddl_has_no_values() {
+        // The schema type has nowhere to hold a sample value; the DDL is
+        // names and types only.
+        let mut c = col("email");
+        c.masked = true;
+        let mut tbl = t_users();
+        tbl.columns = vec![c];
+        tbl.row_count = Some(5);
+        let ddl = info(vec![tbl], false).to_ddl();
+        assert!(!ddl.contains('@'), "{ddl}");
     }
 }
