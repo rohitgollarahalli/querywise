@@ -2,6 +2,8 @@
 //! leaves. Uses only the binary and std, so it also compiles against a build
 //! that has no audit log (where it must fail: no file is written).
 
+#![cfg(not(windows))]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -32,6 +34,26 @@ impl Drop for Dir {
     }
 }
 
+/// Where querywise looks for config and data with the env set by `qw`: the
+/// XDG folders on Linux and other Unixes, `$HOME/Library/Application Support`
+/// on macOS (the `dirs` crate ignores XDG there). Windows uses Known Folders,
+/// which no env var redirects, so the CLI tests do not run on Windows.
+fn cfg_base(dir: &Dir) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        dir.p("home/Library/Application Support")
+    } else {
+        dir.p("cfg")
+    }
+}
+
+fn data_base(dir: &Dir) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        dir.p("home/Library/Application Support")
+    } else {
+        dir.p("data")
+    }
+}
+
 fn qw(dir: &Dir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_querywise"))
         .args(args)
@@ -43,7 +65,7 @@ fn qw(dir: &Dir, args: &[&str]) -> Output {
 }
 
 fn config(dir: &Dir, body: &str) {
-    let d = dir.p("cfg/querywise");
+    let d = cfg_base(dir).join("querywise");
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("config.toml"), body).unwrap();
 }
@@ -85,7 +107,7 @@ fn the_binary_writes_started_and_result_lines_for_each_statement() {
     let out = qw(&dir, &["-f", db, "-e", "DELETE FROM t"]);
     assert!(!out.status.success());
 
-    let log = dir.p("data/querywise/audit.jsonl");
+    let log = data_base(&dir).join("querywise/audit.jsonl");
     let recs = log_lines(&log);
     let query_lines: Vec<(&str, &str)> = recs
         .iter()
@@ -127,7 +149,7 @@ fn the_binary_writes_started_and_result_lines_for_each_statement() {
 }
 
 fn config_bytes(dir: &Dir, body: &[u8]) -> PathBuf {
-    let d = dir.p("cfg/querywise");
+    let d = cfg_base(dir).join("querywise");
     std::fs::create_dir_all(&d).unwrap();
     let path = d.join("config.toml");
     std::fs::write(&path, body).unwrap();
@@ -227,7 +249,7 @@ fn a_config_behind_an_unreadable_directory_refuses_to_run_queries() {
     let db = dir.p("x.db");
     std::fs::File::create(&db).unwrap();
     config_bytes(&dir, b"audit = true\n");
-    let cfg = dir.p("cfg");
+    let cfg = cfg_base(&dir);
     std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read_dir(&cfg).is_ok() {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -5,6 +5,7 @@ use querywise::audit::{self, AuditLog, AuditRecord};
 use querywise::db::Database;
 use querywise::gate::Gate;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 struct Scratch(PathBuf);
@@ -264,6 +265,7 @@ fn format_line_is_one_short_readable_line() {
 
 // ---- the real binary ----
 
+#[cfg(not(windows))]
 fn qw(dir: &Scratch, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_querywise"))
         .args(args)
@@ -274,12 +276,36 @@ fn qw(dir: &Scratch, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+#[cfg(not(windows))]
+/// Where querywise looks for config and data with the env set by `qw`: the
+/// XDG folders on Linux and other Unixes, `$HOME/Library/Application Support`
+/// on macOS (the `dirs` crate ignores XDG there). Windows uses Known Folders,
+/// which no env var redirects, so the CLI tests do not run on Windows.
+fn cfg_base(dir: &Scratch) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        dir.path("home/Library/Application Support")
+    } else {
+        dir.path("cfg")
+    }
+}
+
+#[cfg(not(windows))]
+fn data_base(dir: &Scratch) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        dir.path("home/Library/Application Support")
+    } else {
+        dir.path("data")
+    }
+}
+
+#[cfg(not(windows))]
 fn write_config(dir: &Scratch, body: &str) {
-    let cfg = dir.path("cfg/querywise");
+    let cfg = cfg_base(dir).join("querywise");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(cfg.join("config.toml"), body).unwrap();
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn cli_logs_to_the_default_path_when_audit_is_on_and_tail_reads_it() {
     let dir = Scratch::new("cli");
@@ -297,7 +323,7 @@ async fn cli_logs_to_the_default_path_when_audit_is_on_and_tail_reads_it() {
     let bad = qw(&dir, &["-f", db, "-e", "DELETE FROM t"]);
     assert!(!bad.status.success());
 
-    let log = dir.path("data/querywise/audit.jsonl");
+    let log = data_base(&dir).join("querywise/audit.jsonl");
     let l = lines(&log);
     // Per run: one "schema" line at startup, then the query (started + ran,
     // or one blocked line).
@@ -330,6 +356,7 @@ async fn cli_logs_to_the_default_path_when_audit_is_on_and_tail_reads_it() {
     assert_eq!(String::from_utf8_lossy(&via_path.stdout).lines().count(), 5);
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn cli_audit_is_off_by_default() {
     let dir = Scratch::new("off");
@@ -339,9 +366,10 @@ async fn cli_audit_is_off_by_default() {
         &["-f", dir.path("x.db").to_str().unwrap(), "-e", "SELECT 1"],
     );
     assert!(out.status.success());
-    assert!(!dir.path("data/querywise/audit.jsonl").exists());
+    assert!(!data_base(&dir).join("querywise/audit.jsonl").exists());
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn cli_fails_closed_when_the_log_cannot_be_written() {
     let dir = Scratch::new("cliclosed");
@@ -372,6 +400,7 @@ async fn cli_fails_closed_when_the_log_cannot_be_written() {
     assert!(String::from_utf8_lossy(&check.stdout).contains('2'));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn cli_parses_with_and_without_the_subcommand() {
     let dir = Scratch::new("parse");
