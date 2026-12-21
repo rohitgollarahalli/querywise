@@ -11,6 +11,7 @@ This is a one-maintainer project, so replies are best effort; we aim for a first
 ## What counts
 
 - A way to get a write, file access or other side effect through read-only mode.
+- A query that runs without an audit line while `audit = true`, or an audit line that contains result values.
 - Later, once those features exist: a way around masking or limits.
 
 ## What does not count

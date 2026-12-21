@@ -22,6 +22,12 @@ pub struct AppConfig {
     /// markers. Missing or 0 means the default (16 MiB). There is no upper
     /// bound: a very large value turns the cap off.
     pub max_result_bytes: Option<usize>,
+    /// Write an audit log of every query and refusal. Missing means false in
+    /// the TUI and `-e`.
+    pub audit: Option<bool>,
+    /// Where the audit log goes. Missing or empty means
+    /// `<data dir>/querywise/audit.jsonl`.
+    pub audit_log: Option<String>,
 }
 
 /// Longest statement timeout: 24 days, which stays below Postgres's
@@ -115,6 +121,19 @@ impl AppConfig {
         }
     }
 
+    pub fn resolved_audit(&self) -> bool {
+        self.audit.unwrap_or(false)
+    }
+
+    /// The audit log path: `audit_log` if set and not blank, else the default.
+    /// None only when the platform has no data directory.
+    pub fn resolved_audit_path(&self) -> Option<PathBuf> {
+        match self.audit_log.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+            _ => crate::audit::default_path(),
+        }
+    }
+
     pub fn resolved_statement_timeout(&self) -> std::time::Duration {
         match self.statement_timeout_secs {
             Some(n) if n > 0 => std::time::Duration::from_secs(n.min(MAX_STATEMENT_TIMEOUT_SECS)),
@@ -171,6 +190,20 @@ mod tests {
         // Negative values do not parse into an unsigned key.
         assert!(toml::from_str::<AppConfig>("max_cell_bytes = -1").is_err());
         assert!(toml::from_str::<AppConfig>("max_result_bytes = -1").is_err());
+    }
+
+    #[test]
+    fn audit_keys_default_off_and_validate_types() {
+        let c = AppConfig::default();
+        assert!(!c.resolved_audit());
+        assert_eq!(c.resolved_audit_path(), crate::audit::default_path());
+        let c: AppConfig = toml::from_str("audit = true\naudit_log = \"/x/a.jsonl\"").unwrap();
+        assert!(c.resolved_audit());
+        assert_eq!(c.resolved_audit_path(), Some(PathBuf::from("/x/a.jsonl")));
+        let c: AppConfig = toml::from_str("audit_log = \"  \"").unwrap();
+        assert_eq!(c.resolved_audit_path(), crate::audit::default_path());
+        assert!(toml::from_str::<AppConfig>("audit = \"yes\"").is_err());
+        assert!(toml::from_str::<AppConfig>("audit_log = 5").is_err());
     }
 
     #[test]

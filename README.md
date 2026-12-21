@@ -52,6 +52,7 @@ Safe mode is on by default.
 - One statement at a time, checked with a SQL parser. Anything that changes data or schema is refused.
 - The database is asked to refuse writes too, so the parser is not the only line of defence. On SQLite this includes `PRAGMA query_only` plus an authorizer that refuses `ATTACH`, `DETACH`, `VACUUM INTO` and any `PRAGMA` that changes a setting (including switching `query_only` off).
 - `--allow-writes` on the command line, or `Ctrl+S` in the TUI, turns safe mode off.
+- With `audit = true`, every query and refusal is logged, with no result values; see [Audit log](#audit-log).
 - Every query (TUI and `-e`) is limited to 1,000 rows and 30 seconds by default. Both are configurable; see [Configuration](#configuration).
 
 Honest limits:
@@ -172,11 +173,43 @@ anthropic_api_key = "sk-ant-..."
 # statement_timeout_secs = 30    # seconds QueryWise waits before it reports "query timed out". Missing or 0 = 30; max 2073600 (24 days)
 # max_cell_bytes = 65536         # most bytes of text one cell keeps; longer text is cut on a character boundary and ends in "… [truncated, N bytes in all]" (the marker is added on top of the cap). Missing or 0 = 65536 (64 KiB)
 # max_result_bytes = 16777216    # most bytes of text one result keeps; later rows are dropped and the result says so; column names and markers are not counted. Missing or 0 = 16777216 (16 MiB)
+
+# Audit log (see "Audit log" below)
+# audit = false                  # true writes one line per query or refusal. Default false in the TUI and -e
+# audit_log = "/path/audit.jsonl" # where it goes. Missing or empty = <data dir>/querywise/audit.jsonl
 ```
 
 The row cap streams rows and cuts the result client-side at the limit, so a huge result never fills memory; the byte caps do the same for wide cells and wide results (the first row is always kept, but its cells are cut once it reaches the result cap; binary values show as `<binary>`, never their bytes; neither key has an upper bound, so a very large value effectively turns that cap off; CSV export writes the shortened cells and its status line says so); the database may still produce the rest. The timeout makes QueryWise stop waiting; it does not cancel the query on the database, which may still finish it (so a write may still be applied). In safe mode PostgreSQL also gets `SET LOCAL statement_timeout`, so the server stops the query too. After a timeout or a cut-short result on PostgreSQL/MySQL, the connection is closed rather than reused. MySQL relies on the client-side timeout only (`max_execution_time` covers SELECT only and is session-wide).
 
 Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
+
+## Audit log
+
+Turn on `audit = true` in config.toml and QueryWise appends one JSON line for every query and every refusal, from the TUI and from `-e`. It is off by default in the TUI and `-e`. The future MCP server (#31) will default to on; it does not exist yet.
+
+```json
+{"ts":"2026-12-20T10:00:00.123Z","who":"cli","request":null,"sql":"SELECT 1","decision":"ran","reason":null,"row_count":1,"duration_ms":2,"truncated":false,"bytes_truncated":false,"truncated_cells":0}
+```
+
+- `who` is `tui` or `cli` (later, the MCP client name). `request` is what you typed in plain English when the AI wrote the SQL, else `null`.
+- `decision` is `ran`, `blocked` (the read-only policy refused it) or `error` (the database or the timeout stopped it); `reason` says why. `reason` is the error message cut at 300 characters, and a database error can quote a value, so treat the file as sensitive.
+- There is no field for result values; rows are never written.
+- The file is append-only from QueryWise's side, created with mode 0600 (Unix), in a directory created with 0700. Nothing stops a user with write access from editing it; it records what QueryWise did, it is not tamper-proof.
+- **Fails closed.** If auditing is on and the file cannot be opened, the query is not run and you get an error, in the TUI and in `-e`. If the line cannot be written after the query ran, the result is withheld.
+- The log is never trimmed or rotated by QueryWise; rotate it yourself.
+
+Read it with `querywise audit tail`:
+
+```
+querywise audit tail            # last 20 entries, one line each
+querywise audit tail -n 100
+querywise audit tail --follow   # keep printing new entries
+querywise audit tail --path /other/audit.jsonl
+```
+
+```
+2026-12-20T10:00:00.123Z  cli  blocked  -  DELETE FROM t
+```
 
 ## How it works
 

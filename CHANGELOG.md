@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Audit log (#30): with `audit = true` in config.toml (optional `audit_log = "<path>"`, default `<data dir>/querywise/audit.jsonl`), every query and refusal from the TUI and `-e` is appended as one JSON line: time (UTC), who, the plain-English request when the AI wrote the SQL, the SQL, decision (`ran`, `blocked`, `error`) with a reason, row count, duration and truncation flags. Result values are never written. The file is created with mode 0600. It fails closed: if the log cannot be opened, the query is not run. `querywise audit tail [-n N] [--follow] [--path P]` prints the last entries. All queries now go through one `Gate`, which the planned MCP server (#31) will reuse and where auditing will default to on; MCP mode does not exist yet.
 - Row cap (default 1000, `max_rows` in config.toml): rows are streamed and cut client-side at the cap; the TUI result line and `-e` output say when results were cut.
 - Statement timeout (default 30 s, `statement_timeout_secs`): QueryWise stops waiting after this long and reports "query timed out after N s". The database may still finish the query, so a write may still be applied. Timed-out queries are not sent to the AI auto-fix. In safe mode on PostgreSQL the server also stops the query (`statement_timeout`). Values above 24 days are capped.
 

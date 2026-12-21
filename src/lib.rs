@@ -3,7 +3,9 @@
 
 pub mod ai;
 pub mod app;
+pub mod audit;
 pub mod config;
 pub mod db;
+pub mod gate;
 pub mod policy;
 pub mod ui;
