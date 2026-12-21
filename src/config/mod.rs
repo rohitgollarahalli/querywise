@@ -30,6 +30,26 @@ pub struct AppConfig {
     pub audit_log: Option<String>,
 }
 
+/// What `AppConfig::load_checked` found.
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    pub warning: Option<String>,
+    /// Set when the file did not parse but its text asks for auditing: run no
+    /// queries, and show this message.
+    pub refuse_queries: Option<String>,
+}
+
+/// True if some line of the raw text looks like `audit = true` (the same
+/// as the pattern `^\s*audit\s*=\s*true`), whether or not the file parses.
+fn raw_text_sets_audit_true(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("audit")
+            .and_then(|r| r.trim_start().strip_prefix('='))
+            .is_some_and(|r| r.trim_start().starts_with("true"))
+    })
+}
+
 /// Longest statement timeout: 24 days, which stays below Postgres's
 /// `statement_timeout` maximum of i32::MAX milliseconds (about 24.8 days).
 pub const MAX_STATEMENT_TIMEOUT_SECS: u64 = 2_073_600;
@@ -49,32 +69,60 @@ impl AppConfig {
     /// cannot be read or parsed, the second value says so, so the caller can
     /// tell the user instead of silently ignoring their settings.
     pub fn load_with_warning() -> (Self, Option<String>) {
+        let loaded = Self::load_checked();
+        (loaded.config, loaded.warning)
+    }
+
+    /// Like `load_with_warning`, and also says when queries must be refused:
+    /// the file exists, does not parse, and has a line that sets
+    /// `audit = true`. Falling back to defaults there would silently turn
+    /// auditing off.
+    pub fn load_checked() -> LoadedConfig {
         let path = match Self::config_path() {
             Ok(path) => path,
             Err(e) => {
-                return (
-                    Self::default(),
-                    Some(format!("Could not find config.toml: {}", e)),
-                )
+                return LoadedConfig {
+                    config: Self::default(),
+                    warning: Some(format!("Could not find config.toml: {}", e)),
+                    refuse_queries: None,
+                }
             }
         };
         if !path.exists() {
-            return (Self::default(), None);
+            return LoadedConfig {
+                config: Self::default(),
+                warning: None,
+                refuse_queries: None,
+            };
         }
-        let outcome = match std::fs::read_to_string(&path) {
-            Ok(content) => Self::parse_for_warning(&content),
-            Err(e) => Err(format!("read error: {}", e.kind())),
+        let (outcome, wants_audit) = match std::fs::read_to_string(&path) {
+            Ok(content) => (
+                Self::parse_for_warning(&content),
+                raw_text_sets_audit_true(&content),
+            ),
+            Err(e) => (Err(format!("read error: {}", e.kind())), false),
         };
         match outcome {
-            Ok(config) => (config, None),
-            Err(why) => (
-                Self::default(),
-                Some(format!(
+            Ok(config) => LoadedConfig {
+                config,
+                warning: None,
+                refuse_queries: None,
+            },
+            Err(why) => LoadedConfig {
+                config: Self::default(),
+                warning: Some(format!(
                     "Could not load {}, using defaults ({}).",
                     path.display(),
                     why
                 )),
-            ),
+                refuse_queries: wants_audit.then(|| {
+                    format!(
+                        "{} has `audit = true` but could not be parsed ({}); queries are refused so nothing runs unaudited. Fix the file and restart.",
+                        path.display(),
+                        why
+                    )
+                }),
+            },
         }
     }
 
@@ -160,6 +208,18 @@ mod tests {
         let err = AppConfig::parse_for_warning(text).unwrap_err();
         assert!(err.contains("line 2"), "{}", err);
         assert!(!err.contains("SECRET"), "{}", err);
+    }
+
+    #[test]
+    fn raw_text_audit_true_is_spotted_even_in_broken_files() {
+        assert!(raw_text_sets_audit_true("audit = true\n"));
+        assert!(raw_text_sets_audit_true("x = [\n  audit=true"));
+        assert!(raw_text_sets_audit_true("   audit   =   true # note"));
+        assert!(!raw_text_sets_audit_true("audit = false"));
+        assert!(!raw_text_sets_audit_true("audit_log = \"true\""));
+        assert!(!raw_text_sets_audit_true("# audit = true"));
+        assert!(!raw_text_sets_audit_true("auditing = true"));
+        assert!(!raw_text_sets_audit_true("x = 1"));
     }
 
     #[test]

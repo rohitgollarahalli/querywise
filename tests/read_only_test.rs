@@ -1,7 +1,29 @@
 //! Read-only mode against a real SQLite file: the SQL policy and the
 //! database-level `PRAGMA query_only` layer must both hold.
 
-use querywise::db::Database;
+use querywise::gate::Gate;
+/// The raw database methods are crate-private; tests run SQL through `Gate`
+/// (read-only mode off unless a test turns it on), like the app does.
+trait Raw {
+    async fn execute_query(&self, sql: &str) -> anyhow::Result<querywise::db::QueryResult>;
+}
+
+impl Raw for Gate {
+    async fn execute_query(&self, sql: &str) -> anyhow::Result<querywise::db::QueryResult> {
+        self.query(sql, "test").await
+    }
+}
+
+struct Db;
+
+impl Db {
+    async fn connect(url: &str) -> anyhow::Result<Gate> {
+        let gate = Gate::new(querywise::db::Database::connect(url).await?, None);
+        gate.set_read_only(false);
+        Ok(gate)
+    }
+}
+
 use std::path::PathBuf;
 
 struct TempDb(PathBuf);
@@ -30,8 +52,8 @@ impl Drop for TempDb {
     }
 }
 
-async fn seeded(tmp: &TempDb) -> Database {
-    let db = Database::connect(&tmp.url()).await.unwrap();
+async fn seeded(tmp: &TempDb) -> Gate {
+    let db = Db::connect(&tmp.url()).await.unwrap();
     db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
         .await
         .unwrap();
@@ -41,7 +63,7 @@ async fn seeded(tmp: &TempDb) -> Database {
     db
 }
 
-async fn count(db: &Database) -> String {
+async fn count(db: &Gate) -> String {
     db.execute_query("SELECT COUNT(*) FROM t")
         .await
         .unwrap()

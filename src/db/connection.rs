@@ -383,13 +383,35 @@ impl Database {
 
     /// Every query from the TUI and the `-e` flag goes through here, so the
     /// read-only checks live in this one place.
+    ///
+    /// Crate-private: callers outside the crate go through `Gate`, which
+    /// audits. The `test-db-layer` feature (tests only) makes it public.
+    #[cfg(not(any(test, feature = "test-db-layer")))]
+    pub(crate) async fn execute_query(&self, sql: &str) -> Result<QueryResult> {
+        self.execute_checked(sql).await
+    }
+
+    /// See the crate-private version; public for unit tests and the
+    /// `test-db-layer` feature only.
+    #[cfg(any(test, feature = "test-db-layer"))]
+    #[doc(hidden)]
     pub async fn execute_query(&self, sql: &str) -> Result<QueryResult> {
-        let read_only = self.is_read_only();
-        if read_only {
+        self.execute_checked(sql).await
+    }
+
+    async fn execute_checked(&self, sql: &str) -> Result<QueryResult> {
+        self.policy_check(sql)?;
+        self.run(sql, self.is_read_only()).await
+    }
+
+    /// While read-only mode is on, the policy's verdict on `sql`; always Ok
+    /// when it is off.
+    pub(crate) fn policy_check(&self, sql: &str) -> Result<()> {
+        if self.is_read_only() {
             let kind = DbKind::from_db_type(&self.db_type).ok_or(PolicyError::UnknownDatabase)?;
             check_read_only(sql, kind)?;
         }
-        self.run(sql, read_only).await
+        Ok(())
     }
 
     /// Runs `sql` with only the database-level read-only layer, skipping the
@@ -615,6 +637,17 @@ impl Database {
     /// estimates, or `None` where the database has none. A table that
     /// vanishes mid-load is skipped; a failed column read keeps the table with
     /// no columns and is counted in `SchemaInfo::warnings`.
+    ///
+    /// Crate-private (public with the `test-db-layer` test feature): callers
+    /// use `Gate::schema`, which audits the read.
+    #[cfg(not(feature = "test-db-layer"))]
+    pub(crate) async fn introspect(&self) -> Result<SchemaInfo> {
+        super::catalog::load_schema(self).await
+    }
+
+    /// See the crate-private version; public for the `test-db-layer` feature.
+    #[cfg(feature = "test-db-layer")]
+    #[doc(hidden)]
     pub async fn introspect(&self) -> Result<SchemaInfo> {
         super::catalog::load_schema(self).await
     }

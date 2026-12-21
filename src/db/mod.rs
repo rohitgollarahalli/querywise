@@ -1,5 +1,10 @@
 pub mod bookmarks;
+// Raw schema reads run SQL, so outside the crate only the `test-db-layer`
+// feature (tests only) can reach them; everyone else uses `Gate::schema`.
+#[cfg(feature = "test-db-layer")]
 pub mod catalog;
+#[cfg(not(feature = "test-db-layer"))]
+pub(crate) mod catalog;
 mod connection;
 pub mod explain;
 pub(crate) mod fsutil;

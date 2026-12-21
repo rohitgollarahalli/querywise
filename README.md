@@ -52,7 +52,7 @@ Safe mode is on by default.
 - One statement at a time, checked with a SQL parser. Anything that changes data or schema is refused.
 - The database is asked to refuse writes too, so the parser is not the only line of defence. On SQLite this includes `PRAGMA query_only` plus an authorizer that refuses `ATTACH`, `DETACH`, `VACUUM INTO` and any `PRAGMA` that changes a setting (including switching `query_only` off).
 - `--allow-writes` on the command line, or `Ctrl+S` in the TUI, turns safe mode off.
-- With `audit = true`, every query and refusal is logged, with no result values; see [Audit log](#audit-log).
+- With `audit = true`, every query and refusal is logged, with no result values (the SQL text itself is logged, so treat the file as sensitive); see [Audit log](#audit-log).
 - Every query (TUI and `-e`) is limited to 1,000 rows and 30 seconds by default. Both are configurable; see [Configuration](#configuration).
 
 Honest limits:
@@ -175,7 +175,7 @@ anthropic_api_key = "sk-ant-..."
 # max_result_bytes = 16777216    # most bytes of text one result keeps; later rows are dropped and the result says so; column names and markers are not counted. Missing or 0 = 16777216 (16 MiB)
 
 # Audit log (see "Audit log" below)
-# audit = false                  # true writes one line per query or refusal. Default false in the TUI and -e
+# audit = false                  # true logs every query (started + result lines) and refusal. Default false in the TUI and -e
 # audit_log = "/path/audit.jsonl" # where it goes. Missing or empty = <data dir>/querywise/audit.jsonl
 ```
 
@@ -185,17 +185,21 @@ Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 
 ## Audit log
 
-Turn on `audit = true` in config.toml and QueryWise appends one JSON line for every query and every refusal, from the TUI and from `-e`. It is off by default in the TUI and `-e`. The future MCP server (#31) will default to on; it does not exist yet.
+Turn on `audit = true` in config.toml and QueryWise appends JSON lines for every query and every refusal, from the TUI and from `-e`. It is off by default in the TUI and `-e`. The future MCP server (#31) will default to on; it does not exist yet.
 
 ```json
-{"ts":"2026-12-20T10:00:00.123Z","who":"cli","request":null,"sql":"SELECT 1","decision":"ran","reason":null,"row_count":1,"duration_ms":2,"truncated":false,"bytes_truncated":false,"truncated_cells":0}
+{"ts":"2026-12-20T10:00:00.123Z","id":"1f2e-18f3232fcbacaf35-1","who":"cli","request":null,"sql":"SELECT 1","decision":"ran","reason":null,"row_count":1,"duration_ms":2,"truncated":false,"bytes_truncated":false,"truncated_cells":0,"sql_truncated":false}
 ```
 
-- `who` is `tui` or `cli` (later, the MCP client name). `request` is what you typed in plain English when the AI wrote the SQL, else `null`.
-- `decision` is `ran`, `blocked` (the read-only policy refused it) or `error` (the database or the timeout stopped it); `reason` says why. `reason` is the error message cut at 300 characters, and a database error can quote a value, so treat the file as sensitive.
+- `who` is `tui` or `cli` (later, the MCP client name), or `schema` for the schema read at startup. `request` is what you typed in plain English when the AI wrote the SQL, else `null`.
+- Every query writes two lines that share an `id`: first `started`, written before the query runs, then the result. The result `decision` is `ran`, `blocked` (the read-only policy refused it; only this one line is written), `timeout` or `error`. `reason` says why. It is the error message cut at 300 characters.
+- `timeout` means QueryWise stopped waiting after the statement timeout. **The statement may still have run, or may still be running, on the server**, so a write that timed out may have been applied. Do not read `timeout` as "nothing happened".
+- The schema read at startup (table and column lists) writes one line: `who` is `schema`, `decision` is `ran` or `error`, `row_count` is the number of tables found. The catalog statements behind it are not logged one by one.
+- **The `sql` and `request` fields hold the text as written, including any literal values in it** (for example `WHERE email = 'a@b.com'` or an `INSERT ... VALUES (...)`), and a database error in `reason` can quote a value too. Treat the file as sensitive, like the data itself. Each of `sql` and `request` is cut at 64 KiB; when either is cut, `sql_truncated` is `true`.
 - There is no field for result values; rows are never written.
-- The file is append-only from QueryWise's side, created with mode 0600 (Unix), in a directory created with 0700. Nothing stops a user with write access from editing it; it records what QueryWise did, it is not tamper-proof.
-- **Fails closed.** If auditing is on and the file cannot be opened, the query is not run and you get an error, in the TUI and in `-e`. If the line cannot be written after the query ran, the result is withheld.
+- The file is append-only from QueryWise's side. It is created with mode 0600 (Unix) in a directory created with 0700. QueryWise refuses to open a log that is a symbolic link, and if an existing file is looser than 0600 it tightens it to 0600, or refuses if it cannot. Nothing stops a user with write access from editing the file; it records what QueryWise did, it is not tamper-proof.
+- **Fails closed.** If auditing is on and the log cannot be opened, or the `started` line cannot be written, the query is not run and you get an error, in the TUI and in `-e`. A refusal that cannot be recorded is still a refusal, and the error says the log is unavailable and names the file. If the result line cannot be written after a query ran, the result is withheld; the `started` line stays in the file as evidence that the query was sent. For a write, that means a `started` line with no result line: assume it may have been applied.
+- If config.toml exists but cannot be parsed and its text has a line `audit = true`, QueryWise runs no queries (the CLI exits with an error, the TUI refuses them with a message), instead of silently turning auditing off. If the file is broken and does not ask for auditing, you get the usual warning and the defaults.
 - The log is never trimmed or rotated by QueryWise; rotate it yourself.
 
 Read it with `querywise audit tail`:
@@ -203,13 +207,15 @@ Read it with `querywise audit tail`:
 ```
 querywise audit tail            # last 20 entries, one line each
 querywise audit tail -n 100
-querywise audit tail --follow   # keep printing new entries
+querywise audit tail --follow   # keep printing new entries; survives rotation and deletion
 querywise audit tail --path /other/audit.jsonl
 ```
 
 ```
 2026-12-20T10:00:00.123Z  cli  blocked  -  DELETE FROM t
 ```
+
+`--follow` reopens the file from its start when it is rotated (a different file at the path, or a shorter one), waits if it is deleted until it comes back, and prints a line only once it is complete. Errors name the file.
 
 ## How it works
 

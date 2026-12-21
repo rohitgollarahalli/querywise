@@ -33,6 +33,8 @@ pub struct TableList {
     pub truncated: bool,
 }
 
+// Filled in by the read; only tests look at some fields for now.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TableDetail {
     pub schema: Option<String>,

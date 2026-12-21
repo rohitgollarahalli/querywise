@@ -61,7 +61,9 @@ pub struct App {
 impl App {
     pub async fn new(conn_url: String, ai_provider: String) -> Result<Self> {
         let db = Database::connect(&conn_url).await?;
-        let (config, config_warning) = AppConfig::load_with_warning();
+        let loaded = AppConfig::load_checked();
+        let (config, config_warning, refuse_queries) =
+            (loaded.config, loaded.warning, loaded.refuse_queries);
         // Limits first: the schema read runs under the same timeout as queries.
         db.set_limits(
             config.resolved_max_rows(),
@@ -71,12 +73,10 @@ impl App {
             config.resolved_max_cell_bytes(),
             config.resolved_max_result_bytes(),
         );
-        let schema = db.introspect().await?;
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
             .map(AiAgent::new);
 
-        let table_count = schema.tables.len();
         let query_history = QueryHistory::load();
         let history_count = query_history.len();
 
@@ -90,22 +90,6 @@ impl App {
                 )),
             ),
         };
-        let mut chat_messages = vec![ChatMessage {
-            role: "info".to_string(),
-            content: format!(
-                "Connected! Found {} table{}. {} queries in history. Type a question or SQL.",
-                table_count,
-                if table_count == 1 { "" } else { "s" },
-                history_count,
-            ),
-        }];
-        for warning in [config_warning, bookmark_warning].into_iter().flatten() {
-            chat_messages.push(ChatMessage {
-                role: "error".to_string(),
-                content: warning,
-            });
-        }
-
         // Every query goes through the gate (read-only policy, then audit).
         // Safe mode is on by default and lives on the database handle so the
         // TUI and the `-e` path share it.
@@ -117,15 +101,53 @@ impl App {
         } else {
             None
         };
-        if let Some(log) = &audit {
-            if let Err(e) = log.open() {
-                chat_messages.push(ChatMessage {
-                    role: "error".to_string(),
-                    content: format!("{}. Queries are refused until it is fixed.", e),
-                });
-            }
+        let mut db = Gate::new(db, audit);
+        if let Some(message) = refuse_queries {
+            db.lock(message);
         }
-        let db = Gate::new(db, audit);
+        // The schema read goes through the gate too (one audit record). If
+        // the gate refuses it (audit log unavailable, config locked), start
+        // with an empty schema and say why; any other failure is fatal.
+        let mut schema_error = None;
+        let schema = match db.schema().await {
+            Ok(schema) => schema,
+            Err(e)
+                if e.downcast_ref::<crate::audit::AuditError>().is_some()
+                    || db.locked_message().is_some() =>
+            {
+                schema_error = Some(format!(
+                    "Schema not loaded: {}. Queries are refused until it is fixed.",
+                    e
+                ));
+                SchemaInfo {
+                    tables: Vec::new(),
+                    db_type: db.db_type().to_string(),
+                    truncated: false,
+                    warnings: 0,
+                    first_error: None,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let table_count = schema.tables.len();
+        let mut chat_messages = vec![ChatMessage {
+            role: "info".to_string(),
+            content: format!(
+                "Connected! Found {} table{}. {} queries in history. Type a question or SQL.",
+                table_count,
+                if table_count == 1 { "" } else { "s" },
+                history_count,
+            ),
+        }];
+        for warning in [config_warning, bookmark_warning, schema_error]
+            .into_iter()
+            .flatten()
+        {
+            chat_messages.push(ChatMessage {
+                role: "error".to_string(),
+                content: warning,
+            });
+        }
 
         Ok(Self {
             db,
@@ -775,7 +797,11 @@ impl App {
         if !self.safe_mode() {
             return None;
         }
-        self.db.refusal(sql, "tui", request)
+        match self.db.refusal(sql, "tui", request) {
+            Ok(reason) => reason,
+            // Still a refusal; say that the record could not be written.
+            Err(e) => Some(format!("blocked; {}.", e)),
+        }
     }
 
     fn export_csv(&mut self) -> Result<()> {
@@ -1022,12 +1048,18 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(recs.len(), 3, "{text}");
+        // SELECT 1: started + ran. DELETE: one blocked line. :plan: started + ran.
+        let decisions: Vec<&str> = recs.iter().map(|r| r.decision.as_str()).collect();
+        assert_eq!(
+            decisions,
+            ["started", "ran", "blocked", "started", "ran"],
+            "{text}"
+        );
         assert!(recs.iter().all(|r| r.who == "tui"));
-        assert_eq!(recs[0].decision, "ran");
-        assert_eq!(recs[1].decision, "blocked");
-        assert_eq!(recs[1].sql, "DELETE FROM t");
-        assert!(recs[2].sql.contains("EXPLAIN"), "{}", recs[2].sql);
+        assert_eq!(recs[0].id, recs[1].id);
+        assert_ne!(recs[1].id, recs[3].id);
+        assert_eq!(recs[2].sql, "DELETE FROM t");
+        assert!(recs[4].sql.contains("EXPLAIN"), "{}", recs[4].sql);
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
     }
 
@@ -1049,6 +1081,55 @@ mod tests {
         app.db.set_audit(None);
         assert!(table_exists(&app).await);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_says_a_refusal_could_not_be_logged() {
+        let mut app = test_app().await;
+        let dir = temp_log("refusal").parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let bad = blocker.join("audit.jsonl");
+        app.db.set_audit(Some(AuditLog::new(bad.clone())));
+        app.query_input = "DELETE FROM t".to_string();
+        app.submit_query().await.unwrap();
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert!(
+            last.content.contains(&format!(
+                "blocked; audit log unavailable: {}",
+                bad.display()
+            )),
+            "{}",
+            last.content
+        );
+        app.db.set_audit(None);
+        assert!(table_exists(&app).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_blocks_queries_when_the_config_is_locked() {
+        let mut app = test_app().await;
+        app.db
+            .lock("config.toml has audit = true but is broken".to_string());
+        for q in ["SELECT 1", "DELETE FROM t"] {
+            app.query_input = q.to_string();
+            app.submit_query().await.unwrap();
+            let last = app.chat_messages.last().unwrap();
+            assert_eq!(last.role, "error");
+            assert!(
+                last.content.contains("audit = true but is broken"),
+                "{}",
+                last.content
+            );
+        }
+        app.set_safe_mode(false);
+        app.query_input = "DROP TABLE t".to_string();
+        app.submit_query().await.unwrap();
+        app.db.unlock();
+        assert!(table_exists(&app).await);
     }
 
     #[tokio::test]
@@ -1150,9 +1231,10 @@ mod tests {
     }
 }
 
-/// An unwritable audit log is not an SQL problem either. A timeout or a busy pool says nothing about the SQL being wrong, and the database may
-/// still be running the query, so asking the AI for a "fix" would only run
-/// another (possibly write) query on top of it.
+/// Whether a failed query is worth sending to the AI for a fix. Not when the
+/// failure says nothing about the SQL: a timeout or a busy pool (the database
+/// may still be running the query, so a "fix" would pile another, possibly
+/// write, query on top of it), or an audit log that cannot be written.
 fn should_auto_fix(err: &anyhow::Error) -> bool {
     err.downcast_ref::<crate::db::QueryError>().is_none()
         && err.downcast_ref::<crate::audit::AuditError>().is_none()

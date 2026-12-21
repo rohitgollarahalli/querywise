@@ -36,8 +36,13 @@ impl Drop for Scratch {
 
 async fn seeded(dir: &Scratch, log: Option<&Path>) -> Gate {
     let url = format!("sqlite:{}?mode=rwc", dir.path("x.db").display());
+    let fresh = !dir.path("x.db").exists();
+    if !fresh {
+        let db = Database::connect(&url).await.unwrap();
+        return Gate::new(db, log.map(|p| AuditLog::new(p.to_path_buf())));
+    }
     let db = Database::connect(&url).await.unwrap();
-    let mut gate = Gate::new(db, None);
+    let gate = Gate::new(db, None);
     gate.set_read_only(false);
     gate.query(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, secret TEXT)",
@@ -51,9 +56,10 @@ async fn seeded(dir: &Scratch, log: Option<&Path>) -> Gate {
     )
     .await
     .unwrap();
-    gate.set_read_only(true);
-    gate.set_audit(log.map(|p| AuditLog::new(p.to_path_buf())));
-    gate
+    drop(gate);
+    // A fresh gate on the same file, with the audit log under test.
+    let db = Database::connect(&url).await.unwrap();
+    Gate::new(db, log.map(|p| AuditLog::new(p.to_path_buf())))
 }
 
 fn lines(path: &Path) -> Vec<String> {
@@ -81,13 +87,17 @@ async fn a_query_that_ran_is_logged_without_values() {
     assert_eq!(r.row_count, 2);
 
     let all = lines(&log);
-    assert_eq!(all.len(), 1);
-    let raw = &all[0];
+    // "started" first, then the result, sharing one id.
+    assert_eq!(all.len(), 2, "{all:?}");
+    let started: AuditRecord = serde_json::from_str(&all[0]).unwrap();
+    assert_eq!(started.decision, "started");
+    let raw = &all[1];
     assert!(
         !raw.contains("hunter2") && !raw.contains("swordfish"),
         "{raw}"
     );
     let rec: AuditRecord = serde_json::from_str(raw).unwrap();
+    assert_eq!(rec.id, started.id);
     assert_eq!(rec.who, "tui");
     assert_eq!(rec.request.as_deref(), Some("show me the secrets"));
     assert_eq!(rec.sql, "SELECT secret FROM t");
@@ -141,7 +151,7 @@ async fn unwritable_log_fails_closed() {
     // The "directory" for the log is a regular file.
     std::fs::write(dir.path("file"), "x").unwrap();
     let bad = dir.path("file").join("audit.jsonl");
-    let mut gate = seeded(&dir, Some(&bad)).await;
+    let gate = seeded(&dir, Some(&bad)).await;
     gate.set_read_only(false);
 
     let err = gate
@@ -152,8 +162,8 @@ async fn unwritable_log_fails_closed() {
     assert!(err.to_string().contains("not run"), "{err}");
     assert!(err.downcast_ref::<audit::AuditError>().is_some());
 
-    gate.set_audit(None);
-    let n = gate.query("SELECT COUNT(*) FROM t", "cli").await.unwrap();
+    let plain = seeded(&dir, None).await;
+    let n = plain.query("SELECT COUNT(*) FROM t", "cli").await.unwrap();
     assert_eq!(n.rows[0][0], "2", "the INSERT must not have run");
 }
 
@@ -191,7 +201,7 @@ async fn concurrent_appends_stay_whole_lines() {
     // Two interleaved writers on the same log.
     tokio::join!(run("a"), run("b"));
     let all = lines(&log);
-    assert_eq!(all.len(), 80);
+    assert_eq!(all.len(), 160);
     for l in &all {
         serde_json::from_str::<AuditRecord>(l).unwrap();
     }
@@ -217,9 +227,9 @@ fn tail_returns_the_last_n_lines_and_skips_a_half_written_one() {
         .unwrap()
         .write_all(b"0}\n")
         .unwrap();
-    let mut off = offset;
-    assert_eq!(audit::read_new(&path, &mut off).unwrap(), ["{\"n\":200}"]);
-    assert!(audit::read_new(&path, &mut off).unwrap().is_empty());
+    let mut f = audit::Follower::new(&path, offset);
+    assert_eq!(f.poll().unwrap(), ["{\"n\":200}"]);
+    assert!(f.poll().unwrap().is_empty());
     let (all, _) = audit::tail(&path, 1000).unwrap();
     assert_eq!(all.len(), 201);
 }
@@ -228,6 +238,8 @@ fn tail_returns_the_last_n_lines_and_skips_a_half_written_one() {
 fn format_line_is_one_short_readable_line() {
     let rec = AuditRecord {
         ts: "2026-12-20T10:00:00.000Z".into(),
+        id: "x".into(),
+        sql_truncated: false,
         who: "tui".into(),
         request: None,
         sql: format!("SELECT\n  a,\x1b[31m b FROM {}", "t".repeat(300)),
@@ -286,11 +298,23 @@ async fn cli_logs_to_the_default_path_when_audit_is_on_and_tail_reads_it() {
 
     let log = dir.path("data/querywise/audit.jsonl");
     let l = lines(&log);
-    assert_eq!(l.len(), 2, "{l:?}");
-    let a: AuditRecord = serde_json::from_str(&l[0]).unwrap();
-    let b: AuditRecord = serde_json::from_str(&l[1]).unwrap();
-    assert_eq!((a.who.as_str(), a.decision.as_str()), ("cli", "ran"));
-    assert_eq!(b.decision, "blocked");
+    // Per run: one "schema" line at startup, then the query (started + ran,
+    // or one blocked line).
+    let d: Vec<String> = l
+        .iter()
+        .map(|x| serde_json::from_str::<AuditRecord>(x).unwrap())
+        .map(|r| format!("{}:{}", r.who, r.decision))
+        .collect();
+    assert_eq!(
+        d,
+        [
+            "schema:ran",
+            "cli:started",
+            "cli:ran",
+            "schema:ran",
+            "cli:blocked"
+        ]
+    );
 
     let t = qw(&dir, &["audit", "tail", "-n", "1"]);
     assert!(t.status.success(), "{}", String::from_utf8_lossy(&t.stderr));
@@ -302,7 +326,7 @@ async fn cli_logs_to_the_default_path_when_audit_is_on_and_tail_reads_it() {
     );
 
     let via_path = qw(&dir, &["audit", "tail", "--path", log.to_str().unwrap()]);
-    assert_eq!(String::from_utf8_lossy(&via_path.stdout).lines().count(), 2);
+    assert_eq!(String::from_utf8_lossy(&via_path.stdout).lines().count(), 5);
 }
 
 #[tokio::test]
@@ -359,4 +383,250 @@ fn cli_parses_with_and_without_the_subcommand() {
     assert!(String::from_utf8_lossy(&none.stderr).contains("Provide a connection URL"));
     let v = qw(&dir, &["--help"]);
     assert!(String::from_utf8_lossy(&v.stdout).contains("--allow-writes"));
+}
+
+// ---- hardening: opening the file, started records, schema, timeouts ----
+
+fn all_records(path: &Path) -> Vec<AuditRecord> {
+    lines(path)
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_started_line_is_written_before_the_result_with_the_same_id() {
+    let dir = Scratch::new("started");
+    let log = dir.path("audit.jsonl");
+    let gate = seeded(&dir, Some(&log)).await;
+    gate.query("SELECT id FROM t", "cli").await.unwrap();
+    gate.query("SELECT nope FROM t", "cli").await.unwrap_err();
+    let r = all_records(&log);
+    let d: Vec<&str> = r.iter().map(|x| x.decision.as_str()).collect();
+    assert_eq!(d, ["started", "ran", "started", "error"]);
+    assert_eq!(r[0].id, r[1].id);
+    assert_eq!(r[2].id, r[3].id);
+    assert_ne!(r[0].id, r[2].id);
+    assert_eq!(r[0].sql, r[1].sql);
+    assert_eq!(r[0].row_count, None);
+}
+
+#[tokio::test]
+async fn a_failed_started_write_stops_the_query() {
+    // A log whose writes fail: /dev/full accepts open but not write.
+    if !Path::new("/dev/full").exists() {
+        return;
+    }
+    let dir = Scratch::new("full");
+    let gate = seeded(&dir, Some(Path::new("/dev/full"))).await;
+    gate.set_read_only(false);
+    let err = gate
+        .query("INSERT INTO t (secret) VALUES ('never')", "cli")
+        .await;
+    // /dev/full is not a regular file, so it is refused at open; either way
+    // the insert must not have run.
+    assert!(err.is_err());
+    let plain = seeded(&dir, None).await;
+    let n = plain.query("SELECT COUNT(*) FROM t", "cli").await.unwrap();
+    assert_eq!(n.rows[0][0], "2");
+}
+
+#[tokio::test]
+async fn a_timeout_is_logged_as_timeout_with_the_may_still_run_note() {
+    let dir = Scratch::new("timeout");
+    let log = dir.path("audit.jsonl");
+    let url = format!("sqlite:{}?mode=rwc", dir.path("x.db").display());
+    let db = Database::connect(&url).await.unwrap();
+    db.set_limits(1000, std::time::Duration::from_millis(50));
+    let gate = Gate::new(db, Some(AuditLog::new(log.clone())));
+    let err = gate
+        .query(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 2000000000) SELECT count(*) FROM c",
+            "cli",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    let rec = last(&log);
+    assert_eq!(rec.decision, "timeout");
+    assert!(
+        rec.reason.unwrap().contains("may still finish it"),
+        "reason must say the statement may still have run"
+    );
+}
+
+#[tokio::test]
+async fn a_schema_read_leaves_one_record_not_one_per_catalog_statement() {
+    let dir = Scratch::new("schema");
+    let log = dir.path("audit.jsonl");
+    let gate = seeded(&dir, Some(&log)).await;
+    let schema = gate.schema().await.unwrap();
+    assert_eq!(schema.tables.len(), 1);
+    let r = all_records(&log);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].who, "schema");
+    assert_eq!(r[0].decision, "ran");
+    assert_eq!(r[0].row_count, Some(1));
+}
+
+#[tokio::test]
+async fn a_schema_read_fails_closed_when_the_log_is_unwritable() {
+    let dir = Scratch::new("schemaclosed");
+    std::fs::write(dir.path("file"), "x").unwrap();
+    let gate = seeded(&dir, Some(&dir.path("file").join("a.jsonl"))).await;
+    let err = gate.schema().await.unwrap_err();
+    assert!(err.downcast_ref::<audit::AuditError>().is_some(), "{err}");
+}
+
+#[tokio::test]
+async fn sql_and_request_are_capped_at_64_kib_with_a_flag() {
+    let dir = Scratch::new("cap");
+    let log = dir.path("audit.jsonl");
+    let gate = seeded(&dir, Some(&log)).await;
+    let big = "é".repeat(60_000); // 120,000 bytes, multi-byte on purpose
+    let sql = format!("SELECT '{big}'");
+    gate.query_for_request(&sql, "cli", Some(&big))
+        .await
+        .unwrap();
+    let rec = last(&log);
+    assert!(rec.sql.len() <= 64 * 1024 && rec.sql.len() > 60 * 1024);
+    assert!(rec.request.unwrap().len() <= 64 * 1024);
+    assert!(rec.sql_truncated);
+    gate.query("SELECT 1", "cli").await.unwrap();
+    assert!(!last(&log).sql_truncated);
+}
+
+#[tokio::test]
+async fn a_refusal_with_an_unwritable_log_is_an_error_not_silence() {
+    let dir = Scratch::new("refusal");
+    std::fs::write(dir.path("file"), "x").unwrap();
+    let bad = dir.path("file").join("audit.jsonl");
+    let gate = seeded(&dir, Some(&bad)).await;
+    let err = gate.refusal("DELETE FROM t", "tui", None).unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("audit log unavailable") && text.contains("audit.jsonl"),
+        "{text}"
+    );
+    // A statement the policy allows needs no record, so no error.
+    assert_eq!(gate.refusal("SELECT 1", "tui", None).unwrap(), None);
+    // With a good log it is refused and recorded.
+    let log = dir.path("ok.jsonl");
+    let gate = seeded(&dir, Some(&log)).await;
+    assert!(gate
+        .refusal("DELETE FROM t", "tui", None)
+        .unwrap()
+        .is_some());
+    assert_eq!(last(&log).decision, "blocked");
+}
+
+#[tokio::test]
+async fn a_locked_gate_runs_nothing() {
+    let dir = Scratch::new("locked");
+    let mut gate = seeded(&dir, None).await;
+    gate.lock("config broken".to_string());
+    assert!(gate.query("SELECT 1", "cli").await.is_err());
+    assert!(gate.schema().await.is_err());
+    assert_eq!(
+        gate.refusal("SELECT 1", "tui", None).unwrap().as_deref(),
+        Some("config broken")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_log_is_refused_and_the_target_is_untouched() {
+    let dir = Scratch::new("symlink");
+    let target = dir.path("victim.txt");
+    std::fs::write(&target, "keep\n").unwrap();
+    let link = dir.path("audit.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let err = AuditLog::new(link).open().err().expect("must refuse");
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+    // A dangling link must not be created through, either.
+    let dangling = dir.path("dangling.jsonl");
+    std::os::unix::fs::symlink(dir.path("new-target"), &dangling).unwrap();
+    assert!(AuditLog::new(dangling).open().is_err());
+    assert!(!dir.path("new-target").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_log_with_a_loose_mode_is_tightened_to_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("loose");
+    let path = dir.path("audit.jsonl");
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    AuditLog::new(path.clone()).open().unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_loose_log_we_cannot_chmod_is_refused() {
+    // /dev/null is world-writable, not ours to chmod, and not a regular file.
+    assert!(AuditLog::new(PathBuf::from("/dev/null")).open().is_err());
+}
+
+#[test]
+fn follow_survives_rotation_and_deletion_and_never_prints_half_a_line() {
+    use std::io::Write;
+    let dir = Scratch::new("follow");
+    let path = dir.path("audit.jsonl");
+    std::fs::write(&path, "{\"n\":1}\n").unwrap();
+    let (got, off) = audit::tail(&path, 10).unwrap();
+    assert_eq!(got.len(), 1);
+    let mut f = audit::Follower::new(&path, off);
+    assert!(f.poll().unwrap().is_empty());
+
+    // A half line is held back until its newline arrives.
+    let append = |text: &str| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap()
+    };
+    append("{\"n\":2");
+    assert!(f.poll().unwrap().is_empty());
+    append("}\n{\"n\":3}\n");
+    assert_eq!(f.poll().unwrap(), ["{\"n\":2}", "{\"n\":3}"]);
+
+    // Rotation: the old file is moved away, a new one takes the path. What
+    // was written to the old one last is still delivered, then the new file
+    // is read from its start.
+    append("{\"n\":4}\n");
+    std::fs::rename(&path, dir.path("audit.jsonl.1")).unwrap();
+    std::fs::write(&path, "{\"n\":5,\"pad\":\"xxxxxxxxxx\"}\n").unwrap();
+    assert_eq!(
+        f.poll().unwrap(),
+        ["{\"n\":4}", "{\"n\":5,\"pad\":\"xxxxxxxxxx\"}"]
+    );
+
+    // Truncation in place (copytruncate style): read again from the start.
+    std::fs::write(&path, "{\"n\":6}\n").unwrap();
+    assert_eq!(f.poll().unwrap(), ["{\"n\":6}"]);
+
+    // Deletion: no error, no exit; when the file comes back it is read.
+    std::fs::remove_file(&path).unwrap();
+    assert!(f.poll().unwrap().is_empty());
+    assert!(f.poll().unwrap().is_empty());
+    std::fs::write(&path, "{\"n\":7}\n").unwrap();
+    assert_eq!(f.poll().unwrap(), ["{\"n\":7}"]);
+}
+
+#[test]
+fn follow_errors_name_the_path() {
+    let dir = Scratch::new("followerr");
+    // A directory where the file should be: metadata works, opening for
+    // reading and reading it fails.
+    let path = dir.path("audit.jsonl");
+    std::fs::create_dir(&path).unwrap();
+    let mut f = audit::Follower::new(&path, 0);
+    let err = f.poll().unwrap_err();
+    assert!(err.to_string().contains("audit.jsonl"), "{err}");
 }

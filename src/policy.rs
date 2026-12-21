@@ -3,7 +3,7 @@
 //! This is the first of two layers. It parses the SQL with `sqlparser` and
 //! only lets a single read statement through. The second layer is the
 //! database itself (a read-only transaction, or `PRAGMA query_only`), applied
-//! in `Database::execute_query`.
+//! in `Database::execute_query` (reached only through `Gate`).
 //!
 //! The function lists below are best-effort. Databases have too many
 //! functions with side effects to name them all, so a read-only database

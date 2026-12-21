@@ -84,15 +84,19 @@ fn audit_tail(lines: usize, follow: bool, path: Option<std::path::PathBuf>) -> R
                 .ok_or_else(|| anyhow::anyhow!("no data directory; pass --path"))?
         }
     };
-    let (entries, mut offset) = audit::tail(&path, lines)
+    let (entries, offset) = audit::tail(&path, lines)
         .map_err(|e| anyhow::anyhow!("cannot read audit log {}: {}", path.display(), e))?;
     for line in entries {
         println!("{}", audit::format_line(&line));
     }
     if follow {
+        let mut follower = audit::Follower::new(&path, offset);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            for line in audit::read_new(&path, &mut offset)? {
+            for line in follower
+                .poll()
+                .map_err(|e| anyhow::anyhow!("cannot read audit log: {}", e))?
+            {
                 println!("{}", audit::format_line(&line));
             }
         }

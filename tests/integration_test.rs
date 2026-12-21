@@ -3,12 +3,37 @@
 //! These tests exercise the core database layer without requiring
 //! external database servers, making them fast and CI-friendly.
 
-use querywise::db::Database;
+use querywise::gate::Gate;
+/// The raw database methods are crate-private; tests run SQL through `Gate`
+/// (read-only mode off unless a test turns it on), like the app does.
+trait Raw {
+    async fn execute_query(&self, sql: &str) -> anyhow::Result<querywise::db::QueryResult>;
+    async fn introspect(&self) -> anyhow::Result<querywise::db::SchemaInfo>;
+}
+
+impl Raw for Gate {
+    async fn execute_query(&self, sql: &str) -> anyhow::Result<querywise::db::QueryResult> {
+        self.query(sql, "test").await
+    }
+    async fn introspect(&self) -> anyhow::Result<querywise::db::SchemaInfo> {
+        self.schema().await
+    }
+}
+
+struct Db;
+
+impl Db {
+    async fn connect(url: &str) -> anyhow::Result<Gate> {
+        let gate = Gate::new(querywise::db::Database::connect(url).await?, None);
+        gate.set_read_only(false);
+        Ok(gate)
+    }
+}
 
 /// Helper: connect to a fresh in-memory SQLite database and create a
 /// sample schema for testing.
-async fn setup_test_db() -> Database {
-    let db = Database::connect("sqlite::memory:")
+async fn setup_test_db() -> Gate {
+    let db = Db::connect("sqlite::memory:")
         .await
         .expect("failed to connect to in-memory SQLite");
 
@@ -62,7 +87,7 @@ async fn setup_test_db() -> Database {
 
 #[tokio::test]
 async fn test_connect_in_memory_sqlite() {
-    let db = Database::connect("sqlite::memory:").await;
+    let db = Db::connect("sqlite::memory:").await;
     assert!(db.is_ok(), "should connect to in-memory SQLite");
 }
 
@@ -232,7 +257,7 @@ fn expected_typed_row() -> Vec<String> {
 
 #[tokio::test]
 async fn test_select_star_date_time_bool_columns() {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
     db.execute_query(TYPED_TABLE).await.unwrap();
     db.execute_query(TYPED_ROW).await.unwrap();
     for read_only in [false, true, false] {
@@ -250,7 +275,7 @@ async fn test_select_star_date_time_bool_columns() {
 async fn test_select_star_typed_columns_on_file_database() {
     let path = std::env::temp_dir().join(format!("qw-typed-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let db = Database::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+    let db = Db::connect(&format!("sqlite:{}?mode=rwc", path.display()))
         .await
         .unwrap();
     db.execute_query(TYPED_TABLE).await.unwrap();
@@ -266,7 +291,7 @@ async fn test_select_star_typed_columns_on_file_database() {
 
 #[tokio::test]
 async fn test_null_in_datetime_column_shows_null() {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
     db.execute_query("CREATE TABLE t (id INTEGER, dt DATETIME, flag BOOLEAN)")
         .await
         .unwrap();
@@ -279,7 +304,7 @@ async fn test_null_in_datetime_column_shows_null() {
 
 #[tokio::test]
 async fn test_select_star_empty_table_with_typed_columns() {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
     db.execute_query(TYPED_TABLE).await.unwrap();
     for read_only in [false, true] {
         db.set_read_only(read_only);
@@ -290,7 +315,7 @@ async fn test_select_star_empty_table_with_typed_columns() {
 
 #[tokio::test]
 async fn test_in_memory_create_select_star_and_introspect() {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
     db.execute_query("CREATE TABLE ev (id INTEGER PRIMARY KEY, at DATETIME, ok BOOLEAN)")
         .await
         .unwrap();
@@ -309,7 +334,7 @@ async fn test_in_memory_create_select_star_and_introspect() {
 
 #[tokio::test]
 async fn test_sqlite_storage_classes_render_as_stored() {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
     let r = db
         .execute_query("SELECT NULL, 7, 2.5, 'x', X'00ff'")
         .await
@@ -319,7 +344,7 @@ async fn test_sqlite_storage_classes_render_as_stored() {
 
 #[tokio::test]
 async fn test_value_shown_by_what_is_stored_not_declared_type() {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
     db.execute_query("CREATE TABLE t (d DATE, flag BOOLEAN, dt DATETIME)")
         .await
         .unwrap();
@@ -332,7 +357,7 @@ async fn test_value_shown_by_what_is_stored_not_declared_type() {
 
 #[tokio::test]
 async fn test_introspect_handles_hostile_names_and_lists_views() {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
     for sql in [
         r#"CREATE TABLE "we""ird" (a INTEGER, b TEXT)"#,
         r#"CREATE TABLE "x'; DROP TABLE keep; --" (a INTEGER)"#,
