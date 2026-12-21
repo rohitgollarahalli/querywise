@@ -1469,3 +1469,289 @@ fn plan_functions_are_pure_only_as_built_ins_of_this_database() {
         "-"
     );
 }
+
+/// Delta review d5, C1: a masked column named in USING, or shared by a
+/// NATURAL JOIN, is read by the query like one named in ON.
+#[test]
+fn using_and_natural_joins_on_a_masked_column_count_as_reading_it() {
+    let joins = [
+        "SELECT 1 FROM users u JOIN users v USING (email) WHERE u.id = 1",
+        "SELECT 1 FROM users u JOIN leads l USING (email) WHERE u.id = 1",
+        "SELECT 1 FROM users u NATURAL JOIN leads l WHERE u.id = 1",
+        "SELECT v.id FROM users u JOIN users v USING (ssn) WHERE u.id = 1",
+        "SELECT 1 FROM users u LEFT JOIN leads l USING (email) WHERE u.id = 1",
+        "SELECT 1 FROM users u WHERE u.id = 1 AND EXISTS (SELECT 1 FROM leads l JOIN users v USING (email) WHERE v.id = u.id)",
+        "SELECT 1 FROM users u JOIN leads l ON l.email = u.email WHERE u.id = 1",
+    ];
+    for db in ["mysql", "postgresql", "sqlite"] {
+        let cat = catalog(db);
+        for q in joins {
+            // The join itself is allowed, and it reads a masked column.
+            let p = plan(q, kind_of(db), Some(&cat), &config(""));
+            assert!(p.touched(), "{db}: {q}");
+            assert!(p.refusal().is_none(), "{db}: {q}: {:?}", p.refusal());
+        }
+    }
+    for (db, forms) in [
+        (
+            "mysql",
+            vec![
+                "EXPLAIN",
+                "EXPLAIN FORMAT=JSON",
+                "EXPLAIN FORMAT=TREE",
+                "DESCRIBE",
+                "DESC",
+            ],
+        ),
+        (
+            "postgresql",
+            vec![
+                "EXPLAIN",
+                "EXPLAIN VERBOSE",
+                "EXPLAIN (VERBOSE, FORMAT JSON)",
+                "EXPLAIN (FORMAT TEXT)",
+            ],
+        ),
+    ] {
+        let cat = catalog(db);
+        for form in forms {
+            for q in joins {
+                let sql = format!("{form} {q}");
+                let p = plan(&sql, kind_of(db), Some(&cat), &config(""));
+                assert!(
+                    p.refusal().is_some_and(|m| m.contains("EXPLAIN")),
+                    "{db}: {sql}: {:?}",
+                    p.refusal()
+                );
+                let cfg = config("mask_filters = 'allow'");
+                let (s, p, _) = go(db, &cfg, &sql, &["plan"]);
+                assert_eq!(s, "R", "{db}: {sql}");
+                assert!(p.refusal().is_none() && p.touched(), "{db}: {sql}");
+            }
+        }
+    }
+    // A join on clear columns is not touched, and its plan is shown.
+    let cat = catalog("mysql");
+    for q in [
+        "SELECT 1 FROM users u JOIN orgs o USING (id)",
+        "SELECT o.title FROM orgs o NATURAL JOIN orders r",
+    ] {
+        let p = plan(q, DbKind::MySql, Some(&cat), &config(""));
+        assert!(!p.touched() && p.refusal().is_none(), "{q}");
+        let p = plan(
+            &format!("EXPLAIN {q}"),
+            DbKind::MySql,
+            Some(&cat),
+            &config(""),
+        );
+        assert!(p.refusal().is_none(), "{q}");
+    }
+}
+
+/// d5, I1: with masks on, only the SHOW forms known to print names and
+/// settings run on MySQL. The parser reads every other `SHOW a b c` as a
+/// variable; several of those print rows or statements.
+#[test]
+fn show_statements_that_can_print_data_are_refused_on_mysql() {
+    let cat = catalog("mysql");
+    for sql in [
+        "SHOW ENGINE INNODB STATUS",
+        "SHOW BINLOG EVENTS IN 'binlog.000001'",
+        "SHOW BINLOG EVENTS",
+        "SHOW RELAYLOG EVENTS",
+        "SHOW WARNINGS",
+        "SHOW ERRORS",
+        "SHOW PROFILE",
+        "SHOW PROFILES",
+        "SHOW PROCEDURE CODE p",
+        "SHOW TRIGGERS",
+        "SHOW EVENTS",
+        "SHOW CREATE PROCEDURE p",
+        "SHOW CREATE TRIGGER t",
+        "SHOW CREATE EVENT e",
+        "SHOW CREATE FUNCTION f",
+        "SHOW something_new",
+    ] {
+        let p = plan(sql, DbKind::MySql, Some(&cat), &config(""));
+        assert!(
+            p.refusal().is_some_and(|m| m.contains("SHOW")),
+            "{sql}: {:?}",
+            p.refusal()
+        );
+        assert!(p.masks_everything(), "{sql}");
+        let p = plan(
+            sql,
+            DbKind::MySql,
+            Some(&cat),
+            &config("mask_filters = 'allow'"),
+        );
+        assert!(p.refusal().is_none() && p.masks_everything(), "{sql}");
+        // No rules: masking is off and SHOW is as on main.
+        let p = plan(sql, DbKind::MySql, Some(&cat), &MaskConfig::default());
+        assert!(
+            p.refusal().is_none() && !p.masks_everything() && !p.touched(),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SHOW TABLES",
+        "SHOW COLUMNS FROM users",
+        "SHOW DATABASES",
+        "SHOW VARIABLES",
+        "SHOW VARIABLES LIKE 'max%'",
+        "SHOW STATUS",
+        "SHOW COLLATION",
+        "SHOW ENGINES",
+        "SHOW STORAGE ENGINES",
+        "SHOW PLUGINS",
+        "SHOW PRIVILEGES",
+        "SHOW CHARSET",
+        "SHOW CHARACTER SET",
+        "SHOW CREATE TABLE users",
+        "SHOW CREATE VIEW some_view",
+    ] {
+        let p = plan(sql, DbKind::MySql, Some(&cat), &config(""));
+        assert!(
+            p.refusal().is_none() && !p.masks_everything(),
+            "{sql}: {:?}",
+            p.refusal()
+        );
+    }
+    // PostgreSQL's SHOW prints settings only.
+    let cat = catalog("postgresql");
+    for sql in [
+        "SHOW search_path",
+        "SHOW ALL",
+        "SHOW TIME ZONE",
+        "SHOW TRANSACTION ISOLATION LEVEL",
+    ] {
+        let p = plan(sql, DbKind::Postgres, Some(&cat), &config(""));
+        assert!(p.refusal().is_none() && !p.masks_everything(), "{sql}");
+    }
+}
+
+/// d5 minors: built-ins that were dropped, SQLite's schema-qualified and
+/// bare table-valued functions, and `information_schema` only where it is
+/// the database's own.
+#[test]
+fn d5_minor_precision_and_fail_closed_cases() {
+    for (db, sql, want) in [
+        ("postgresql", "SELECT date(title), pow(id, 2), text(id), numeric(id), ROW(id, title), int4(id) FROM orgs", "------"),
+        ("postgresql", "SELECT regexp_split_to_array(title, ' '), regexp_count(title, 'a'), to_ascii(title) FROM orgs", "---"),
+        ("mysql", "SELECT substring_index(title, ' ', 1), mid(title, 1, 2), strcmp(title, 'a'), find_in_set('a', title) FROM orgs", "----"),
+        ("sqlite", "SELECT j.value FROM main.json_each('[1]') j", "-"),
+        ("sqlite", "SELECT j.value FROM other.json_each('[1]') j", "R"),
+        ("postgresql", "SELECT g FROM main.generate_series(1, 2) g", "R"),
+        ("sqlite", "SELECT seq FROM pragma_database_list", "-"),
+        ("sqlite", "SELECT seq FROM main.pragma_database_list", "-"),
+        ("postgresql", "SELECT seq FROM pragma_database_list", "R"),
+        ("sqlite", "WITH pragma_database_list AS (SELECT email AS seq FROM users) SELECT seq FROM pragma_database_list", "R"),
+        // information_schema is no schema of SQLite's, and on PostgreSQL a
+        // quoted name in another case is a user schema.
+        ("sqlite", "SELECT table_name FROM information_schema.tables", "R"),
+        ("postgresql", "SELECT table_name FROM \"INFORMATION_SCHEMA\".\"columns\"", "R"),
+        ("postgresql", "SELECT table_name FROM \"Information_Schema\".tables", "R"),
+        ("postgresql", "SELECT table_name FROM information_schema.\"Tables\"", "R"),
+        ("postgresql", "SELECT table_name FROM INFORMATION_SCHEMA.TABLES", "-"),
+        ("mysql", "SELECT table_name FROM INFORMATION_SCHEMA.TABLES", "-"),
+        // CARDINALITY approximates count(DISTINCT col) of an indexed column.
+        ("mysql", "SELECT cardinality FROM information_schema.statistics", "R"),
+    ] {
+        let h: Vec<String> = sql
+            .strip_prefix("WITH pragma_database_list AS (SELECT email AS seq FROM users) ")
+            .unwrap_or(sql)
+            .strip_prefix("SELECT ")
+            .unwrap()
+            .split(" FROM ")
+            .next()
+            .unwrap()
+            .split(", ")
+            .enumerate()
+            .map(|(i, e)| {
+                let e = e.trim();
+                if e.contains('(') {
+                    format!("c{i}")
+                } else {
+                    e.rsplit('.').next().unwrap().to_string()
+                }
+            })
+            .collect();
+        let h: Vec<&str> = if want.len() == h.len() {
+            h.iter().map(String::as_str).collect()
+        } else {
+            want.chars().map(|_| "c").collect()
+        };
+        assert_eq!(run_db(db, sql, &h), want, "{db}: {sql}");
+    }
+}
+
+/// d5 follow-up: SQLite's rowid is the INTEGER PRIMARY KEY column under
+/// another name, so it is as masked as the primary key is.
+#[test]
+fn rowid_is_as_masked_as_the_primary_key() {
+    let mut cat = catalog("sqlite");
+    for t in &mut cat.tables {
+        for c in &mut t.columns {
+            c.is_primary_key = c.name == "id";
+        }
+    }
+    let run = |cfg: &MaskConfig, sql: &str, h: &[&str]| {
+        let p = plan(sql, DbKind::Sqlite, Some(&cat), cfg);
+        let mut r = result(h);
+        apply(&p, cfg, Some(&key()), &mut r);
+        r.rows[0]
+            .iter()
+            .map(|c| if c.starts_with("secret") { '-' } else { 'R' })
+            .collect::<String>()
+    };
+    let plain = config("");
+    let pk = config("[[mask]]\ntable='users'\ncolumns=['id']\n");
+    // The header SQLite reports for rowid is the key column's name.
+    for sql in [
+        "SELECT rowid, name FROM users",
+        "SELECT _rowid_, name FROM users",
+        "SELECT oid, name FROM users",
+        "SELECT users.rowid, name FROM users",
+        "SELECT u.rowid, name FROM users u",
+        "SELECT u.rowid, o.total FROM users u JOIN orders o USING (id)",
+    ] {
+        let h = if sql.contains("USING") {
+            ["id", "total"]
+        } else {
+            ["id", "name"]
+        };
+        assert_eq!(run(&plain, sql, &h), "--", "{sql}");
+        if !sql.contains("USING") {
+            assert_eq!(run(&pk, sql, &h), "R-", "{sql}");
+        }
+    }
+    assert!(plan(
+        "SELECT name FROM users WHERE rowid = 1",
+        DbKind::Sqlite,
+        Some(&cat),
+        &pk
+    )
+    .refusal()
+    .is_some());
+    assert!(plan(
+        "SELECT name FROM users ORDER BY rowid",
+        DbKind::Sqlite,
+        Some(&cat),
+        &plain
+    )
+    .refusal()
+    .is_none());
+    // Not a table we know the key of: unknown.
+    assert_eq!(
+        run(
+            &plain,
+            "SELECT rowid FROM (SELECT id FROM users)",
+            &["rowid"]
+        ),
+        "R"
+    );
+    assert_eq!(
+        run(&plain, "SELECT m.rowid FROM sqlite_master m", &["rowid"]),
+        "R"
+    );
+}

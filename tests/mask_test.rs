@@ -926,7 +926,8 @@ async fn a_name_that_can_be_read_two_ways_takes_both_readings() {
     ] {
         assert_runs_masked(&g, sql).await;
     }
-    let g = breaker_gate(&Dir::new("r3-refuse"), false).await;
+    let d2 = Dir::new("r3-refuse");
+    let g = breaker_gate(&d2, false).await;
     for sql in [
         "SELECT (SELECT count(*) FROM (SELECT 1 AS \"é\") t WHERE \"É\" LIKE 'b%') AS leak FROM (SELECT email AS \"É\" FROM users) o",
         "SELECT (SELECT count(*) FROM (SELECT id, email AS id FROM users) t WHERE \"id:1\" LIKE 'b%') AS leak FROM (SELECT 1 AS \"id:1\") o",
@@ -946,17 +947,18 @@ async fn a_name_that_can_be_read_two_ways_takes_both_readings() {
     }
 }
 
-/// Code review of #93. NULL reaches the mask as the text "NULL": in `hash`
-/// mode every NULL would share one value, so which rows are NULL would show.
+/// NULL reaches the mask as the text "NULL". In `hash` mode it must look like
+/// any other value (not `***` among hashes), in `partial` mode like any
+/// short value.
 #[tokio::test]
-async fn null_in_a_hashed_or_partial_column_is_redacted_like_any_other_mode() {
+async fn null_in_a_hashed_or_partial_column_does_not_stand_out() {
     let d = Dir::new("null");
     let rules = "[[mask]]\ntable = \"users\"\ncolumns = [\"ssn\"]\nmode = \"hash\"\n\
                  [[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nmode = \"partial\"\nkeep = 2\n";
     let g = gate(&d, rules, false).await;
     g.set_read_only(false);
     g.query(
-        "INSERT INTO users (name, email, ssn) VALUES ('Nil', NULL, NULL), ('Str', 'NULL', 'NULL')",
+        "INSERT INTO users (name, email, ssn) VALUES ('Nil', NULL, NULL), ('Str', 'NULL', 'NULL'), ('Short', 'ab', 'x')",
         "setup",
     )
     .await
@@ -967,15 +969,97 @@ async fn null_in_a_hashed_or_partial_column_is_redacted_like_any_other_mode() {
         .query("SELECT name, email, ssn FROM users ORDER BY id", "t")
         .await
         .unwrap();
-    assert!(r.rows[0][2].starts_with("h:"), "{r:?}");
-    assert!(
-        r.rows[0][1].starts_with("***") && r.rows[0][1].len() == 5,
-        "{r:?}"
-    );
+    // Every ssn cell is a hash; the NULL rows are not marked.
+    for row in &r.rows {
+        assert!(row[2].starts_with("h:") && row[2].len() == 14, "{r:?}");
+    }
+    assert_ne!(r.rows[2][2], r.rows[0][2], "{r:?}");
+    // partial: NULL, 'NULL' and a short value all show nothing.
     for row in &r.rows[2..] {
         assert_eq!(row[1], "***", "{r:?}");
-        assert_eq!(row[2], "***", "{r:?}");
     }
+    assert_eq!(r.rows[0][1], "***om", "{r:?}");
+}
+
+/// SQLite's rowid is the INTEGER PRIMARY KEY column: masked when that is.
+#[tokio::test]
+async fn rowid_does_not_show_a_masked_primary_key() {
+    let d = Dir::new("rowid-pk");
+    let g = gate(
+        &d,
+        "[[mask]]\ntable = \"users\"\ncolumns = [\"id\"]\n",
+        false,
+    )
+    .await;
+    g.schema().await.unwrap();
+    for sql in [
+        "SELECT rowid, name FROM users",
+        "SELECT _rowid_, oid, name FROM users",
+        "SELECT users.rowid, name FROM users",
+        "SELECT u.rowid, name FROM users u",
+        "SELECT (SELECT rowid) AS r, name FROM users",
+    ] {
+        let r = g
+            .query(sql, "t")
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        for row in &r.rows {
+            let (last, keys) = row.split_last().unwrap();
+            assert!(keys.iter().all(|c| c == "***"), "{sql}: {r:?}");
+            assert!(
+                last == "Bob" || last == "Ann" || last == "***",
+                "{sql}: {r:?}"
+            );
+        }
+    }
+    assert!(g
+        .query("SELECT name FROM users WHERE rowid = 1", "t")
+        .await
+        .is_err());
+    // With the key clear, rowid is readable, also qualified and in a join.
+    let d2 = Dir::new("rowid-clear");
+    let g = gate(&d2, RULES, false).await;
+    g.schema().await.unwrap();
+    let r = g
+        .query(
+            "SELECT u.rowid, v.name FROM users u JOIN users v USING (id) ORDER BY u.rowid",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0], ["1", "Bob"], "{r:?}");
+}
+
+/// SQLite's read-only pragma functions, with a schema in front or written
+/// without parentheses, are the same clean metadata.
+#[tokio::test]
+async fn sqlite_pragma_functions_stay_readable_in_every_spelling() {
+    let d = Dir::new("pragma");
+    let g = gate(&d, RULES, false).await;
+    g.schema().await.unwrap();
+    for sql in [
+        "SELECT name FROM pragma_table_info('users') ORDER BY cid LIMIT 1",
+        "SELECT name FROM main.pragma_table_info('users') ORDER BY cid LIMIT 1",
+    ] {
+        let r = g
+            .query(sql, "t")
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.rows[0][0], "id", "{sql}: {r:?}");
+    }
+    let r = g
+        .query(
+            "SELECT name FROM pragma_table_list WHERE name = 'users' ORDER BY name",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], "users", "{r:?}");
+    let r = g
+        .query("SELECT * FROM pragma_database_list", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][1], "main", "{r:?}");
 }
 
 /// SQLite's statistics tables hold samples of indexed values (`sqlite_stat4`)

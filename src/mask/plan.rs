@@ -44,7 +44,7 @@ use sqlparser::ast::{
     Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join,
     JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, OrderByKind, Query,
     Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
-    Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor,
+    ShowCreateObject, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor,
     WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
@@ -66,12 +66,24 @@ const MAX_CTE_ROUNDS: usize = 8;
 /// Most (sub)queries one statement may make us analyse. Recursive CTEs are
 /// analysed several times and nest, so depth alone does not bound the work.
 const MAX_QUERIES: usize = 20_000;
+/// The MySQL `SHOW` statements without a parser rule of their own that print
+/// names and settings only.
+const MYSQL_SHOW_METADATA: &[&[&str]] = &[
+    &["engines"],
+    &["storage", "engines"],
+    &["plugins"],
+    &["privileges"],
+    &["charset"],
+    &["character", "set"],
+];
+
 /// The `information_schema` relations that hold names, types and privileges
 /// only. Others of that schema hold data: MySQL's `column_statistics` has
 /// histograms of the values, `processlist` and `optimizer_trace` the SQL of
 /// other sessions, `routines` and `triggers` source text. Those, and every
 /// relation of `pg_catalog` (`pg_stats.most_common_vals`), are unknown like
-/// any relation outside the loaded schema.
+/// any relation outside the loaded schema. `statistics` is left out too: its
+/// CARDINALITY is close to `count(DISTINCT column)` for an indexed column.
 const INFORMATION_SCHEMA_METADATA: &[&str] = &[
     "tables",
     "columns",
@@ -83,7 +95,6 @@ const INFORMATION_SCHEMA_METADATA: &[&str] = &[
     "check_constraints",
     "constraint_column_usage",
     "constraint_table_usage",
-    "statistics",
     "sequences",
     "character_sets",
     "collations",
@@ -182,6 +193,20 @@ impl Plan {
                  mask_filters = \"allow\" in config.toml to run such statements with every \
                  column masked"
             ));
+        }
+        p
+    }
+    /// A SHOW statement that can print row data or the text of statements.
+    fn show(cfg: &MaskConfig) -> Self {
+        let mut p = Plan::all();
+        if cfg.filters == MaskFilters::Refuse {
+            p.filter = Some(
+                "blocked: while columns are masked, only SHOW statements that print names and \
+                 settings run (TABLES, COLUMNS, DATABASES, VARIABLES, STATUS, CREATE TABLE, ...). \
+                 This SHOW can print row data or the text of other statements. Set mask_filters \
+                 = \"allow\" in config.toml to run it with every column masked"
+                    .to_string(),
+            );
         }
         p
     }
@@ -284,6 +309,28 @@ fn analyse(
                 _ => return None,
             }
         }
+        // The parser reads every SHOW it has no rule for as a variable:
+        // `SHOW ENGINE INNODB STATUS`, `SHOW BINLOG EVENTS`, `SHOW WARNINGS`,
+        // `SHOW PROFILES`. On MySQL several of those print rows or the text
+        // of statements, so only the forms known to print names and
+        // settings pass. PostgreSQL's SHOW prints settings only.
+        Statement::ShowVariable { variable } if kind == DbKind::MySql => {
+            let words: Vec<String> = variable
+                .iter()
+                .map(|i| i.value.to_ascii_lowercase())
+                .collect();
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            if !MYSQL_SHOW_METADATA.contains(&words.as_slice()) {
+                return Some(Plan::show(cfg));
+            }
+            PlanMode::Clear
+        }
+        // The source of a routine, trigger or event is program text.
+        Statement::ShowCreate { obj_type, .. }
+            if !matches!(obj_type, ShowCreateObject::Table | ShowCreateObject::View) =>
+        {
+            return Some(Plan::show(cfg));
+        }
         Statement::ExplainTable { .. }
         | Statement::ShowTables { .. }
         | Statement::ShowColumns { .. }
@@ -294,6 +341,7 @@ fn analyse(
         | Statement::ShowDatabases { .. }
         | Statement::ShowSchemas { .. }
         | Statement::ShowCollation { .. }
+        | Statement::ShowCharset(_)
         | Statement::ShowFunctions { .. } => PlanMode::Clear,
         // Anything else that returns rows (INSERT ... RETURNING with safe
         // mode off): we cannot say where they come from.
@@ -425,6 +473,10 @@ struct Relation {
     /// Columns that only some of the tables the name can mean have (the same
     /// table name in two schemas): never enough to settle a name.
     some: Vec<Col>,
+    /// SQLite: what `rowid` of this relation shows, when we know. It is the
+    /// INTEGER PRIMARY KEY column under another name, so it is as masked as
+    /// the key. `None`: not a table whose key we know.
+    rowid: Option<Taint>,
 }
 
 #[derive(Debug, Default)]
@@ -762,6 +814,9 @@ impl<'a> Analyzer<'a> {
         if n == 0 {
             return Ok(Taint::unknown());
         }
+        if let Some(t) = self.rowid_taint(parts) {
+            return Ok(t);
+        }
         // `a.b.c` can be schema.table.column or alias.column.field: try every
         // reading and take the union of those that resolve.
         let mut found: Option<Taint> = None;
@@ -794,17 +849,65 @@ impl<'a> Analyzer<'a> {
                 });
             }
         }
-        if found.is_none() && n == 1 && self.kind == DbKind::Sqlite {
-            let l = parts[0].to_ascii_lowercase();
-            if matches!(l.as_str(), "rowid" | "_rowid_" | "oid") && self.has_scope_rel() {
-                found = Some(Taint::default());
-            }
-        }
         Ok(found.unwrap_or_else(Taint::unknown))
     }
 
-    fn has_scope_rel(&self) -> bool {
-        self.scopes.iter().any(|s| !s.rels.is_empty())
+    /// `rowid`, `_rowid_` or `oid` (also `t.rowid`) where SQLite reads it as
+    /// the row id and not as a column of that name: what it shows. `None`
+    /// when `parts` is not that.
+    ///
+    /// The row id of a table with an INTEGER PRIMARY KEY is that column, so
+    /// it takes the taint of the key (`Relation::rowid`). Of anything that
+    /// is not a table whose key we know, it is unknown.
+    fn rowid_taint(&self, parts: &[String]) -> Option<Taint> {
+        if self.kind != DbKind::Sqlite || parts.len() > 2 {
+            return None;
+        }
+        let name = parts.last()?;
+        if !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "rowid" | "_rowid_" | "oid"
+        ) {
+            return None;
+        }
+        let of = |rel: &Relation| rel.rowid.unwrap_or_else(Taint::unknown);
+        let named = |rel: &Relation| {
+            rel.cols
+                .iter()
+                .chain(&rel.some)
+                .any(|c| self.same(&c.name, name, false) != Same::No)
+        };
+        if parts.len() == 2 {
+            // The innermost relation the qualifier can mean.
+            for scope in self.scopes.iter().rev() {
+                let mut hit: Option<Taint> = None;
+                for rel in &scope.rels {
+                    match self.same(&rel.name, &parts[0], true) {
+                        Same::No => {}
+                        Same::Sure if !named(rel) && scope.soft_from.is_none() => {
+                            hit = Some(hit.unwrap_or_default().union(of(rel)));
+                        }
+                        // A column of that name, or not surely this relation.
+                        _ => return None,
+                    }
+                }
+                if hit.is_some() {
+                    return hit;
+                }
+            }
+            return None;
+        }
+        // Unqualified: only when nothing in scope is called that.
+        if self.lookup(None, name).is_some() || self.whole_row(name).is_some() {
+            return None;
+        }
+        let scope = self.scopes.iter().rev().find(|s| !s.rels.is_empty())?;
+        Some(
+            scope
+                .rels
+                .iter()
+                .fold(Taint::default(), |t, rel| t.union(of(rel))),
+        )
     }
 
     fn same(&self, a: &str, b: &str, relation: bool) -> Same {
@@ -1484,14 +1587,7 @@ impl<'a> Analyzer<'a> {
     /// column of that name. Its header is the name of the INTEGER PRIMARY KEY
     /// column when the table has one, so it cannot be checked.
     fn is_rowid(&self, parts: &[String]) -> bool {
-        self.kind == DbKind::Sqlite
-            && parts.len() == 1
-            && matches!(
-                parts[0].to_ascii_lowercase().as_str(),
-                "rowid" | "_rowid_" | "oid"
-            )
-            && self.lookup(None, &parts[0]).is_none()
-            && self.whole_row(&parts[0]).is_none()
+        self.rowid_taint(parts).is_some()
     }
 
     fn projection(&mut self, items: &[SelectItem]) -> R<Out> {
@@ -1728,6 +1824,9 @@ impl<'a> Analyzer<'a> {
         if all.iter().all(Taint::is_clear) {
             return;
         }
+        // The join reads the column, whether or not it is let through:
+        // `USING (email)` is `ON a.email = b.email`.
+        self.touched = true;
         // A relation whose columns we cannot list may hold a clear column of
         // that name; then the join would show what the masked one equals.
         let ok = !unlisted
@@ -1801,6 +1900,7 @@ impl<'a> Analyzer<'a> {
             }),
             trusted: false,
             some: vec![],
+            rowid: None,
         })?;
         Ok(())
     }
@@ -1814,6 +1914,14 @@ impl<'a> Analyzer<'a> {
         alias: &Option<TableAlias>,
     ) -> R<usize> {
         let (_, full, built_in_scope) = self.function_name(name);
+        // SQLite's table-valued functions are modules of the connection, not
+        // objects of a schema: `main.json_each(...)` is `json_each(...)`.
+        let parts = name_parts(name);
+        let built_in_scope = built_in_scope
+            || (self.kind == DbKind::Sqlite
+                && parts.len() == 2
+                && (parts[0].eq_ignore_ascii_case("main")
+                    || parts[0].eq_ignore_ascii_case("temp")));
         let unknown = !(built_in_scope && crate::policy::is_allowed_table_function(last))
             && !self.cfg.trusted_functions.contains(&full);
         self.touched |= unknown;
@@ -1826,6 +1934,7 @@ impl<'a> Analyzer<'a> {
             }),
             trusted: false,
             some: vec![],
+            rowid: None,
         })
     }
 
@@ -1912,6 +2021,7 @@ impl<'a> Analyzer<'a> {
                     opq: Some(Opq::default()),
                     trusted: false,
                     some: vec![],
+                    rowid: None,
                 })?;
                 later.push(Deferred::Exprs(array_exprs, idx));
                 Ok(())
@@ -1977,6 +2087,7 @@ impl<'a> Analyzer<'a> {
                 }),
                 trusted: false,
                 some: vec![],
+                rowid: None,
             }
         };
         let clean_rel = |name: String, trusted: bool| Relation {
@@ -1985,24 +2096,38 @@ impl<'a> Analyzer<'a> {
             opq: Some(Opq::default()),
             trusted,
             some: vec![],
+            rowid: None,
         };
         if maybe_cte {
             return Ok(unknown_rel(self, lt));
         }
+        // Names of built-in relations: PostgreSQL has already folded what
+        // was written without quotes, so there the match is exact (a quoted
+        // "Information_Schema" is a user's schema); the others ignore case.
+        let kind = self.kind;
+        let is = |name: &str, want: &str| match kind {
+            DbKind::Postgres => name == want,
+            _ => name.eq_ignore_ascii_case(want),
+        };
+        let own_schema = match &schema {
+            None => true,
+            Some(s) => kind == DbKind::Sqlite && is(s, "main"),
+        };
         let is_meta = match &schema {
-            Some(s) if s.eq_ignore_ascii_case("information_schema") => {
-                INFORMATION_SCHEMA_METADATA.contains(&lt.to_ascii_lowercase().as_str())
+            // SQLite has no information_schema; one could only be attached.
+            Some(s) if kind != DbKind::Sqlite && is(s, "information_schema") => {
+                INFORMATION_SCHEMA_METADATA.iter().any(|t| is(&lt, t))
             }
-            Some(s) if !(self.kind == DbKind::Sqlite && s.eq_ignore_ascii_case("main")) => false,
             _ => {
-                self.kind == DbKind::Sqlite
-                    && matches!(
-                        lt.to_ascii_lowercase().as_str(),
-                        "sqlite_master"
-                            | "sqlite_schema"
-                            | "sqlite_temp_master"
-                            | "sqlite_temp_schema"
-                    )
+                kind == DbKind::Sqlite
+                    && own_schema
+                    && (["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"]
+                        .iter()
+                        .any(|t| is(&lt, t))
+                        // A read-only pragma function written without
+                        // parentheses: `FROM pragma_database_list`.
+                        || (lt.to_ascii_lowercase().starts_with("pragma_")
+                            && crate::policy::is_allowed_table_function(&lt)))
             }
         };
         let Some(cat) = self.catalog else {
@@ -2047,6 +2172,8 @@ impl<'a> Analyzer<'a> {
             return Ok(unknown_rel(self, lt));
         }
         let mut cols: Vec<(Col, usize)> = Vec::new();
+        let mut any_view = false;
+        let mut key_taint = Taint::default();
         self.next_src += 1;
         let src = self.next_src;
         for t in &cands {
@@ -2059,6 +2186,7 @@ impl<'a> Analyzer<'a> {
                 return Ok(unknown_rel(self, lt));
             }
             let view = t.kind == TableKind::View;
+            any_view |= view;
             for c in &t.columns {
                 let mode = if view {
                     // Only a trusted view gets here: masked by column name.
@@ -2075,6 +2203,9 @@ impl<'a> Analyzer<'a> {
                     base: !view,
                     src: if view { 0 } else { src },
                 };
+                if c.is_primary_key {
+                    key_taint = key_taint.union(taint);
+                }
                 match cols.iter_mut().find(|(x, _)| x.name == c.name) {
                     Some((x, n)) => {
                         x.taint = x.taint.same_name(taint);
@@ -2101,6 +2232,11 @@ impl<'a> Analyzer<'a> {
             cols,
             opq: None,
             trusted: false,
+            rowid: (self.kind == DbKind::Sqlite
+                && some.is_empty()
+                && cands.len() == 1
+                && !any_view)
+                .then_some(key_taint),
             some,
         })
     }
@@ -2282,6 +2418,7 @@ fn relation_of(name: String, out: &Out) -> Relation {
             opq: Some(o),
             trusted: false,
             some: vec![],
+            rowid: None,
         };
     }
     Relation {
@@ -2290,6 +2427,7 @@ fn relation_of(name: String, out: &Out) -> Relation {
         opq: None,
         trusted: false,
         some: vec![],
+        rowid: None,
     }
 }
 

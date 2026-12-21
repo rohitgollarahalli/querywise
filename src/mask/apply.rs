@@ -91,10 +91,14 @@ pub fn mask_cell(mode: MaskMode, key: Option<&MaskKey>, value: &str) -> String {
     // not match the same value elsewhere, and its tail is the marker.
     let cut = value.ends_with(" bytes in all]") && value.contains("… [truncated, ");
     // SQL NULL arrives as the text "NULL" (the driver layer has no separate
-    // null). Hashed, every NULL would share one value, and `partial` would
-    // show its tail: both say which rows are NULL. The string 'NULL' cannot
-    // be told apart from it here, so both are redacted outright.
-    if value == "NULL" {
+    // null), so it cannot be told from the string 'NULL'. It must not stand
+    // out among the masked values of its column:
+    // - `hash`: it is hashed like any value. A `***` among hashes would mark
+    //   exactly the NULL rows. All NULLs share one hash, as all rows with
+    //   the same value do; which hash is NULL's the output does not say.
+    // - `partial`: nothing of it is shown, like any value too short to show
+    //   a tail of (its tail would be "LL").
+    if value == "NULL" && matches!(mode, MaskMode::Partial(_)) {
         return REDACTED.to_string();
     }
     match mode {
@@ -256,18 +260,20 @@ mod tests {
     }
 
     #[test]
-    fn apply_null_is_redacted_in_every_mode() {
-        // SQL NULL reaches us as the text "NULL". A hash would give every
-        // NULL the same value and `partial` would show its tail, so which
-        // rows are NULL would show; the string 'NULL' cannot be told apart
-        // and is redacted with it.
+    fn apply_null_does_not_stand_out() {
+        // SQL NULL reaches us as the text "NULL". In `hash` mode it gets a
+        // hash like every value (a `***` among hashes would mark the NULL
+        // rows); in `partial` mode it is too short to show a tail of, like
+        // any short value.
         let k = key(1);
-        assert_eq!(mask_cell(MaskMode::Hash, Some(&k), "NULL"), "***");
+        let h = mask_cell(MaskMode::Hash, Some(&k), "NULL");
+        assert!(h.starts_with("h:") && h.len() == 14, "{h}");
+        assert_eq!(h, mask_cell(MaskMode::Hash, Some(&k), "NULL"));
+        assert_ne!(h, mask_cell(MaskMode::Hash, Some(&k), "null"));
+        assert_eq!(mask_cell(MaskMode::Hash, None, "NULL"), "***");
         assert_eq!(mask_cell(MaskMode::Partial(1), None, "NULL"), "***");
         assert_eq!(mask_cell(MaskMode::Partial(2), None, "NULL"), "***");
         assert_eq!(mask_cell(MaskMode::Redact, None, "NULL"), "***");
-        // Other values are as before.
-        assert!(mask_cell(MaskMode::Hash, Some(&k), "null").starts_with("h:"));
         assert_eq!(mask_cell(MaskMode::Partial(2), None, "NULLS"), "***LS");
     }
 
