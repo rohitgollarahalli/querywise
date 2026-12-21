@@ -10,10 +10,14 @@
 //! binary builds its gate from config.toml and cannot do that.
 
 use anyhow::Result;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::audit::{AuditError, AuditLog, AuditRecord};
 use crate::db::{Database, QueryError, QueryResult, SchemaInfo};
+use crate::mask::{self, MaskConfig, MaskKey, MaskMode, Outcome, Plan};
 use crate::policy::{check_read_only, DbKind, PolicyError};
 
 pub struct Gate {
@@ -22,6 +26,17 @@ pub struct Gate {
     /// Set when the config file exists but could not be read or parsed:
     /// every query is refused with this message.
     locked: Option<String>,
+    /// Columns to mask in every result that leaves the gate. No rules, no
+    /// masking.
+    masks: MaskConfig,
+    /// The schema as last read: masking needs it to know what a name means.
+    /// `None` until `schema()` has succeeded, and then everything is masked.
+    catalog: Mutex<Option<Arc<SchemaInfo>>>,
+    mask_key_path: Option<PathBuf>,
+    mask_key: OnceLock<Option<MaskKey>>,
+    /// The person at the keyboard may switch masks off (the TUI only).
+    unmask_allowed: bool,
+    masks_off: AtomicBool,
 }
 
 impl Gate {
@@ -33,7 +48,91 @@ impl Gate {
             db,
             audit,
             locked: None,
+            masks: MaskConfig::default(),
+            catalog: Mutex::new(None),
+            mask_key_path: None,
+            mask_key: OnceLock::new(),
+            unmask_allowed: false,
+            masks_off: AtomicBool::new(false),
         }
+    }
+
+    /// Sets the masking rules. Call before the first query: an empty config
+    /// (the default) turns masking off.
+    pub fn set_masks(&mut self, masks: MaskConfig) {
+        self.masks = masks;
+    }
+
+    /// Where the key for `mode = "hash"` lives (default
+    /// `<data dir>/querywise/mask.key`).
+    pub fn set_mask_key_path(&mut self, path: PathBuf) {
+        self.mask_key_path = Some(path);
+        self.mask_key = OnceLock::new();
+    }
+
+    pub fn masks_active(&self) -> bool {
+        self.masks.is_active()
+    }
+
+    /// Lets `set_masks_off` work. Only the interactive TUI calls this: `-e`
+    /// and library users have no way to see masked values.
+    pub fn allow_unmask(&mut self) {
+        self.unmask_allowed = true;
+    }
+
+    pub fn masks_off(&self) -> bool {
+        self.masks_off.load(Ordering::SeqCst)
+    }
+
+    /// Shows masked values to the person at the keyboard (or hides them
+    /// again). Refused unless `allow_unmask` was called, and the change is
+    /// audited first: if the log cannot be written, masks stay on.
+    pub fn set_masks_off(&self, off: bool, who: &str) -> Result<()> {
+        if !self.unmask_allowed {
+            return Err(anyhow::anyhow!(
+                "masks can only be switched off from the interactive screen"
+            ));
+        }
+        if !self.masks.is_active() {
+            return Ok(());
+        }
+        if let Some(log) = &self.audit {
+            let text = if off {
+                "(masks turned off)"
+            } else {
+                "(masks turned on)"
+            };
+            log.open()?.write(&AuditRecord::new(who, None, text))?;
+        }
+        self.masks_off.store(off, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn mask_key(&self) -> Option<&MaskKey> {
+        self.mask_key
+            .get_or_init(|| {
+                if !self.masks.rules.iter().any(|r| r.mode == MaskMode::Hash) {
+                    return None;
+                }
+                let path = self
+                    .mask_key_path
+                    .clone()
+                    .or_else(|| dirs::data_dir().map(|d| d.join("querywise").join("mask.key")))?;
+                MaskKey::load_or_create(&path).ok()
+            })
+            .as_ref()
+    }
+
+    fn mask_plan(&self, sql: &str) -> Option<Plan> {
+        if !self.masks.is_active() {
+            return None;
+        }
+        let Some(kind) = DbKind::from_db_type(&self.db.db_type) else {
+            // A database we cannot parse for: nothing can be traced.
+            return Some(mask::plan::plan("", DbKind::Postgres, None, &self.masks));
+        };
+        let catalog = self.catalog.lock().ok().and_then(|c| c.clone());
+        Some(mask::plan::plan(sql, kind, catalog.as_deref(), &self.masks))
     }
 
     /// Refuse every query and schema read with `message`, until the process
@@ -86,7 +185,13 @@ impl Gate {
             None => None,
         };
         let start = Instant::now();
-        let outcome = self.db.introspect().await;
+        let mut outcome = self.db.introspect().await;
+        if let Ok(schema) = outcome.as_mut() {
+            self.mark_masked(schema);
+            if let Ok(mut c) = self.catalog.lock() {
+                *c = Some(Arc::new(schema.clone()));
+            }
+        }
         if let Some(w) = writer.as_mut() {
             let mut rec = AuditRecord::new("schema", None, "(schema read: tables and columns)");
             rec.duration_ms = start.elapsed().as_millis() as u64;
@@ -116,8 +221,23 @@ impl Gate {
         request: Option<&str>,
     ) -> Result<QueryResult> {
         self.check_unlocked()?;
+        let plan = self.mask_plan(sql);
+        let enforce = plan.is_some() && !self.masks_off();
+        let refusal = match (&plan, enforce) {
+            (Some(p), true) => p.refusal().map(str::to_string),
+            _ => None,
+        };
         let Some(log) = &self.audit else {
-            return self.db.execute_query(sql).await;
+            if let Some(m) = refusal {
+                // Policy first: a statement it refuses is "blocked" for that
+                // reason, not for a masked column.
+                self.db.policy_check(sql)?;
+                return Err(QueryError::MaskedColumn(m).into());
+            }
+            let outcome = self.db.execute_query(sql).await;
+            return self
+                .finish_masked(outcome, plan.as_ref(), enforce)
+                .map(|(r, _)| r);
         };
         let mut writer = log.open()?;
         let started = AuditRecord::new(who, request, sql).started();
@@ -127,22 +247,71 @@ impl Gate {
             writer.write(&rec)?;
             return Err(e);
         }
+        if let Some(m) = refusal {
+            let rec = AuditRecord::result_of(&started).with_reason("blocked", &m);
+            writer.write(&rec)?;
+            return Err(QueryError::MaskedColumn(m).into());
+        }
         writer.write_started(&started)?;
         let start = Instant::now();
         let outcome = self.db.execute_query(sql).await;
+        let outcome = self.finish_masked(outcome, plan.as_ref(), enforce);
         let mut rec = AuditRecord::result_of(&started);
         rec.duration_ms = start.elapsed().as_millis() as u64;
         match &outcome {
-            Ok(r) => {
+            Ok((r, masked)) => {
                 rec.row_count = Some(r.row_count);
                 rec.truncated = r.truncated;
                 rec.bytes_truncated = r.bytes_truncated;
                 rec.truncated_cells = r.truncated_cells;
+                rec.masked_columns = *masked;
             }
             Err(e) => rec = rec.with_reason(error_decision(e), &e.to_string()),
         }
         writer.write(&rec)?;
-        outcome
+        outcome.map(|(r, _)| r)
+    }
+
+    /// Masks a finished result, or hides the detail of a database error that
+    /// could echo a masked value. Returns how many columns were masked.
+    fn finish_masked(
+        &self,
+        outcome: Result<QueryResult>,
+        plan: Option<&Plan>,
+        enforce: bool,
+    ) -> Result<(QueryResult, usize)> {
+        let Some(plan) = plan else {
+            return outcome.map(|r| (r, 0));
+        };
+        match outcome {
+            Ok(mut r) => {
+                if !enforce {
+                    return Ok((r, 0));
+                }
+                let n = match mask::apply(plan, &self.masks, self.mask_key(), &mut r) {
+                    Outcome::Untouched => 0,
+                    Outcome::Masked(n) => n,
+                    Outcome::Mismatch => r.columns.len(),
+                };
+                Ok((r, n))
+            }
+            Err(e) => Err(scrub_error(e, plan)),
+        }
+    }
+
+    /// Sets `masked` on every column a rule covers.
+    fn mark_masked(&self, schema: &mut SchemaInfo) {
+        if !self.masks.is_active() {
+            return;
+        }
+        for t in &mut schema.tables {
+            for c in &mut t.columns {
+                c.masked = self
+                    .masks
+                    .mode_for(t.schema.as_deref(), &t.name, &c.name)
+                    .is_some();
+            }
+        }
     }
 
     /// While read-only mode is on, why `sql` would be refused (None if it is
@@ -183,11 +352,40 @@ impl Gate {
 /// "blocked" for a policy refusal, "timeout" when QueryWise stopped waiting
 /// (the statement may still have run on the server), else "error".
 fn error_decision(e: &anyhow::Error) -> &'static str {
-    if e.downcast_ref::<PolicyError>().is_some() {
+    if e.downcast_ref::<PolicyError>().is_some()
+        || matches!(
+            e.downcast_ref::<QueryError>(),
+            Some(QueryError::MaskedColumn(_))
+        )
+    {
         "blocked"
     } else if QueryError::is_timeout(e) {
         "timeout"
     } else {
         "error"
+    }
+}
+
+/// A database error can echo a value (`invalid input syntax for type integer:
+/// "bob@x.com"`). When the query read a masked or unknown column, the text is
+/// replaced, keeping only the SQLSTATE if the driver gave one. Timeouts, busy
+/// pools, refusals and audit failures carry no values and pass through.
+fn scrub_error(e: anyhow::Error, plan: &Plan) -> anyhow::Error {
+    if !plan.touched()
+        || e.downcast_ref::<QueryError>().is_some()
+        || e.downcast_ref::<PolicyError>().is_some()
+        || e.downcast_ref::<AuditError>().is_some()
+    {
+        return e;
+    }
+    let code = e
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|s| s.as_database_error())
+        .and_then(|d| d.code().map(|c| c.to_string()));
+    match code {
+        Some(c) if c.chars().all(|ch| ch.is_ascii_alphanumeric()) => anyhow::anyhow!(
+            "database error (detail hidden: the query reads masked columns), SQLSTATE {c}"
+        ),
+        _ => anyhow::anyhow!("database error (detail hidden: the query reads masked columns)"),
     }
 }

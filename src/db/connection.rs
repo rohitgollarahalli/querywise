@@ -37,6 +37,10 @@ pub enum QueryError {
     )]
     Timeout { after: Duration },
     /// No connection was free within the pool's acquire timeout.
+    /// The query was refused because it uses a masked column to filter or
+    /// sort (see `mask_filters` in config.toml). It never ran.
+    #[error("{0}")]
+    MaskedColumn(String),
     #[error("the database is still busy (maybe with an earlier query that timed out); try again in a moment")]
     Busy,
 }
