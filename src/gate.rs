@@ -32,6 +32,8 @@ pub struct Gate {
     /// The schema as last read: masking needs it to know what a name means.
     /// `None` until `schema()` has succeeded, and then everything is masked.
     catalog: Mutex<Option<Arc<SchemaInfo>>>,
+    /// Rules that matched nothing in the schema as last read.
+    mask_warnings: Mutex<Vec<String>>,
     mask_key_path: Option<PathBuf>,
     mask_key: OnceLock<Option<MaskKey>>,
     /// The person at the keyboard may switch masks off (the TUI only).
@@ -50,6 +52,7 @@ impl Gate {
             locked: None,
             masks: MaskConfig::default(),
             catalog: Mutex::new(None),
+            mask_warnings: Mutex::new(Vec::new()),
             mask_key_path: None,
             mask_key: OnceLock::new(),
             unmask_allowed: false,
@@ -72,6 +75,18 @@ impl Gate {
 
     pub fn masks_active(&self) -> bool {
         self.masks.is_active()
+    }
+
+    /// One line for each `[[mask]]` rule (or column pattern of one) that
+    /// matched nothing in the schema as last read by `schema()`. Such a rule
+    /// masks nothing in this database: usually a misspelt name. The caller
+    /// must show these; the gate cannot tell a typo from a rule meant for
+    /// another database, so it does not refuse.
+    pub fn mask_warnings(&self) -> Vec<String> {
+        self.mask_warnings
+            .lock()
+            .map(|w| w.clone())
+            .unwrap_or_default()
     }
 
     /// Lets `set_masks_off` work. Only the interactive TUI calls this: `-e`
@@ -188,6 +203,9 @@ impl Gate {
         let mut outcome = self.db.introspect().await;
         if let Ok(schema) = outcome.as_mut() {
             self.mark_masked(schema);
+            if let Ok(mut w) = self.mask_warnings.lock() {
+                *w = self.masks.unmatched(schema);
+            }
             if let Ok(mut c) = self.catalog.lock() {
                 *c = Some(Arc::new(schema.clone()));
             }

@@ -134,3 +134,50 @@ fn a_mask_typo_stops_the_query_instead_of_turning_masking_off() {
     assert!(!o.status.success());
     assert!(!text(&o).contains(CANARY));
 }
+
+#[test]
+fn a_misspelt_key_without_mask_in_it_stops_the_query() {
+    let d = seeded(
+        "msak",
+        "[[msak]]\ntable = \"users\"\ncolumns = [\"email\"]\n",
+    );
+    let o = qw(&d, &["-e", "SELECT id, email FROM users"]);
+    assert!(!o.status.success());
+    let t = text(&o);
+    assert!(!t.contains(CANARY), "{t}");
+    assert!(t.contains("unknown key `msak`"), "{t}");
+}
+
+#[test]
+fn a_rule_that_matches_nothing_warns_on_stderr() {
+    // The table name is misspelt: nothing is masked, and stderr says so.
+    let d = seeded(
+        "nomatch",
+        "[[mask]]\ntable = \"user\"\ncolumns = [\"email\"]\n",
+    );
+    let o = qw(&d, &["-e", "SELECT id FROM users"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        err.contains("warning: mask rule matches nothing") && err.contains("table = \"user\""),
+        "{err}"
+    );
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("warning"));
+    // A misspelt column.
+    config(
+        &d,
+        "[[mask]]\ntable = \"users\"\ncolumns = [\"e-mail\", \"name\"]\n",
+    );
+    let o = qw(&d, &["-e", "SELECT id FROM users"]);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        err.contains("\"e-mail\"") && err.contains("matches no"),
+        "{err}"
+    );
+    assert!(!err.contains("\"name\""), "{err}");
+    // A rule that matches says nothing.
+    config(&d, RULES);
+    let o = qw(&d, &["-e", "SELECT id FROM users"]);
+    assert!(o.status.success());
+    assert!(o.stderr.is_empty(), "{}", text(&o));
+}

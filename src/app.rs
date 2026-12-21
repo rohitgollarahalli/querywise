@@ -140,6 +140,9 @@ impl App {
             Err(e) => return Err(e),
         };
         let table_count = schema.tables.len();
+        // A rule that matches nothing masks nothing: say so where it cannot
+        // be missed (`-e` prints the same lines to stderr).
+        let mask_warnings = db.mask_warnings();
         let mut chat_messages = vec![ChatMessage {
             role: "info".to_string(),
             content: format!(
@@ -152,6 +155,11 @@ impl App {
         for warning in [config_warning, bookmark_warning, schema_error]
             .into_iter()
             .flatten()
+            .chain(
+                mask_warnings
+                    .iter()
+                    .map(|w| format!("Mask rule matches nothing: {w}")),
+            )
         {
             chat_messages.push(ChatMessage {
                 role: "error".to_string(),
@@ -175,7 +183,16 @@ impl App {
             selected_table: 0,
             result_scroll: 0,
             schema_scroll: 0,
-            status: format!("Connected to {} | {} tables", conn_url, table_count),
+            status: if mask_warnings.is_empty() {
+                format!("Connected to {} | {} tables", conn_url, table_count)
+            } else {
+                format!(
+                    "WARNING: {} mask rule{} match nothing (see chat) | {} tables",
+                    mask_warnings.len(),
+                    if mask_warnings.len() == 1 { "" } else { "s" },
+                    table_count
+                )
+            },
             should_quit: false,
             cursor_pos: 0,
             query_history,
@@ -204,6 +221,9 @@ impl App {
     }
 
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
+        for w in self.db.mask_warnings() {
+            eprintln!("warning: mask rule matches nothing: {w}");
+        }
         let result = self.db.query(query, "cli").await?;
         println!("{}", result.columns.join("\t"));
         for row in &result.rows {

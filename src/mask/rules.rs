@@ -10,8 +10,11 @@
 //! ```
 //!
 //! Globs know `*` and `?` and compare case-insensitively against names from
-//! the catalog. Every mistake in a rule is an error, because a rule that
-//! silently does not apply is a leak.
+//! the catalog. Every mistake in how a rule is written is an error, because a
+//! rule that silently does not apply is a leak. A rule that is well formed
+//! but matches nothing in the connected database cannot be told from one
+//! meant for another database: [`MaskConfig::unmatched`] lists those so the
+//! caller can warn.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -62,6 +65,11 @@ pub struct Glob(Vec<char>);
 impl Glob {
     pub fn new(pattern: &str) -> Self {
         Glob(pattern.chars().flat_map(char::to_lowercase).collect())
+    }
+
+    /// The pattern, lower-cased.
+    pub fn text(&self) -> String {
+        self.0.iter().collect()
     }
 
     pub fn matches(&self, name: &str) -> bool {
@@ -174,6 +182,47 @@ impl MaskConfig {
         out
     }
 
+    /// One line for every rule, or column pattern of a rule, that matches
+    /// nothing in `schema`: such a rule masks nothing in this database, which
+    /// is what a misspelt name looks like.
+    pub fn unmatched(&self, schema: &crate::db::SchemaInfo) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, r) in self.rules.iter().enumerate() {
+            let n = i + 1;
+            let tables: Vec<_> = schema
+                .tables
+                .iter()
+                .filter(|t| Self::table_matches(r, t.schema.as_deref(), &t.name))
+                .collect();
+            if tables.is_empty() {
+                let schema_part = match &r.schema {
+                    Some(s) => format!("schema = \"{}\", ", s.text()),
+                    None => String::new(),
+                };
+                out.push(format!(
+                    "[[mask]] #{n} ({schema_part}table = \"{}\") matches no table in this \
+                     database, so it masks nothing here. Check the spelling.",
+                    r.table.text()
+                ));
+                continue;
+            }
+            for g in &r.columns {
+                let hit = tables
+                    .iter()
+                    .any(|t| t.columns.iter().any(|c| g.matches(&c.name)));
+                if !hit {
+                    out.push(format!(
+                        "[[mask]] #{n} (table = \"{}\"): the column pattern \"{}\" matches no \
+                         column, so it masks nothing here. Check the spelling.",
+                        r.table.text(),
+                        g.text()
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     pub fn is_trusted_relation(&self, schema: Option<&str>, table: &str) -> bool {
         self.trusted_relations.iter().any(|(s, t)| {
             t.matches(table)
@@ -266,17 +315,33 @@ pub const MASK_KEYS: [&str; 4] = [
     "mask_trusted_functions",
 ];
 
-/// An error for a top-level key that mentions `mask` but is not one of ours
-/// (`[[masks]]`, `mask_filter`): such a typo would silently turn masking off.
-pub fn check_keys(table: &toml::Table) -> Result<(), String> {
+/// An error for a top-level key that is not one config.toml knows (`known`).
+/// A misspelt `[[mask]]` (`[[masks]]`, `[[msak]]`) or `mask_filters` would
+/// otherwise be ignored, and masking would be off without a word.
+pub fn check_keys(table: &toml::Table, known: &[&str]) -> Result<(), String> {
     for k in table.keys() {
-        if k.to_ascii_lowercase().contains("mask") && !MASK_KEYS.contains(&k.as_str()) {
-            return Err(format!(
-                "unknown key `{}` (masking keys are: {})",
-                k,
-                MASK_KEYS.join(", ")
-            ));
+        if known.contains(&k.as_str()) {
+            continue;
         }
+        // A key is a name the user typed, but say it back only if it looks
+        // like one: nothing from the file that could be a secret is echoed.
+        let shown = if k.len() <= 40
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            format!("unknown key `{k}`")
+        } else {
+            "an unknown key".to_string()
+        };
+        return Err(if k.to_ascii_lowercase().contains("mask") {
+            format!("{shown} (masking keys are: {})", MASK_KEYS.join(", "))
+        } else {
+            format!(
+                "{shown} at the top level (known keys are: {}). If it is a misspelt masking \
+                 key, masking would be off",
+                known.join(", ")
+            )
+        });
     }
     Ok(())
 }
@@ -405,17 +470,25 @@ mod tests {
 
     #[test]
     fn config_mask_typos_in_top_level_keys_are_errors() {
-        for bad in [
-            "[[masks]]\ntable='t'\n",
-            "mask_filter='allow'\n",
-            "Mask2 = 1\n",
+        let known = ["max_rows", "mask", "mask_filters"];
+        for (bad, says) in [
+            ("[[masks]]\ntable='t'\n", "`masks`"),
+            ("mask_filter='allow'\n", "`mask_filter`"),
+            ("Mask2 = 1\n", "`Mask2`"),
+            // No "mask" in the name: still caught.
+            ("[[msak]]\ntable='t'\n", "`msak`"),
+            ("max_row = 5\n", "`max_row`"),
+            // A key that does not look like a name is not echoed.
+            ("\"sk-ant secret\" = 1\n", "an unknown key"),
         ] {
             let t: toml::Table = toml::from_str(bad).unwrap();
-            assert!(check_keys(&t).is_err(), "{bad}");
+            let e = check_keys(&t, &known).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+            assert!(!e.contains("secret"), "{e}");
         }
         let t: toml::Table =
             toml::from_str("mask_filters='allow'\n[[mask]]\ntable='t'\ncolumns=['a']\n").unwrap();
-        assert!(check_keys(&t).is_ok());
+        assert!(check_keys(&t, &known).is_ok());
     }
 
     #[test]

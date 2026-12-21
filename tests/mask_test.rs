@@ -426,3 +426,32 @@ async fn bypass_attempts_on_sqlite_never_show_the_canary() {
     let log = std::fs::read_to_string(d.p("audit.jsonl")).unwrap();
     assert!(!log.contains(CANARY));
 }
+
+#[tokio::test]
+async fn i7_rules_that_match_nothing_are_reported_after_the_schema_read() {
+    let d = Dir::new("i7");
+    let rules = "[[mask]]\ntable = \"user\"\ncolumns = [\"email\"]\n\
+                 [[mask]]\ntable = \"users\"\ncolumns = [\"e-mail\", \"ssn\"]\n\
+                 [[mask]]\nschema = \"other\"\ntable = \"users\"\ncolumns = [\"email\"]\n\
+                 [[mask]]\ntable = \"USERS\"\ncolumns = [\"EM*\"]\n";
+    let g = gate(&d, rules, false).await;
+    // Nothing is known before the schema is read.
+    assert!(g.mask_warnings().is_empty());
+    g.schema().await.unwrap();
+    let w = g.mask_warnings();
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!(
+        w[0].contains("#1") && w[0].contains("table = \"user\""),
+        "{w:?}"
+    );
+    assert!(w[1].contains("#2") && w[1].contains("\"e-mail\""), "{w:?}");
+    assert!(
+        w[2].contains("#3") && w[2].contains("schema = \"other\""),
+        "{w:?}"
+    );
+    // Rules that all match: no warning.
+    let d2 = Dir::new("i7-ok");
+    let g = gate(&d2, RULES, false).await;
+    g.schema().await.unwrap();
+    assert!(g.mask_warnings().is_empty(), "{:?}", g.mask_warnings());
+}
