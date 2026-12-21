@@ -28,6 +28,20 @@ pub struct AppConfig {
     /// Where the audit log goes. Missing or empty means
     /// `<data dir>/querywise/audit.jsonl`.
     pub audit_log: Option<String>,
+    /// Columns whose values must never leave the process unmasked. See
+    /// `crate::mask::rules`. Any mistake in a mask key stops all queries.
+    #[serde(default)]
+    pub mask: Vec<crate::mask::rules::RawMaskRule>,
+    /// `refuse` (default) or `allow`: what to do with a query that filters or
+    /// sorts on a masked column.
+    pub mask_filters: Option<crate::mask::MaskFilters>,
+    /// Views and tables outside the catalog that are known to hold nothing
+    /// sensitive (`table` or `schema.table`, globs).
+    #[serde(default)]
+    pub mask_trusted_relations: Vec<String>,
+    /// Extra functions that only transform their arguments.
+    #[serde(default)]
+    pub mask_trusted_functions: Vec<String>,
 }
 
 /// What `AppConfig::load_checked` found.
@@ -106,7 +120,7 @@ impl AppConfig {
     pub fn load_file(path: &std::path::Path) -> Result<Self, String> {
         let fail = |why: String| {
             format!(
-                "Cannot use {}: {}. QueryWise runs no queries while its config cannot be read, because it might turn auditing on. Fix the file or move it away, then start again.",
+                "Cannot use {}: {}. QueryWise runs no queries while its config cannot be read, because it might turn auditing or masking on. Fix the file or move it away, then start again.",
                 path.display(),
                 why
             )
@@ -118,7 +132,15 @@ impl AppConfig {
         };
         let content = String::from_utf8(bytes)
             .map_err(|_| fail("read error: the file is not valid UTF-8".to_string()))?;
-        Self::parse_for_warning(&content).map_err(fail)
+        let config = Self::parse_for_warning(&content).map_err(&fail)?;
+        // A mask key that does not mean what its author thinks is a leak, so
+        // it stops the queries like an unreadable file does. Keys are checked
+        // on the raw table too: serde would ignore a misspelt `[[masks]]`.
+        let table: toml::Table =
+            toml::from_str(&content).map_err(|_| fail("invalid TOML".to_string()))?;
+        crate::mask::rules::check_keys(&table).map_err(&fail)?;
+        config.resolved_masks().map_err(&fail)?;
+        Ok(config)
     }
 
     /// Parse config text. The error only says where and what kind of failure
@@ -162,6 +184,16 @@ impl AppConfig {
             Some(n) if n > 0 => n,
             _ => crate::db::DEFAULT_MAX_RESULT_BYTES,
         }
+    }
+
+    /// The validated masking policy; no rules means masking is off.
+    pub fn resolved_masks(&self) -> Result<crate::mask::MaskConfig, String> {
+        crate::mask::rules::resolve(
+            &self.mask,
+            self.mask_filters,
+            &self.mask_trusted_relations,
+            &self.mask_trusted_functions,
+        )
     }
 
     pub fn resolved_audit(&self) -> bool {
@@ -303,5 +335,40 @@ mod tests {
             config.resolve_provider(Some("openai".to_string())),
             "openai"
         );
+    }
+
+    #[test]
+    fn mask_config_loads_from_file_and_bad_mask_config_refuses_queries() {
+        let p = scratch("mask");
+        std::fs::write(
+            &p,
+            "mask_filters = \"allow\"\n[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n",
+        )
+        .unwrap();
+        let c = AppConfig::load_file(&p).unwrap();
+        let m = c.resolved_masks().unwrap();
+        assert!(m.is_active());
+        assert_eq!(m.filters, crate::mask::MaskFilters::Allow);
+        // Every mistake in a mask key stops the queries: it never falls back
+        // to "no masking".
+        for bad in [
+            "[[masks]]\ntable = \"users\"\ncolumns = [\"email\"]\n",
+            "mask_filter = \"allow\"\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nmode = \"hsah\"\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = []\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nkeep = 3\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nextra = 1\n",
+            "mask = \"users.email\"\n",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let e = AppConfig::load_file(&p).unwrap_err();
+            assert!(e.contains("runs no queries"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn no_mask_keys_means_masking_is_off() {
+        let c = AppConfig::default();
+        assert!(!c.resolved_masks().unwrap().is_active());
     }
 }

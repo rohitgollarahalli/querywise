@@ -1,0 +1,430 @@
+//! Mask rules from config.toml: which columns to hide, and how.
+//!
+//! ```toml
+//! [[mask]]
+//! schema  = "public"            # optional, glob
+//! table   = "users"             # required, glob
+//! columns = ["email", "phone*"] # required, non-empty, globs
+//! mode    = "redact"            # redact (default) | hash | partial
+//! keep    = 4                   # partial only: trailing characters kept, 1..=8
+//! ```
+//!
+//! Globs know `*` and `?` and compare case-insensitively against names from
+//! the catalog. Every mistake in a rule is an error, because a rule that
+//! silently does not apply is a leak.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// How one masked column is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskMode {
+    /// `***`
+    Redact,
+    /// `h:` and 12 hex characters of a keyed hash: equal values match.
+    Hash,
+    /// `***` and the last `n` characters (only for values of at least `2n`).
+    Partial(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RawMode {
+    Redact,
+    Hash,
+    Partial,
+}
+
+/// One `[[mask]]` table as written in config.toml.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawMaskRule {
+    pub schema: Option<String>,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub mode: Option<RawMode>,
+    pub keep: Option<i64>,
+}
+
+/// What `mask_filters` does with a query that uses a masked column to filter
+/// or sort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MaskFilters {
+    Refuse,
+    Allow,
+}
+
+/// A name pattern with `*` (any run) and `?` (one character), case-insensitive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glob(Vec<char>);
+
+impl Glob {
+    pub fn new(pattern: &str) -> Self {
+        Glob(pattern.chars().flat_map(char::to_lowercase).collect())
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        let text: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+        let (p, t) = (&self.0, &text);
+        let (mut pi, mut ti) = (0, 0);
+        let (mut star, mut mark) = (None, 0);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) && p[pi] != '*' {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MaskRule {
+    pub schema: Option<Glob>,
+    pub table: Glob,
+    pub columns: Vec<Glob>,
+    pub mode: MaskMode,
+}
+
+/// The validated masking policy. `MaskConfig::default()` has no rules, which
+/// switches the whole feature off.
+#[derive(Debug, Clone)]
+pub struct MaskConfig {
+    pub rules: Vec<MaskRule>,
+    pub filters: MaskFilters,
+    /// Relations (`table` or `schema.table`, globs) outside the catalog that
+    /// are known to hold nothing sensitive.
+    pub trusted_relations: Vec<(Option<Glob>, Glob)>,
+    /// Lower-case names of extra functions that only transform arguments.
+    pub trusted_functions: HashSet<String>,
+}
+
+impl Default for MaskConfig {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            filters: MaskFilters::Refuse,
+            trusted_relations: Vec::new(),
+            trusted_functions: HashSet::new(),
+        }
+    }
+}
+
+fn combine(a: Option<MaskMode>, b: MaskMode) -> Option<MaskMode> {
+    match a {
+        None => Some(b),
+        Some(x) if x == b => Some(x),
+        // Two rules disagree: the stricter reading wins.
+        Some(_) => Some(MaskMode::Redact),
+    }
+}
+
+impl MaskConfig {
+    pub fn is_active(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    fn table_matches(rule: &MaskRule, schema: Option<&str>, table: &str) -> bool {
+        if !rule.table.matches(table) {
+            return false;
+        }
+        match (&rule.schema, schema) {
+            (None, _) => true,
+            (Some(g), Some(s)) => g.matches(s),
+            // SQLite has no schemas; its only one is called "main".
+            (Some(g), None) => g.matches("main"),
+        }
+    }
+
+    /// The mode for `schema.table.column`, if any rule covers it.
+    pub fn mode_for(&self, schema: Option<&str>, table: &str, column: &str) -> Option<MaskMode> {
+        let mut out = None;
+        for r in &self.rules {
+            if Self::table_matches(r, schema, table) && r.columns.iter().any(|g| g.matches(column))
+            {
+                out = combine(out, r.mode);
+            }
+        }
+        out
+    }
+
+    /// The mode for a column of that name in any table (used where the table
+    /// is not known).
+    pub fn mode_for_name(&self, column: &str) -> Option<MaskMode> {
+        let mut out = None;
+        for r in &self.rules {
+            if r.columns.iter().any(|g| g.matches(column)) {
+                out = combine(out, r.mode);
+            }
+        }
+        out
+    }
+
+    pub fn is_trusted_relation(&self, schema: Option<&str>, table: &str) -> bool {
+        self.trusted_relations.iter().any(|(s, t)| {
+            t.matches(table)
+                && match (s, schema) {
+                    (None, _) => true,
+                    (Some(g), Some(x)) => g.matches(x),
+                    (Some(_), None) => false,
+                }
+        })
+    }
+}
+
+/// Everything wrong with the rules, as one message (config key names only,
+/// never values from the file).
+pub fn resolve(
+    rules: &[RawMaskRule],
+    filters: Option<MaskFilters>,
+    trusted_relations: &[String],
+    trusted_functions: &[String],
+) -> Result<MaskConfig, String> {
+    let mut out = MaskConfig {
+        filters: filters.unwrap_or(MaskFilters::Refuse),
+        ..MaskConfig::default()
+    };
+    for (i, r) in rules.iter().enumerate() {
+        let n = i + 1;
+        if r.table.trim().is_empty() {
+            return Err(format!("[[mask]] #{n}: `table` is empty"));
+        }
+        if r.schema.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(format!("[[mask]] #{n}: `schema` is empty"));
+        }
+        if r.columns.is_empty() {
+            return Err(format!("[[mask]] #{n}: `columns` must not be empty"));
+        }
+        if r.columns.iter().any(|c| c.trim().is_empty()) {
+            return Err(format!("[[mask]] #{n}: `columns` has an empty name"));
+        }
+        let mode = match (r.mode.unwrap_or(RawMode::Redact), r.keep) {
+            (RawMode::Partial, Some(k)) if (1..=8).contains(&k) => MaskMode::Partial(k as u8),
+            (RawMode::Partial, Some(_)) => {
+                return Err(format!("[[mask]] #{n}: `keep` must be 1 to 8"));
+            }
+            (RawMode::Partial, None) => {
+                return Err(format!(
+                    "[[mask]] #{n}: mode \"partial\" needs `keep` (1 to 8)"
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(format!(
+                    "[[mask]] #{n}: `keep` only applies to mode \"partial\""
+                ));
+            }
+            (RawMode::Redact, None) => MaskMode::Redact,
+            (RawMode::Hash, None) => MaskMode::Hash,
+        };
+        out.rules.push(MaskRule {
+            schema: r.schema.as_deref().map(Glob::new),
+            table: Glob::new(&r.table),
+            columns: r.columns.iter().map(|c| Glob::new(c)).collect(),
+            mode,
+        });
+    }
+    for t in trusted_relations {
+        let t = t.trim();
+        if t.is_empty() {
+            return Err("`mask_trusted_relations` has an empty name".to_string());
+        }
+        out.trusted_relations.push(match t.rsplit_once('.') {
+            Some((s, n)) if !s.is_empty() && !n.is_empty() => (Some(Glob::new(s)), Glob::new(n)),
+            Some(_) => return Err("`mask_trusted_relations` has a malformed name".to_string()),
+            None => (None, Glob::new(t)),
+        });
+    }
+    for f in trusted_functions {
+        let f = f.trim();
+        if f.is_empty() {
+            return Err("`mask_trusted_functions` has an empty name".to_string());
+        }
+        out.trusted_functions.insert(f.to_ascii_lowercase());
+    }
+    Ok(out)
+}
+
+/// The top-level keys config.toml may hold that start with `mask`.
+pub const MASK_KEYS: [&str; 4] = [
+    "mask",
+    "mask_filters",
+    "mask_trusted_relations",
+    "mask_trusted_functions",
+];
+
+/// An error for a top-level key that mentions `mask` but is not one of ours
+/// (`[[masks]]`, `mask_filter`): such a typo would silently turn masking off.
+pub fn check_keys(table: &toml::Table) -> Result<(), String> {
+    for k in table.keys() {
+        if k.to_ascii_lowercase().contains("mask") && !MASK_KEYS.contains(&k.as_str()) {
+            return Err(format!(
+                "unknown key `{}` (masking keys are: {})",
+                k,
+                MASK_KEYS.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<MaskConfig, String> {
+        #[derive(Deserialize)]
+        struct T {
+            #[serde(default)]
+            mask: Vec<RawMaskRule>,
+            mask_filters: Option<MaskFilters>,
+            #[serde(default)]
+            mask_trusted_relations: Vec<String>,
+            #[serde(default)]
+            mask_trusted_functions: Vec<String>,
+        }
+        let t: T = toml::from_str(text).map_err(|e| e.to_string())?;
+        resolve(
+            &t.mask,
+            t.mask_filters,
+            &t.mask_trusted_relations,
+            &t.mask_trusted_functions,
+        )
+    }
+
+    #[test]
+    fn config_issue_example_parses() {
+        let c = parse(
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\", \"phone\"]\nmode = \"redact\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.rules.len(), 1);
+        assert_eq!(c.mode_for(None, "users", "email"), Some(MaskMode::Redact));
+        assert_eq!(
+            c.mode_for(Some("public"), "users", "phone"),
+            Some(MaskMode::Redact)
+        );
+        assert_eq!(c.mode_for(None, "users", "id"), None);
+        assert_eq!(c.mode_for(None, "orders", "email"), None);
+        assert_eq!(c.filters, MaskFilters::Refuse);
+    }
+
+    #[test]
+    fn config_no_rules_means_off() {
+        assert!(!parse("").unwrap().is_active());
+    }
+
+    #[test]
+    fn config_hash_and_partial() {
+        let c = parse(
+            "[[mask]]\ntable='t'\ncolumns=['a']\nmode='hash'\n[[mask]]\ntable='t'\ncolumns=['b']\nmode='partial'\nkeep=4\n",
+        )
+        .unwrap();
+        assert_eq!(c.mode_for(None, "t", "a"), Some(MaskMode::Hash));
+        assert_eq!(c.mode_for(None, "t", "b"), Some(MaskMode::Partial(4)));
+    }
+
+    #[test]
+    fn config_globs_and_case() {
+        let c =
+            parse("[[mask]]\nschema='pub*'\ntable='User?'\ncolumns=['phone*','*_ssn']\n").unwrap();
+        assert!(c
+            .mode_for(Some("public"), "users", "PHONE_NUMBER")
+            .is_some());
+        assert!(c.mode_for(Some("PUBLIC"), "USERS", "home_ssn").is_some());
+        assert!(c.mode_for(Some("private"), "users", "phone").is_none());
+        assert!(c.mode_for(Some("public"), "user", "phone").is_none());
+        // A rule with a schema never skips a SQLite table (schema "main").
+        let c = parse("[[mask]]\nschema='main'\ntable='t'\ncolumns=['a']\n").unwrap();
+        assert!(c.mode_for(None, "t", "a").is_some());
+    }
+
+    #[test]
+    fn config_glob_matcher_edge_cases() {
+        for (p, s, want) in [
+            ("*", "", true),
+            ("a*b*c", "aXXbYYc", true),
+            ("a*b*c", "aXXbYY", false),
+            ("a?c", "abc", true),
+            ("a?c", "ac", false),
+            ("**x", "x", true),
+            ("", "", true),
+            ("", "a", false),
+        ] {
+            assert_eq!(Glob::new(p).matches(s), want, "{p} vs {s}");
+        }
+        // No catastrophic backtracking.
+        let long = "a".repeat(5000);
+        assert!(!Glob::new("*a*a*a*a*a*b").matches(&long));
+    }
+
+    #[test]
+    fn config_bad_rules_are_errors() {
+        for bad in [
+            "[[mask]]\ntable='t'\ncolumns=['a']\nbogus=1\n",
+            "[[mask]]\ntable='t'\ncolumns=['a']\nmode='hsah'\n",
+            "[[mask]]\ntable='t'\ncolumns=[]\n",
+            "[[mask]]\ntable='t'\ncolumns=['']\n",
+            "[[mask]]\ntable=''\ncolumns=['a']\n",
+            "[[mask]]\ncolumns=['a']\n",
+            "[[mask]]\ntable='t'\n",
+            "[[mask]]\ntable='t'\ncolumns=['a']\nmode='partial'\n",
+            "[[mask]]\ntable='t'\ncolumns=['a']\nmode='partial'\nkeep=0\n",
+            "[[mask]]\ntable='t'\ncolumns=['a']\nmode='partial'\nkeep=9\n",
+            "[[mask]]\ntable='t'\ncolumns=['a']\nmode='hash'\nkeep=4\n",
+            "[[mask]]\ntable='t'\ncolumns=['a']\nkeep=4\n",
+            "mask_filters='sometimes'\n",
+            "mask_trusted_relations=['']\n",
+            "mask_trusted_functions=['']\n",
+        ] {
+            assert!(parse(bad).is_err(), "should fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn config_conflicting_rules_take_the_stricter_mode() {
+        let c = parse(
+            "[[mask]]\ntable='t'\ncolumns=['a']\nmode='hash'\n[[mask]]\ntable='*'\ncolumns=['a']\n",
+        )
+        .unwrap();
+        assert_eq!(c.mode_for(None, "t", "a"), Some(MaskMode::Redact));
+    }
+
+    #[test]
+    fn config_mask_typos_in_top_level_keys_are_errors() {
+        for bad in [
+            "[[masks]]\ntable='t'\n",
+            "mask_filter='allow'\n",
+            "Mask2 = 1\n",
+        ] {
+            let t: toml::Table = toml::from_str(bad).unwrap();
+            assert!(check_keys(&t).is_err(), "{bad}");
+        }
+        let t: toml::Table =
+            toml::from_str("mask_filters='allow'\n[[mask]]\ntable='t'\ncolumns=['a']\n").unwrap();
+        assert!(check_keys(&t).is_ok());
+    }
+
+    #[test]
+    fn config_trust_lists() {
+        let c = parse("mask_trusted_relations=['reporting.daily','Plain']\nmask_trusted_functions=['My_Round']\nmask_filters='allow'\n").unwrap();
+        assert!(c.is_trusted_relation(Some("reporting"), "daily"));
+        assert!(!c.is_trusted_relation(Some("other"), "daily"));
+        assert!(c.is_trusted_relation(None, "plain"));
+        assert!(c.trusted_functions.contains("my_round"));
+        assert_eq!(c.filters, MaskFilters::Allow);
+    }
+}
