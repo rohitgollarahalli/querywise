@@ -187,9 +187,9 @@ fn per_column(segs: &[Seg], cfg: &MaskConfig, headers: &[String]) -> Option<Vec<
         match seg {
             Seg::Col { action, plain } => {
                 if let Some(name) = plain {
-                    if !headers[pos].eq_ignore_ascii_case(name)
-                        && headers[pos].to_lowercase() != name.to_lowercase()
-                    {
+                    // ASCII case only: every database reports a name it
+                    // was given, at most with its ASCII letters folded.
+                    if !headers[pos].eq_ignore_ascii_case(name) {
                         return None;
                     }
                 }

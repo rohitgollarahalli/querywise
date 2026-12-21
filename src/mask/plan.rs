@@ -31,14 +31,17 @@
 //! and every subquery inside them, before anything further out), a sibling
 //! in FROM that may not be visible, and a later
 //! entry of a WITH list are readings the database may or may not take, so
-//! the search continues outwards and the result covers all of them.
+//! the search continues outwards and the result covers all of them. The
+//! same holds for comparing names (`same_name`): two names that some
+//! database takes for one are a possible match, and only a match this
+//! database surely makes settles anything.
 
 use super::functions::is_pure;
 use super::rules::{MaskConfig, MaskFilters, MaskMode};
 use crate::db::{SchemaInfo, TableKind};
 use crate::policy::DbKind;
 use sqlparser::ast::{
-    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Join,
+    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join,
     JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, OrderByKind, Query,
     Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
     Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor,
@@ -217,6 +220,7 @@ fn analyse(
     if statements.len() != 1 {
         return None;
     }
+    FOLD_UNQUOTED.with(|f| f.set(kind == DbKind::Postgres));
     let mut an = Analyzer::new(kind, catalog, cfg);
     let mode = match &statements[0] {
         Statement::Query(q) => match an.query(q) {
@@ -374,6 +378,9 @@ struct Relation {
     opq: Option<Opq>,
     /// The table name for rule matching on opaque (trusted) relations.
     trusted: bool,
+    /// Columns that only some of the tables the name can mean have (the same
+    /// table name in two schemas): never enough to settle a name.
+    some: Vec<Col>,
 }
 
 #[derive(Debug, Default)]
@@ -443,10 +450,25 @@ struct Analyzer<'a> {
     touched: bool,
 }
 
+thread_local! {
+    /// PostgreSQL folds an identifier written without quotes to lower case
+    /// before it looks it up. Set for the analysis thread in `analyse`.
+    static FOLD_UNQUOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An identifier as the database will look it up.
+fn ident(i: &Ident) -> String {
+    if i.quote_style.is_none() && FOLD_UNQUOTED.with(|f| f.get()) {
+        i.value.to_ascii_lowercase()
+    } else {
+        i.value.clone()
+    }
+}
+
 fn part_str(p: &ObjectNamePart) -> String {
     match p {
-        ObjectNamePart::Identifier(i) => i.value.clone(),
-        ObjectNamePart::Function(f) => f.name.value.clone(),
+        ObjectNamePart::Identifier(i) => ident(i),
+        ObjectNamePart::Function(f) => ident(&f.name),
     }
 }
 
@@ -457,10 +479,65 @@ fn name_parts(n: &ObjectName) -> Vec<String> {
 /// A bare column reference: `a` or `t.a`, not parenthesised.
 fn bare_ref(e: &Expr) -> Option<Vec<String>> {
     match e {
-        Expr::Identifier(i) => Some(vec![i.value.clone()]),
-        Expr::CompoundIdentifier(v) => Some(v.iter().map(|i| i.value.clone()).collect()),
+        Expr::Identifier(i) => Some(vec![ident(i)]),
+        Expr::CompoundIdentifier(v) => Some(v.iter().map(ident).collect()),
         _ => None,
     }
+}
+
+/// Whether two names are the same name to the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Same {
+    No,
+    /// Under some way of comparing names that a database we may face uses,
+    /// but not surely under the one this database uses.
+    Maybe,
+    Sure,
+}
+
+/// Compares a name in the query with a candidate (`relation`: table names
+/// and aliases, else column names).
+///
+/// The databases differ: SQLite ignores the case of ASCII letters only, so
+/// `"É"` and `"é"` are two names; PostgreSQL compares exactly once unquoted
+/// names are folded (`ident`); MySQL ignores case and accents in column
+/// names, and compares table aliases exactly on some systems. `Sure` is only
+/// given when this database surely takes the two for one name; `Maybe` when
+/// any of these ways of comparing would. A `Sure` candidate settles what a
+/// name means, a `Maybe` one is only one more reading.
+fn same_name(kind: DbKind, a: &str, b: &str, relation: bool) -> Same {
+    let ascii = a.eq_ignore_ascii_case(b);
+    let sure = match kind {
+        DbKind::Sqlite => ascii,
+        DbKind::Postgres => a == b,
+        DbKind::MySql if relation => a == b,
+        DbKind::MySql => ascii && a.is_ascii() && b.is_ascii(),
+    };
+    if sure {
+        return Same::Sure;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        // Every way of comparing agrees on ASCII up to letter case.
+        return if ascii { Same::Maybe } else { Same::No };
+    }
+    let loose = ascii
+        || a.to_lowercase() == b.to_lowercase()
+        || a.to_uppercase() == b.to_uppercase()
+        // Accent-insensitive collations: nothing short of the collation
+        // itself says which names outside ASCII are equal.
+        || (kind == DbKind::MySql && !(a.is_ascii() && b.is_ascii()));
+    if loose {
+        Same::Maybe
+    } else {
+        Same::No
+    }
+}
+
+/// `x` for a name of the form `x:N`, which is what SQLite calls the second
+/// and later of several output columns named `x`.
+fn numbered_base(name: &str) -> Option<&str> {
+    let (base, n) = name.rsplit_once(':')?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(base)
 }
 
 fn opts_plain(o: &WildcardAdditionalOptions) -> bool {
@@ -641,7 +718,7 @@ impl<'a> Analyzer<'a> {
             }
         }
         if found.is_none() && n == 1 && self.kind == DbKind::Sqlite {
-            let l = parts[0].to_lowercase();
+            let l = parts[0].to_ascii_lowercase();
             if matches!(l.as_str(), "rowid" | "_rowid_" | "oid") && self.has_scope_rel() {
                 found = Some(Taint::default());
             }
@@ -653,19 +730,30 @@ impl<'a> Analyzer<'a> {
         self.scopes.iter().any(|s| !s.rels.is_empty())
     }
 
+    fn same(&self, a: &str, b: &str, relation: bool) -> Same {
+        same_name(self.kind, a, b, relation)
+    }
+
     /// What `name` (or `qualifier.name`) can refer to, innermost scope first.
     ///
-    /// Only a column a relation lists by name settles the search. Everything
-    /// else is a reading the database may or may not take, so it is kept and
-    /// the search goes on outwards: a relation whose columns we cannot list
-    /// (it may not have the column at all), an output alias (only some
-    /// clauses and dialects see those), and a relation that may not be
-    /// visible from here (`Scope::soft_from`). The result covers every
-    /// reading, so a name is never clearer than the least clear thing it can
-    /// mean.
+    /// Only one thing settles the search: a column that a relation lists
+    /// under a name this database surely takes for `name`, in a relation
+    /// that is surely visible and, for a qualified name, surely the one the
+    /// qualifier means. Everything else is a reading the database may or may
+    /// not take, so it is kept and the search goes on outwards:
+    ///
+    /// - a column or relation whose name is the same only under some other
+    ///   way of comparing names (`Same::Maybe`);
+    /// - a relation whose columns we cannot list (it may not have the column);
+    /// - a relation the qualifier names that lists no such column, and a
+    ///   name of SQLite's `x:N` form next to a column `x`: we do not model
+    ///   what that means, so it is unknown;
+    /// - an output alias (only some clauses and dialects see those);
+    /// - a relation that may not be visible from here (`Scope::soft_from`).
+    ///
+    /// The result covers every reading, so a name is never clearer than the
+    /// least clear thing it can mean.
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Option<Taint> {
-        let lname = name.to_lowercase();
-        let q = qualifier.map(str::to_lowercase);
         let mut soft: Vec<Taint> = Vec::new();
         let maybe = |t: Taint, soft: &mut Vec<Taint>| {
             if !soft.contains(&t) {
@@ -683,6 +771,7 @@ impl<'a> Analyzer<'a> {
             };
             Some(rest.iter().fold(first, |a, b| a.union(*b)))
         };
+        let base = numbered_base(name);
         for scope in self.scopes.iter().rev() {
             let mut hit: Option<Taint> = None;
             let add = |t: Taint, hit: &mut Option<Taint>| {
@@ -692,35 +781,62 @@ impl<'a> Analyzer<'a> {
                 });
             };
             for (i, rel) in scope.rels.iter().enumerate() {
-                if let Some(q) = &q {
-                    if &rel.name != q {
-                        continue;
+                let mut certain = scope.soft_from.is_none_or(|from| i < from);
+                if let Some(q) = qualifier {
+                    match self.same(&rel.name, q, true) {
+                        Same::No => continue,
+                        Same::Maybe => certain = false,
+                        Same::Sure => {}
                     }
                 }
-                let visible = scope.soft_from.is_none_or(|from| i < from);
+                let mut found = false;
                 for c in &rel.cols {
-                    if c.name.to_lowercase() == lname {
-                        if visible {
+                    match self.same(&c.name, name, false) {
+                        Same::No => {
+                            if base.is_some_and(|b| self.same(&c.name, b, false) != Same::No) {
+                                maybe(Taint::unknown(), &mut soft);
+                                found = true;
+                            }
+                        }
+                        Same::Sure if certain => {
                             add(c.taint, &mut hit);
-                        } else {
+                            found = true;
+                        }
+                        _ => {
                             maybe(c.taint, &mut soft);
+                            found = true;
                         }
                     }
                 }
+                // Columns only some of the tables this name can mean have.
+                for c in &rel.some {
+                    if self.same(&c.name, name, false) != Same::No {
+                        maybe(c.taint, &mut soft);
+                        found = true;
+                    }
+                }
                 if let Some(o) = &rel.opq {
-                    maybe(self.opq_taint(o, &lname), &mut soft);
+                    maybe(self.opq_taint(o, name), &mut soft);
+                    found = true;
+                }
+                if !found && qualifier.is_some() {
+                    // The qualifier names this relation and we know no such
+                    // column of it: not something to guess around.
+                    maybe(Taint::unknown(), &mut soft);
                 }
             }
             // The output aliases of this SELECT. They stay readable from
             // every subquery inside it, however deep: SQLite looks at them
             // right after the tables of the same SELECT and before anything
             // further out.
-            if q.is_none() {
+            if qualifier.is_none() {
                 match &scope.alias {
                     Some(ctx) => {
                         for (n, t) in &ctx.named {
-                            if *n == lname {
+                            if self.same(n, name, false) != Same::No {
                                 maybe(*t, &mut soft);
+                            } else if base.is_some_and(|b| self.same(n, b, false) != Same::No) {
+                                maybe(Taint::unknown(), &mut soft);
                             }
                         }
                     }
@@ -729,7 +845,12 @@ impl<'a> Analyzer<'a> {
                     // SELECT wins over its alias; without one, the name may
                     // be the alias, whose taint is not known yet.
                     None => {
-                        if hit.is_none() && scope.pending.contains(&lname) {
+                        if hit.is_none()
+                            && scope.pending.iter().any(|p| {
+                                self.same(p, name, false) != Same::No
+                                    || base.is_some_and(|b| self.same(p, b, false) != Same::No)
+                            })
+                        {
                             maybe(Taint::unknown(), &mut soft);
                         }
                     }
@@ -750,43 +871,47 @@ impl<'a> Analyzer<'a> {
         fold(&soft)
     }
 
-    /// A column called `lname` in a relation whose columns we cannot list,
+    /// A column called `name` in a relation whose columns we cannot list,
     /// if it has one.
-    fn opq_taint(&self, o: &Opq, lname: &str) -> Taint {
+    fn opq_taint(&self, o: &Opq, name: &str) -> Taint {
         if o.unknown {
             return Taint::unknown();
         }
-        if o.names.iter().any(|n| n == lname) {
-            return Taint {
-                masked: true,
-                ..Taint::default()
-            };
-        }
-        if let Some(m) = self.cfg.mode_for_name(lname) {
-            return Taint {
-                masked: true,
-                direct: Some(m),
-                ..Taint::default()
-            };
+        // `email:1` is a second column called `email`.
+        for n in [Some(name), numbered_base(name)].into_iter().flatten() {
+            if o.names.iter().any(|m| self.same(m, n, false) != Same::No) {
+                return Taint {
+                    masked: true,
+                    ..Taint::default()
+                };
+            }
+            if let Some(m) = self.cfg.mode_for_name(n) {
+                return Taint {
+                    masked: true,
+                    direct: if n == name { Some(m) } else { None },
+                    ..Taint::default()
+                };
+            }
         }
         Taint::default()
     }
 
     /// `u` where `u` is a relation alias: every column of it.
     fn whole_row(&self, name: &str) -> Option<Taint> {
-        let l = name.to_lowercase();
         let mut soft: Option<Taint> = None;
         for scope in self.scopes.iter().rev() {
             let mut hit: Option<Taint> = None;
             for (i, rel) in scope.rels.iter().enumerate() {
-                if rel.name != l {
+                let same = self.same(&rel.name, name, true);
+                if same == Same::No {
                     continue;
                 }
                 let t = self.rel_taint(rel);
-                if scope.soft_from.is_none_or(|from| i < from) {
+                if same == Same::Sure && scope.soft_from.is_none_or(|from| i < from) {
                     hit = Some(hit.unwrap_or_default().union(t));
                 } else {
-                    // Maybe not visible from here: see `lookup`.
+                    // Maybe not this relation, or not visible from here: see
+                    // `lookup`.
                     soft = Some(soft.unwrap_or_default().union(t));
                 }
             }
@@ -799,7 +924,7 @@ impl<'a> Analyzer<'a> {
 
     fn rel_taint(&self, rel: &Relation) -> Taint {
         let mut t = Taint::default();
-        for c in &rel.cols {
+        for c in rel.cols.iter().chain(&rel.some) {
             t = t.union(c.taint);
         }
         if let Some(o) = &rel.opq {
@@ -889,7 +1014,7 @@ impl<'a> Analyzer<'a> {
         let first = self.ctes.len();
         for cte in &w.cte_tables {
             self.ctes.push(Cte {
-                name: cte.alias.name.value.to_lowercase(),
+                name: ident(&cte.alias.name),
                 out: vec![Item::Opq(Opq {
                     unknown: true,
                     names: vec![],
@@ -1285,7 +1410,7 @@ impl<'a> Analyzer<'a> {
         self.kind == DbKind::Sqlite
             && parts.len() == 1
             && matches!(
-                parts[0].to_lowercase().as_str(),
+                parts[0].to_ascii_lowercase().as_str(),
                 "rowid" | "_rowid_" | "oid"
             )
             && self.lookup(None, &parts[0]).is_none()
@@ -1316,7 +1441,7 @@ impl<'a> Analyzer<'a> {
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let t = self.item(expr)?;
                     out.push(Item::Col(OutCol {
-                        name: alias.value.clone(),
+                        name: ident(alias),
                         taint: t,
                         plain: None,
                     }));
@@ -1336,7 +1461,7 @@ impl<'a> Analyzer<'a> {
                         SelectItemQualifiedWildcardKind::ObjectName(n) => {
                             let parts = name_parts(n);
                             let rel = parts.last().cloned().ok_or(Fail)?;
-                            self.star(Some(rel.to_lowercase()), &mut out)?;
+                            self.star(Some(rel), &mut out)?;
                         }
                         SelectItemQualifiedWildcardKind::Expr(_) => return Err(Fail),
                     }
@@ -1350,13 +1475,21 @@ impl<'a> Analyzer<'a> {
     fn star(&mut self, rel: Option<String>, out: &mut Out) -> R<()> {
         let scope = self.scopes.last().ok_or(Fail)?;
         let merged = rel.is_none() && scope.merged;
+        let kind = self.kind;
+        let how = |r: &Relation| match &rel {
+            Some(q) => same_name(kind, &r.name, q, true),
+            None => Same::Sure,
+        };
+        // `q.*` where it is not sure which relations `q` means: no telling
+        // which columns come back.
+        let unsure = scope.rels.iter().any(|r| how(r) == Same::Maybe);
         let rels: Vec<Relation> = scope
             .rels
             .iter()
-            .filter(|r| rel.as_ref().is_none_or(|q| &r.name == q))
+            .filter(|r| how(r) == Same::Sure)
             .cloned()
             .collect();
-        if rel.is_some() && rels.is_empty() {
+        if rel.is_some() && (rels.is_empty() || unsure) {
             out.push(Item::Opq(Opq {
                 unknown: true,
                 names: vec![],
@@ -1383,7 +1516,7 @@ impl<'a> Analyzer<'a> {
             return Ok(());
         }
         for r in rels {
-            if r.opq.is_none() {
+            if r.opq.is_none() && r.some.is_empty() {
                 for c in &r.cols {
                     self.note(c.taint);
                     out.push(Item::Col(OutCol {
@@ -1396,6 +1529,7 @@ impl<'a> Analyzer<'a> {
                 let o = r.opq.clone().unwrap_or_default();
                 // Columns known by name sit inside the opaque stretch too.
                 let mut o = o;
+                o.unknown |= !r.some.is_empty();
                 for c in &r.cols {
                     if c.taint.unknown {
                         o.unknown = true;
@@ -1469,7 +1603,7 @@ impl<'a> Analyzer<'a> {
             Some(JoinConstraint::Using(cols) | JoinConstraint::UsingAlias(cols, _)) => {
                 for c in cols {
                     let name = name_parts(c).last().cloned().ok_or(Fail)?;
-                    self.using_column(&name.to_lowercase(), left);
+                    self.using_column(&name, left);
                 }
                 if let Some(s) = self.scopes.last_mut() {
                     s.merged = true;
@@ -1488,7 +1622,7 @@ impl<'a> Analyzer<'a> {
 
     /// `USING (name)` is `left.name = right.name`: held to the same rule as
     /// an equality in ON. `left` is how many relations the left side has.
-    fn using_column(&mut self, lname: &str, left: usize) {
+    fn using_column(&mut self, name: &str, left: usize) {
         let Some(scope) = self.scopes.last() else {
             return;
         };
@@ -1496,14 +1630,21 @@ impl<'a> Analyzer<'a> {
         let mut unlisted = false;
         for (i, rel) in scope.rels.iter().enumerate() {
             let side = &mut sides[usize::from(i >= left)];
-            for c in &rel.cols {
-                if c.name.to_lowercase() == lname {
-                    side.push(c.taint);
+            for c in rel.cols.iter().chain(&rel.some) {
+                match self.same(&c.name, name, false) {
+                    Same::No => {}
+                    Same::Sure => side.push(c.taint),
+                    // Maybe this column, maybe not: no join key.
+                    Same::Maybe => {
+                        unlisted = true;
+                        side.push(c.taint);
+                    }
                 }
             }
+            unlisted |= !rel.some.is_empty();
             if let Some(o) = &rel.opq {
                 unlisted = true;
-                side.push(self.opq_taint(o, lname));
+                side.push(self.opq_taint(o, name));
             }
         }
         let all: Vec<Taint> = sides.iter().flatten().copied().collect();
@@ -1529,7 +1670,11 @@ impl<'a> Analyzer<'a> {
         let Some(scope) = self.scopes.last() else {
             return;
         };
-        if scope.rels.iter().any(|r| r.opq.is_some()) {
+        if scope
+            .rels
+            .iter()
+            .any(|r| r.opq.is_some() || !r.some.is_empty())
+        {
             // The shared names are not known: any masked column may be one.
             let tainted = scope.rels.iter().any(|r| !self.rel_taint(r).is_clear());
             if tainted {
@@ -1537,14 +1682,18 @@ impl<'a> Analyzer<'a> {
             }
             return;
         }
-        let names = |rels: &[Relation]| -> Vec<String> {
-            rels.iter()
-                .flat_map(|r| r.cols.iter().map(|c| c.name.to_lowercase()))
-                .collect()
-        };
         let (l, r) = scope.rels.split_at(left.min(scope.rels.len()));
-        let right = names(r);
-        let shared: Vec<String> = names(l).into_iter().filter(|n| right.contains(n)).collect();
+        let kind = self.kind;
+        let shared: Vec<String> = l
+            .iter()
+            .flat_map(|rel| rel.cols.iter())
+            .filter(|c| {
+                r.iter()
+                    .flat_map(|rel| rel.cols.iter())
+                    .any(|d| same_name(kind, &c.name, &d.name, false) != Same::No)
+            })
+            .map(|c| c.name.clone())
+            .collect();
         for n in shared {
             self.using_column(&n, left);
         }
@@ -1558,8 +1707,8 @@ impl<'a> Analyzer<'a> {
 
     fn alias_name(alias: &Option<TableAlias>, default: &str) -> String {
         match alias {
-            Some(a) => a.name.value.to_lowercase(),
-            None => default.to_lowercase(),
+            Some(a) => ident(&a.name),
+            None => default.to_string(),
         }
     }
 
@@ -1574,6 +1723,7 @@ impl<'a> Analyzer<'a> {
                 names: vec![],
             }),
             trusted: false,
+            some: vec![],
         })?;
         Ok(())
     }
@@ -1582,7 +1732,10 @@ impl<'a> Analyzer<'a> {
     /// and, as `table_function_args` checks later, its arguments are.
     fn function_factor(&mut self, last: &str, alias: &Option<TableAlias>) -> R<usize> {
         let unknown = !crate::policy::is_allowed_table_function(last)
-            && !self.cfg.trusted_functions.contains(&last.to_lowercase());
+            && !self
+                .cfg
+                .trusted_functions
+                .contains(&last.to_ascii_lowercase());
         self.touched |= unknown;
         self.push_rel(Relation {
             name: Self::alias_name(alias, last),
@@ -1592,6 +1745,7 @@ impl<'a> Analyzer<'a> {
                 names: vec![],
             }),
             trusted: false,
+            some: vec![],
         })
     }
 
@@ -1677,6 +1831,7 @@ impl<'a> Analyzer<'a> {
                     cols: vec![],
                     opq: Some(Opq::default()),
                     trusted: false,
+                    some: vec![],
                 })?;
                 later.push(Deferred::Exprs(array_exprs, idx));
                 Ok(())
@@ -1703,22 +1858,32 @@ impl<'a> Analyzer<'a> {
     /// or built-in metadata relation, or an unknown one.
     fn table_relation(&mut self, parts: &[String]) -> R<Relation> {
         let table = parts.last().cloned().ok_or(Fail)?;
-        let lt = table.to_lowercase();
+        let mut maybe_cte = false;
+        let lt = table.clone();
         let schema = if parts.len() >= 2 {
-            Some(parts[parts.len() - 2].to_lowercase())
+            Some(parts[parts.len() - 2].clone())
         } else {
             None
         };
         if parts.len() == 1 {
-            if let Some(c) = self
+            let kind = self.kind;
+            // The innermost CTE the name can mean. If it is not sure that
+            // the database takes the two names for one, the name may as well
+            // be a table: unknown.
+            let found = self
                 .ctes
                 .iter_mut()
                 .rev()
-                .find(|c| !c.hidden && c.name == lt)
-            {
+                .filter(|c| !c.hidden)
+                .map(|c| (same_name(kind, &c.name, &lt, true), c))
+                .find(|(same, _)| *same != Same::No);
+            if let Some((same, c)) = found {
                 c.used = true;
-                let out = c.out.clone();
-                return Ok(relation_of(lt, &out));
+                if same == Same::Sure {
+                    let out = c.out.clone();
+                    return Ok(relation_of(lt, &out));
+                }
+                maybe_cte = true;
             }
         }
         let unknown_rel = |this: &mut Self, name: String| {
@@ -1731,6 +1896,7 @@ impl<'a> Analyzer<'a> {
                     names: vec![],
                 }),
                 trusted: false,
+                some: vec![],
             }
         };
         let clean_rel = |name: String, trusted: bool| Relation {
@@ -1738,11 +1904,17 @@ impl<'a> Analyzer<'a> {
             cols: vec![],
             opq: Some(Opq::default()),
             trusted,
+            some: vec![],
         };
-        let is_meta = schema.as_deref() == Some("information_schema")
+        if maybe_cte {
+            return Ok(unknown_rel(self, lt));
+        }
+        let is_meta = schema
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("information_schema"))
             || (self.kind == DbKind::Sqlite
                 && matches!(
-                    lt.as_str(),
+                    lt.to_ascii_lowercase().as_str(),
                     "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
                 ));
         let Some(cat) = self.catalog else {
@@ -1755,19 +1927,27 @@ impl<'a> Analyzer<'a> {
             });
         };
         let mut cands = Vec::new();
+        // A table whose name is this one only under some other way of
+        // comparing names: the database may mean it, or a table we do not
+        // know.
+        let mut unsure = false;
         for t in &cat.tables {
-            if t.name.to_lowercase() != lt {
+            let by_name = self.same(&t.name, &lt, true);
+            let by_schema = match (&schema, &t.schema) {
+                (None, _) => Same::Sure,
+                (Some(q), Some(ts)) => self.same(ts, q, true),
+                // SQLite: the one schema is "main" (or "temp" for temp tables).
+                (Some(q), None) if q.eq_ignore_ascii_case("main") => Same::Sure,
+                (Some(_), None) => Same::No,
+            };
+            if by_name == Same::No || by_schema == Same::No {
                 continue;
             }
-            let ok = match (&schema, &t.schema) {
-                (None, _) => true,
-                (Some(q), Some(ts)) => ts.to_lowercase() == *q,
-                // SQLite: the one schema is "main" (or "temp" for temp tables).
-                (Some(q), None) => q == "main",
-            };
-            if ok {
-                cands.push(t);
-            }
+            unsure |= by_name == Same::Maybe || by_schema == Same::Maybe;
+            cands.push(t);
+        }
+        if unsure {
+            return Ok(unknown_rel(self, lt));
         }
         if cands.is_empty() {
             if is_meta {
@@ -1778,7 +1958,7 @@ impl<'a> Analyzer<'a> {
             }
             return Ok(unknown_rel(self, lt));
         }
-        let mut cols: Vec<Col> = Vec::new();
+        let mut cols: Vec<(Col, usize)> = Vec::new();
         self.next_src += 1;
         let src = self.next_src;
         for t in &cands {
@@ -1799,23 +1979,33 @@ impl<'a> Analyzer<'a> {
                     base: true,
                     src,
                 };
-                match cols
-                    .iter_mut()
-                    .find(|x| x.name.to_lowercase() == c.name.to_lowercase())
-                {
-                    Some(x) => x.taint = x.taint.same_name(taint),
-                    None => cols.push(Col {
-                        name: c.name.clone(),
-                        taint,
-                    }),
+                match cols.iter_mut().find(|(x, _)| x.name == c.name) {
+                    Some((x, n)) => {
+                        x.taint = x.taint.same_name(taint);
+                        *n += 1;
+                    }
+                    None => cols.push((
+                        Col {
+                            name: c.name.clone(),
+                            taint,
+                        },
+                        1,
+                    )),
                 }
             }
         }
+        // The same table name in several schemas: which one the database
+        // reads depends on its search path. A column they all have is a
+        // column of the relation; one that only some have may not be there.
+        let (cols, some): (Vec<_>, Vec<_>) = cols.into_iter().partition(|(_, n)| *n == cands.len());
+        let cols: Vec<Col> = cols.into_iter().map(|(c, _)| c).collect();
+        let some: Vec<Col> = some.into_iter().map(|(c, _)| c).collect();
         Ok(Relation {
             name: lt,
             cols,
             opq: None,
             trusted: false,
+            some,
         })
     }
 }
@@ -1849,9 +2039,9 @@ fn pending_aliases(items: &[SelectItem]) -> Vec<String> {
         .iter()
         .filter_map(|i| match i {
             SelectItem::ExprWithAlias { expr, alias } => {
-                let l = alias.value.to_lowercase();
+                let l = ident(alias);
                 let same = bare_ref(expr)
-                    .and_then(|p| p.last().map(|n| n.to_lowercase()))
+                    .and_then(|p| p.last().cloned())
                     .is_some_and(|n| n == l);
                 (!same).then_some(l)
             }
@@ -1867,7 +2057,7 @@ fn alias_ctx_of(out: &Out) -> AliasCtx {
     for i in out {
         match i {
             Item::Col(c) => {
-                ctx.named.push((c.name.to_lowercase(), c.taint));
+                ctx.named.push((c.name.clone(), c.taint));
                 pos.push(c.taint);
             }
             Item::Opq(_) => known = false,
@@ -1930,7 +2120,7 @@ fn rename(out: Out, alias: &TableAlias) -> R<Out> {
         .map(|(i, item)| match item {
             Item::Col(mut c) => {
                 if let Some(def) = alias.columns.get(i) {
-                    c.name = def.name.value.clone();
+                    c.name = ident(&def.name);
                     c.plain = Some(c.name.clone());
                 }
                 Item::Col(c)
@@ -1955,7 +2145,7 @@ fn rename_relation(mut rel: Relation, alias: &TableAlias) -> Relation {
         };
     }
     for (c, def) in rel.cols.iter_mut().zip(&alias.columns) {
-        c.name = def.name.value.clone();
+        c.name = ident(&def.name);
     }
     rel
 }
@@ -1995,6 +2185,7 @@ fn relation_of(name: String, out: &Out) -> Relation {
             cols: vec![],
             opq: Some(o),
             trusted: false,
+            some: vec![],
         };
     }
     Relation {
@@ -2002,6 +2193,7 @@ fn relation_of(name: String, out: &Out) -> Relation {
         cols,
         opq: None,
         trusted: false,
+        some: vec![],
     }
 }
 
@@ -2045,7 +2237,7 @@ impl Walker<'_, '_> {
             .last()
             .map(part_str)
             .unwrap_or_default()
-            .to_lowercase();
+            .to_ascii_lowercase();
         if name == "count" {
             return self.count(f);
         }

@@ -901,3 +901,47 @@ async fn an_alias_of_an_enclosing_select_is_a_possible_reading_of_a_bare_name() 
         assert_eq!(r.rows.len(), rows, "{sql}: {r:?}");
     }
 }
+
+/// Round 3 of the review: a name is never settled by a reading the database
+/// might not take. SQLite folds ASCII letters only (`"É"` and `"é"` are two
+/// names), and calls the second of two same-named output columns `"id:1"`.
+#[tokio::test]
+async fn a_name_that_can_be_read_two_ways_takes_both_readings() {
+    let d = Dir::new("r3");
+    let g = breaker_gate(&d, true).await;
+    for sql in [
+        // "name:N" behind a qualifier that is also a column somewhere.
+        "SELECT q.\"id:1\" FROM (SELECT id, email AS id FROM users) q, (SELECT 1 AS q) z",
+        "SELECT (SELECT \"id:1\" FROM (SELECT id, email AS id FROM users) t LIMIT 1) AS leak FROM (SELECT 1 AS \"id:1\") o",
+        "SELECT (SELECT \"email:1\" FROM (SELECT * FROM users u JOIN users v USING (id)) LIMIT 1) AS leak FROM (SELECT 1 AS \"email:1\") o",
+        "SELECT (SELECT t.\"id:1\" FROM (SELECT id, email AS id FROM users) t LIMIT 1) AS leak FROM (SELECT 1 AS \"id:1\") t",
+        // Names that differ outside ASCII.
+        "SELECT (SELECT \"É\" FROM (SELECT 1 AS \"é\") t) AS leak FROM (SELECT email AS \"É\" FROM users) o",
+        "SELECT (SELECT \"é\" FROM (SELECT 1 AS \"É\") t) AS leak FROM (SELECT email AS \"é\" FROM users) o",
+        "SELECT (SELECT \"É\".e FROM (SELECT 1 AS e) \"é\") AS leak FROM (SELECT email AS e FROM users) \"É\"",
+        "SELECT \"É\".* FROM (SELECT email AS e FROM users) \"É\", (SELECT 1 AS e) \"é\"",
+        "SELECT \"é\".* FROM (SELECT email AS e FROM users) \"É\", (SELECT 1 AS e) \"é\"",
+        "WITH \"é\"(v) AS (SELECT 1) SELECT (SELECT \"É\".v FROM \"é\") FROM (SELECT email AS v FROM users) \"É\"",
+        "SELECT (SELECT \"Ж\" FROM (SELECT 1 AS \"ж\") t) AS leak FROM (SELECT email AS \"Ж\" FROM users) o",
+    ] {
+        assert_runs_masked(&g, sql).await;
+    }
+    let g = breaker_gate(&Dir::new("r3-refuse"), false).await;
+    for sql in [
+        "SELECT (SELECT count(*) FROM (SELECT 1 AS \"é\") t WHERE \"É\" LIKE 'b%') AS leak FROM (SELECT email AS \"É\" FROM users) o",
+        "SELECT (SELECT count(*) FROM (SELECT id, email AS id FROM users) t WHERE \"id:1\" LIKE 'b%') AS leak FROM (SELECT 1 AS \"id:1\") o",
+        "SELECT (SELECT count(*) FROM (SELECT id, email AS id FROM users) q, (SELECT 1 AS q) z WHERE q.\"id:1\" LIKE 'b%')",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    // Clear names outside ASCII still work, in either spelling SQLite takes.
+    for (sql, want) in [
+        ("SELECT \"é\" FROM (SELECT name AS \"é\" FROM users WHERE id = 1)", "Bob"),
+        ("SELECT \"Ж\".n FROM (SELECT name AS n FROM users WHERE id = 1) \"Ж\"", "Bob"),
+        ("SELECT t.NAME FROM USERS T WHERE T.ID = 1", "Bob"),
+        ("SELECT (SELECT \"é\" FROM (SELECT 'in' AS \"é\") t) FROM (SELECT name AS \"É\" FROM users) o LIMIT 1", "in"),
+    ] {
+        let r = g.query(sql, "t").await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.rows[0][0], want, "{sql}: {r:?}");
+    }
+}

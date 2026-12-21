@@ -1108,3 +1108,129 @@ fn filter_aliases_of_enclosing_selects_are_readings_of_a_bare_name() {
         assert!(!refused(sql), "should pass: {sql}");
     }
 }
+
+/// Round 3: one name, several readings. Whatever the database could bind a
+/// name to under any way of comparing names is a reading, and only a column
+/// this database surely binds it to ends the search.
+#[test]
+fn plan_names_are_compared_the_way_each_database_could() {
+    for (db, sql, h, want) in [
+        // SQLite folds ASCII only: "É" is not the inner "é".
+        (
+            "sqlite",
+            "SELECT (SELECT \"É\" FROM (SELECT 1 AS \"é\") t) AS x FROM (SELECT email AS \"É\" FROM users) o",
+            vec!["x"],
+            "R",
+        ),
+        // PostgreSQL: a quoted name is not the folded one ...
+        (
+            "postgresql",
+            "SELECT (SELECT \"Email\" FROM (SELECT 1 AS email) t) AS x FROM (SELECT email AS \"Email\" FROM users) o",
+            vec!["x"],
+            "R",
+        ),
+        // ... and an unquoted one is, in any case.
+        ("postgresql", "SELECT U.EMAIL, U.Name FROM Users U", vec!["email", "name"], "R-"),
+        ("postgresql", "SELECT Ssn FROM USERS", vec!["ssn"], "H"),
+        ("sqlite", "SELECT U.EMAIL, u.NAME FROM USERS U", vec!["EMAIL", "NAME"], "R-"),
+        ("mysql", "SELECT u.EMAIL, u.Name FROM users u", vec!["EMAIL", "Name"], "R-"),
+        // The qualifier is a relation without that column, and also a
+        // column somewhere: unknown, not the column.
+        (
+            "sqlite",
+            "SELECT q.\"id:1\" FROM (SELECT id, email AS id FROM users) q, (SELECT 1 AS q) z",
+            vec!["id:1"],
+            "R",
+        ),
+        (
+            "postgresql",
+            "SELECT q.nope FROM (SELECT id FROM orgs) q, (SELECT 1 AS q) z",
+            vec!["nope"],
+            "R",
+        ),
+        // "x:N" next to a column x, unqualified, with a clear column of that
+        // name further out.
+        (
+            "sqlite",
+            "SELECT (SELECT \"id:1\" FROM (SELECT id, email AS id FROM users) t LIMIT 1) AS x FROM (SELECT 1 AS \"id:1\") o",
+            vec!["x"],
+            "R",
+        ),
+        (
+            "sqlite",
+            "SELECT (SELECT \"email:1\" FROM (SELECT * FROM users u JOIN users v USING (id)) LIMIT 1) AS x FROM (SELECT 1 AS \"email:1\") o",
+            vec!["x"],
+            "R",
+        ),
+        // A qualifier or a CTE name that differs outside ASCII.
+        (
+            "sqlite",
+            "SELECT (SELECT \"É\".e FROM (SELECT 1 AS e) \"é\") AS x FROM (SELECT email AS e FROM users) \"É\"",
+            vec!["x"],
+            "R",
+        ),
+        (
+            "sqlite",
+            "WITH \"é\"(v) AS (SELECT 1) SELECT (SELECT \"É\".v FROM \"é\") AS x FROM (SELECT email AS v FROM users) \"É\"",
+            vec!["x"],
+            "R",
+        ),
+        ("sqlite", "WITH \"ÜSERS\" AS (SELECT 1 AS a) SELECT a FROM \"üsers\"", vec!["a"], "R"),
+        // A function whose name only looks like a pure one (Kelvin sign).
+        ("postgresql", "SELECT li\u{212A}e(id) FROM orgs", vec!["x"], "R"),
+        // Clear names outside ASCII stay clear.
+        ("sqlite", "SELECT \"é\" FROM (SELECT name AS \"é\" FROM users) t", vec!["é"], "-"),
+        ("postgresql", "SELECT \"Ж\".n FROM (SELECT name AS n FROM users) \"Ж\"", vec!["n"], "-"),
+    ] {
+        assert_eq!(run_db(db, sql, &h), want, "{db}: {sql}");
+    }
+    assert!(refused(
+        "SELECT (SELECT count(*) FROM (SELECT 1 AS email) t WHERE \"Email\" LIKE 'b%') FROM (SELECT email AS \"Email\" FROM users) o"
+    ));
+    // MySQL compares column names without accents: outside ASCII nothing is
+    // sure, so the inner "e" does not hide the outer masked "é".
+    assert_eq!(
+        run_db(
+            "mysql",
+            "SELECT (SELECT `é` FROM (SELECT 1 AS e) t) AS x FROM (SELECT email AS `é` FROM users) o",
+            &["x"]
+        ),
+        "R"
+    );
+}
+
+/// A table name that is in two schemas: a column only one of them has does
+/// not settle a name, because the search path decides which table is read.
+#[test]
+fn plan_a_column_of_only_some_candidate_tables_is_one_reading() {
+    let mut cat = catalog("postgresql");
+    cat.tables.push(table(
+        Some("archive"),
+        "orgs",
+        TableKind::Table,
+        &["id", "note"],
+    ));
+    let cfg = config("");
+    let go = |sql: &str, h: &[&str]| {
+        let p = plan(sql, DbKind::Postgres, Some(&cat), &cfg);
+        let mut r = result(h);
+        apply(&p, &cfg, Some(&key()), &mut r);
+        r.rows[0]
+            .iter()
+            .map(|c| if c.starts_with("secret") { '-' } else { 'R' })
+            .collect::<String>()
+    };
+    // `note` is in archive.orgs only; if the database reads public.orgs, it
+    // is the outer masked column.
+    assert_eq!(
+        go(
+            "SELECT (SELECT note FROM orgs LIMIT 1) AS x FROM (SELECT email AS note FROM users) o",
+            &["x"]
+        ),
+        "R"
+    );
+    // A column both have, and a schema-qualified table, are as before.
+    assert_eq!(go("SELECT id FROM orgs", &["id"]), "-");
+    assert_eq!(go("SELECT title FROM public.orgs", &["title"]), "-");
+    assert_eq!(go("SELECT note FROM orgs", &["note"]), "-");
+}
