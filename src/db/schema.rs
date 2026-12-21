@@ -27,6 +27,25 @@ pub struct TableInfo {
     /// The planner's estimate, never a `COUNT(*)`. `None` when the database
     /// has no estimate (SQLite, views, tables never analyzed).
     pub row_count: Option<i64>,
+    /// SQLite: a virtual table, or a table a virtual table keeps its data
+    /// in. Their rows are reachable under more than one name.
+    #[serde(default)]
+    pub special: TableSpecial,
+}
+
+/// What else a SQLite table is, besides a table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TableSpecial {
+    #[default]
+    None,
+    /// `CREATE VIRTUAL TABLE ... USING module(args)`, with its text as
+    /// stored in `sqlite_master` (`None` if there is none to read).
+    Virtual { sql: Option<String> },
+    /// A shadow table: the storage of the virtual table `owner` (`None`
+    /// when SQLite calls it a shadow table and no virtual table of ours
+    /// has a name it starts with).
+    Shadow { owner: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -165,9 +184,10 @@ impl SchemaInfo {
                 None => ddl.push_str(&format!("-- {what}: {shown}\n")),
             }
             ddl.push_str(&format!("CREATE TABLE {name} (\n"));
-            let last = table.columns.len().saturating_sub(1);
-            let cols: Vec<String> = table
-                .columns
+            // A hidden column of a virtual table is no column to list.
+            let shown_cols: Vec<&ColumnInfo> = table.columns.iter().filter(|c| !c.hidden).collect();
+            let last = shown_cols.len().saturating_sub(1);
+            let cols: Vec<String> = shown_cols
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
@@ -180,6 +200,9 @@ impl SchemaInfo {
                     }
                     if i != last {
                         parts.push(',');
+                    }
+                    if c.generated {
+                        parts.push_str(" -- generated (computed, read only)");
                     }
                     if c.masked {
                         parts.push_str(" -- masked");
@@ -205,6 +228,7 @@ mod tests {
             kind,
             columns: vec![],
             row_count: None,
+            special: TableSpecial::None,
         }
     }
 

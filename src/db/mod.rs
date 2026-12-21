@@ -18,4 +18,4 @@ pub use connection::{
     DEFAULT_MAX_ROWS, DEFAULT_STATEMENT_TIMEOUT,
 };
 pub use history::{HistoryEntry, QueryHistory};
-pub use schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind};
+pub use schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind, TableSpecial};

@@ -322,12 +322,21 @@ impl Gate {
         if !self.masks.is_active() {
             return;
         }
-        for t in &mut schema.tables {
-            let masked: Vec<bool> = t
+        // Tables whose rows are a masked column under another name (SQLite
+        // virtual tables and their storage) are masked whole.
+        let whole = mask::special::mask_whole(&self.masks, schema);
+        for (t, whole) in schema.tables.iter_mut().zip(whole) {
+            let mut masked: Vec<bool> = t
                 .columns
                 .iter()
-                .map(|c| self.masks.column_mode(t, c).is_some())
+                .map(|c| whole || self.masks.column_mode(t, c).is_some())
                 .collect();
+            // A hidden column of a virtual table is an input or output of
+            // the whole table: masked when any column is.
+            let any = masked.iter().any(|m| *m);
+            for (c, m) in t.columns.iter().zip(masked.iter_mut()) {
+                *m |= c.hidden && any && t.special != crate::db::TableSpecial::None;
+            }
             for (c, m) in t.columns.iter_mut().zip(masked) {
                 c.masked = m;
             }

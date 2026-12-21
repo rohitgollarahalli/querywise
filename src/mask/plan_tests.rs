@@ -25,6 +25,7 @@ fn table(schema: Option<&str>, name: &str, kind: TableKind, cols: &[&str]) -> Ta
         kind,
         columns: cols.iter().map(|c| col(c)).collect(),
         row_count: None,
+        special: crate::db::TableSpecial::None,
     }
 }
 

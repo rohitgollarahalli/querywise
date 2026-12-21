@@ -89,13 +89,20 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             ])));
             if i == app.selected_table {
-                for col in &t.columns {
+                // Hidden columns of a virtual table are not columns to show.
+                for col in t.columns.iter().filter(|c| !c.hidden) {
                     let tc = if col.is_primary_key {
                         Color::Yellow
                     } else {
                         Color::DarkGray
                     };
-                    let pk = if col.is_primary_key { " PK" } else { "" };
+                    let pk = if col.is_primary_key {
+                        " PK"
+                    } else if col.generated {
+                        " (generated)"
+                    } else {
+                        ""
+                    };
                     items.push(ListItem::new(Line::from(vec![
                         Span::styled("   ", Style::default()),
                         Span::styled(&col.name, Style::default().fg(Color::Gray)),

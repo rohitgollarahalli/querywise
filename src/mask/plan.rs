@@ -38,7 +38,7 @@
 
 use super::functions::is_pure;
 use super::rules::{MaskConfig, MaskFilters, MaskMode};
-use crate::db::{SchemaInfo, TableKind};
+use crate::db::{SchemaInfo, TableKind, TableSpecial};
 use crate::policy::DbKind;
 use sqlparser::ast::{
     Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join,
@@ -1818,6 +1818,12 @@ impl<'a> Analyzer<'a> {
                 unlisted = true;
                 side.push(self.opq_taint(o, name));
             }
+            // `USING (rowid)`, `USING (_rowid)`: the implicit column, if the
+            // database takes it. Never a join key.
+            if self.is_rowid_name(name) {
+                unlisted = true;
+                side.push(rel.rowid.unwrap_or_else(Taint::unknown));
+            }
         }
         let all: Vec<Taint> = sides.iter().flatten().copied().collect();
         if all.iter().all(Taint::is_clear) {
@@ -2174,6 +2180,14 @@ impl<'a> Analyzer<'a> {
         let mut any_view = false;
         let mut key_taint = Taint::default();
         let mut all_taint = Taint::default();
+        let cfg = self.cfg;
+        let any_masked = |t: &crate::db::TableInfo| {
+            t.columns
+                .iter()
+                .any(|c| c.masked || cfg.column_mode(t, c).is_some())
+        };
+        // A virtual table's row id is the row id of the table it reads.
+        let special = cands.iter().any(|t| t.special != TableSpecial::None);
         self.next_src += 1;
         let src = self.next_src;
         for t in &cands {
@@ -2193,7 +2207,23 @@ impl<'a> Analyzer<'a> {
                     self.cfg
                         .mode_for_trusted(t.schema.as_deref(), &t.name, &c.name)
                 } else {
-                    self.cfg.column_mode(t, c)
+                    // `masked` without a rule: the gate marked the column
+                    // when it read the schema (a table that is masked whole,
+                    // see `mask::special`).
+                    self.cfg
+                        .column_mode(t, c)
+                        .or(c.masked.then_some(MaskMode::Redact))
+                };
+                // A hidden column of a SQLite virtual table (the FTS column
+                // named like the table, `rank`) is an input or an output of
+                // the whole table: `t.t MATCH 'secret:abc*'` filters on the
+                // column `secret`. It is as masked as any column of the
+                // table, and nothing to join on.
+                let of_virtual = c.hidden && t.special != TableSpecial::None;
+                let mode = if of_virtual && any_masked(t) {
+                    Some(MaskMode::Redact)
+                } else {
+                    mode
                 };
                 let taint = Taint {
                     masked: mode.is_some(),
@@ -2201,8 +2231,12 @@ impl<'a> Analyzer<'a> {
                     direct: mode,
                     // A view column is whatever the view computes, and so is
                     // a generated column: no join key.
-                    base: !view && !c.generated,
-                    src: if view || c.generated { 0 } else { src },
+                    base: !view && !c.generated && !of_virtual,
+                    src: if view || c.generated || of_virtual {
+                        0
+                    } else {
+                        src
+                    },
                 };
                 all_taint = all_taint.union(taint);
                 if c.is_primary_key {
@@ -2237,6 +2271,7 @@ impl<'a> Analyzer<'a> {
             trusted: false,
             rowid: (some.is_empty() && cands.len() == 1 && !any_view)
                 .then_some(match self.kind {
+                    DbKind::Sqlite if special => Some(key_taint.union(all_taint)),
                     DbKind::Sqlite => Some(key_taint),
                     // `_rowid` is the single integer PRIMARY KEY column, or
                     // a UNIQUE NOT NULL one, and the schema does not say

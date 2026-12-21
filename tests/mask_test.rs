@@ -1286,3 +1286,243 @@ async fn generated_columns_are_listed_and_masked_with_their_table() {
     // not generated: only `up` is masked.
     assert_eq!(r.rows[0], ["clear", "***"], "{r:?}");
 }
+
+/// A gate on a database built from `setup`, with `rules`, schema read.
+async fn gate_on(dir: &Dir, setup: &[&str], rules: &str) -> Gate {
+    let url = format!("sqlite:{}?mode=rwc", dir.p("v.db").display());
+    let db = Database::connect(&url).await.unwrap();
+    let g = Gate::new(db, None);
+    g.set_read_only(false);
+    for sql in setup {
+        g.query(sql, "setup")
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    drop(g);
+    let db = Database::connect(&url).await.unwrap();
+    let mut g = Gate::new(db, None);
+    let cfg: AppConfig = toml::from_str(rules).unwrap();
+    g.set_masks(cfg.resolved_masks().unwrap());
+    g.set_mask_key_path(dir.p("mask.key"));
+    g.schema().await.unwrap();
+    g
+}
+
+const VIRTUAL_SETUP: [&str; 14] = [
+    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+    "INSERT INTO users VALUES (101, 'alice', 'alice@secret.io'), (202, 'bob', 'bob@secret.io')",
+    "CREATE VIRTUAL TABLE ft USING fts5(name, email, content='users', content_rowid='id')",
+    "INSERT INTO ft(ft) VALUES ('rebuild')",
+    "CREATE VIRTUAL TABLE ft2 USING fts5(body, secret)",
+    "INSERT INTO ft2 VALUES ('hello world', 'ft2@secret.io'), ('other', 'ft2b@secret.io')",
+    "CREATE VIRTUAL TABLE f4 USING fts4(body, secret)",
+    "INSERT INTO f4 VALUES ('hello world', 'f4@secret.io'), ('other', 'f4b@secret.io')",
+    "CREATE TABLE x (rank TEXT, s TEXT)",
+    "INSERT INTO x VALUES ('rk', 'plain')",
+    "CREATE VIRTUAL TABLE rt USING rtree(id, minx, maxx, +tag TEXT)",
+    "INSERT INTO rt VALUES (1, 0, 1, 'rt@secret.io')",
+    "CREATE VIRTUAL TABLE clean USING fts5(title)",
+    "INSERT INTO clean VALUES ('open text')",
+];
+
+const VIRTUAL_RULES: &str = "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n\
+                             [[mask]]\ntable = \"ft2\"\ncolumns = [\"secret\"]\n\
+                             [[mask]]\ntable = \"f4\"\ncolumns = [\"secret\"]\n\
+                             [[mask]]\ntable = \"rt\"\ncolumns = [\"tag\"]\n";
+
+async fn no_secret(g: &Gate, sql: &str) {
+    match g.query(sql, "t").await {
+        Ok(r) => {
+            // No cell shows a value or a token of one (a header may be `c1secret`).
+            let text = format!("{:?}", r.rows).to_lowercase();
+            assert!(!text.contains("secret"), "{sql}: {r:?}");
+        }
+        Err(e) => assert!(
+            !e.to_string().to_lowercase().contains("secret.io"),
+            "{sql}: {e}"
+        ),
+    }
+}
+
+/// Delta review d8, C1: the hidden columns of a virtual table (the FTS
+/// column named like the table, `rank`) are inputs and outputs of the whole
+/// table: as masked as any column of it.
+#[tokio::test]
+async fn hidden_columns_of_a_virtual_table_are_as_masked_as_the_table() {
+    let d = Dir::new("d8-hidden");
+    let g = gate_on(&d, &VIRTUAL_SETUP, VIRTUAL_RULES).await;
+    for sql in [
+        "SELECT body FROM ft2 t WHERE t.ft2 MATCH 'secret:ft2b*'",
+        "SELECT body FROM ft2 t WHERE t.ft2 MATCH 'secret:zzz*'",
+        "SELECT count(*) FROM ft2 t WHERE t.ft2 MATCH 'secret:\"ft2b secret\" + io'",
+        "SELECT body FROM ft2 WHERE ft2.ft2 MATCH 'secret:ft2b*'",
+        "SELECT body FROM ft2 WHERE main.ft2.ft2 MATCH 'secret:ft2b*'",
+        "SELECT body FROM ft2 WHERE \"ft2\".\"FT2\" MATCH 'secret:ft2b*'",
+        "SELECT body FROM ft2 WHERE ft2 MATCH 'secret:ft2b*'",
+        "SELECT body FROM ft2 t WHERE t.ft2 = 'secret:ft2b*'",
+        "SELECT body FROM ft2 JOIN x ON ft2.ft2 MATCH 'secret:ft2b*'",
+        "SELECT body FROM (SELECT ft2.ft2 AS h, body FROM ft2) q WHERE h MATCH 'secret:ft2b*'",
+        "SELECT body, t.rank FROM ft2 t WHERE t.ft2 MATCH 'secret:ft2*' ORDER BY t.rank",
+        "SELECT body FROM ft2 t ORDER BY t.rank",
+        "SELECT count(*) FROM ft2 t WHERE t.body = 'other' AND t.ft2 MATCH 'secret:^ ft2b*'",
+        "SELECT body FROM f4 t WHERE t.f4 MATCH 'secret:f4b*'",
+        "SELECT body FROM f4 WHERE f4 MATCH 'secret:f4b*'",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    // Selected, a hidden column comes back masked.
+    let r = g
+        .query("SELECT t.rank, t.ft2, body FROM ft2 t", "t")
+        .await
+        .unwrap();
+    assert!(
+        r.rows.iter().all(|row| row[0] == "***" && row[1] == "***"),
+        "{r:?}"
+    );
+    // `*` still lines up, and clear columns stay clear.
+    let r = g.query("SELECT * FROM ft2", "t").await.unwrap();
+    assert_eq!(r.columns, ["body", "secret"]);
+    assert_eq!(r.rows[0], ["hello world", "***"], "{r:?}");
+    // A virtual table with no masked column: its full-text search works.
+    let r = g
+        .query("SELECT title FROM clean t WHERE t.clean MATCH 'open'", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], "open text", "{r:?}");
+    let r = g
+        .query(
+            "SELECT title FROM clean WHERE clean MATCH 'open' ORDER BY rank",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows.len(), 1, "{r:?}");
+}
+
+/// d8, I1: the data of a virtual table has other names: an external-content
+/// FTS table reads its content table like a view, and FTS and rtree keep
+/// their rows in shadow tables.
+#[tokio::test]
+async fn virtual_tables_and_their_shadow_tables_inherit_the_masks() {
+    let d = Dir::new("d8-shadow");
+    let g = gate_on(&d, &VIRTUAL_SETUP, VIRTUAL_RULES).await;
+    for sql in [
+        // external content: `ft` reads `users`
+        "SELECT email FROM ft",
+        "SELECT * FROM ft",
+        "SELECT name, email FROM ft WHERE rowid = 101",
+        "SELECT name FROM ft WHERE ft MATCH 'email:alice*'",
+        "SELECT highlight(ft, 1, '', '') FROM ft",
+        // shadow tables of a table with a masked column
+        "SELECT * FROM ft2_content",
+        "SELECT c1 FROM ft2_content",
+        "SELECT hex(block) FROM ft2_data",
+        "SELECT * FROM ft2_data",
+        "SELECT * FROM ft2_idx",
+        "SELECT * FROM ft2_docsize",
+        "SELECT * FROM f4_content",
+        "SELECT c1secret FROM f4_content",
+        "SELECT * FROM f4_segments",
+        "SELECT * FROM f4_segdir",
+        "SELECT * FROM rt_rowid",
+        "SELECT a0 FROM rt_rowid",
+        "SELECT * FROM rt_node",
+        "SELECT tag FROM rt",
+        // the shadow tables of the external-content table
+        "SELECT * FROM ft_data",
+        "SELECT * FROM ft_idx",
+    ] {
+        no_secret(&g, sql).await;
+    }
+    for sql in [
+        "SELECT name FROM ft WHERE ft MATCH 'email:alice*'",
+        "SELECT name FROM ft t WHERE t.ft MATCH 'email:alice*'",
+        "SELECT name FROM ft WHERE email LIKE 'a%'",
+        "SELECT id FROM ft2_content WHERE c1 LIKE 'ft2b%'",
+        "SELECT rowid FROM rt_rowid WHERE a0 LIKE 'rt@%'",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    let schema = g.schema().await.unwrap();
+    for (table, all) in [
+        ("ft", true),
+        ("ft2_content", true),
+        ("ft2_data", true),
+        ("f4_content", true),
+        ("rt_rowid", true),
+        ("rt_node", true),
+        ("clean", false),
+        ("clean_content", false),
+        ("x", false),
+    ] {
+        let t = schema.tables.iter().find(|t| t.name == table).unwrap();
+        assert!(!t.columns.is_empty(), "{table}");
+        if all {
+            assert!(t.columns.iter().all(|c| c.masked), "{table}: {t:?}");
+        } else {
+            assert!(t.columns.iter().all(|c| !c.masked), "{table}: {t:?}");
+        }
+    }
+    // The shadow table of a clean virtual table is readable.
+    let r = g.query("SELECT c0 FROM clean_content", "t").await.unwrap();
+    assert_eq!(r.rows[0][0], "open text", "{r:?}");
+}
+
+/// d8: a virtual table whose content table cannot be found, or whose module
+/// is not one we know, is masked whole as soon as any rule is configured.
+#[tokio::test]
+async fn virtual_tables_that_cannot_be_classified_are_masked_whole() {
+    let d = Dir::new("d8-unknown");
+    let setup = [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+        "INSERT INTO users VALUES (101, 'alice', 'alice@secret.io')",
+        "CREATE VIRTUAL TABLE ft2 USING fts5(body, secret)",
+        "INSERT INTO ft2 VALUES ('hello', 'ft2@secret.io')",
+        // reads the terms of ft2
+        "CREATE VIRTUAL TABLE voc USING fts5vocab(ft2, 'row')",
+        // content table reached through a view
+        "CREATE VIEW uv AS SELECT id, name, email FROM users",
+        "CREATE VIRTUAL TABLE fv USING fts5(name, email, content=\"uv\", content_rowid='id')",
+        "INSERT INTO fv(fv) VALUES ('rebuild')",
+        // contentless: holds nothing to show
+        "CREATE VIRTUAL TABLE fc USING fts5(note, content='')",
+    ];
+    let g = gate_on(
+        &d,
+        &setup,
+        "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n",
+    )
+    .await;
+    for sql in [
+        "SELECT * FROM voc",
+        "SELECT term FROM voc",
+        "SELECT * FROM fv",
+        "SELECT email FROM fv",
+        "SELECT * FROM ft2",
+    ] {
+        match g.query(sql, "t").await {
+            Ok(r) => {
+                if sql.contains("ft2") {
+                    // No rule names ft2 and it has no content table: clear.
+                    assert!(flat(&r).contains("ft2@secret.io"), "{sql}: {r:?}");
+                } else {
+                    assert!(
+                        r.rows.iter().all(|row| row.iter().all(|c| c == "***")),
+                        "{sql}: {r:?}"
+                    );
+                }
+            }
+            Err(e) => assert!(!e.to_string().contains("secret"), "{sql}: {e}"),
+        }
+    }
+    assert_refused(&g, "SELECT doc FROM voc WHERE term LIKE 'ft2%'").await;
+    assert_refused(&g, "SELECT name FROM fv WHERE fv MATCH 'email:alice*'").await;
+    // Without rules nothing is masked.
+    let d2 = Dir::new("d8-unknown-off");
+    let g = gate_on(&d2, &setup, "").await;
+    let r = g
+        .query("SELECT term FROM voc ORDER BY term LIMIT 1", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], "ft2", "{r:?}");
+}

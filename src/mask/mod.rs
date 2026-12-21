@@ -4,6 +4,7 @@ pub mod apply;
 mod functions;
 pub mod plan;
 pub mod rules;
+pub(crate) mod special;
 
 #[cfg(test)]
 mod plan_tests;

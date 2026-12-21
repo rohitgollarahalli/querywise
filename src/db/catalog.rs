@@ -10,7 +10,7 @@
 //! `information_schema.tables.table_rows`) or absent.
 
 use super::connection::{Database, QueryError, QueryResult};
-use super::schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind};
+use super::schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind, TableSpecial};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -260,11 +260,87 @@ async fn load_schema_with(db: &Database, lim: FallbackLimits) -> Result<SchemaIn
     })
     .await;
     let mut info = assemble(db.db_type.clone(), list, cols, fallback);
+    if db.db_type == "sqlite" {
+        mark_sqlite_special(db, &mut info).await;
+    }
     if let Some(why) = stop {
         // The stop reason is the more useful line than the first read error.
         info.first_error = Some(format!("columns are incomplete: {why}"));
     }
     Ok(info)
+}
+
+/// SQLite virtual tables with their definition.
+const SQLITE_VIRTUAL: &str = "\
+SELECT name, sql FROM sqlite_master \
+WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'";
+
+/// What SQLite itself calls a virtual or shadow table (3.37 and later).
+const SQLITE_TABLE_LIST: &str = "\
+SELECT name, type FROM pragma_table_list \
+WHERE schema = 'main' AND type IN ('virtual', 'shadow')";
+
+/// Marks SQLite's virtual tables and the tables they keep their data in.
+///
+/// A virtual table's rows have more than one name: an FTS table with
+/// `content=` reads another table, and FTS and rtree tables store their rows
+/// in ordinary tables called `<name>_content`, `<name>_data`, `<name>_rowid`
+/// and so on. Masking has to know, or a masked column is readable in clear
+/// under the other name. A table whose name starts with a virtual table's
+/// name and `_` is taken for its shadow table; that also catches a user
+/// table named that way, which then is only masked more than needed.
+///
+/// A read that fails marks nothing from that read; the two reads overlap, so
+/// either one finds the virtual tables.
+async fn mark_sqlite_special(db: &Database, info: &mut SchemaInfo) {
+    let mut virtuals: Vec<(String, Option<String>)> = Vec::new();
+    let mut shadows: Vec<String> = Vec::new();
+    if let Ok(r) = db.run_catalog(SQLITE_VIRTUAL, &[]).await {
+        for row in r.rows {
+            virtuals.push((row[0].clone(), Some(row[1].clone())));
+        }
+    }
+    if let Ok(r) = db.run_catalog(SQLITE_TABLE_LIST, &[]).await {
+        for row in r.rows {
+            match row[1].as_str() {
+                "virtual" => {
+                    if !virtuals
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(&row[0]))
+                    {
+                        virtuals.push((row[0].clone(), None));
+                    }
+                }
+                _ => shadows.push(row[0].clone()),
+            }
+        }
+    }
+    for t in &mut info.tables {
+        if let Some((_, sql)) = virtuals
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&t.name))
+        {
+            t.special = TableSpecial::Virtual { sql: sql.clone() };
+            continue;
+        }
+        // The longest virtual table name this one continues with `_`.
+        let lower = t.name.to_ascii_lowercase();
+        let owner = virtuals
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| {
+                let p = format!("{}_", n.to_ascii_lowercase());
+                lower.starts_with(&p)
+            })
+            .max_by_key(|n| n.len());
+        if let Some(owner) = owner {
+            t.special = TableSpecial::Shadow {
+                owner: Some(owner.clone()),
+            };
+        } else if shadows.iter().any(|n| n.eq_ignore_ascii_case(&t.name)) {
+            t.special = TableSpecial::Shadow { owner: None };
+        }
+    }
 }
 
 /// Tables that need a read of their own: those with no columns (or, at a cut,
@@ -326,7 +402,8 @@ async fn all_columns(db: &Database) -> Columns {
                     is_primary_key: r[5] == "YES",
                     masked: false,
                     generated: r[6] == "YES",
-                    hidden: false,
+                    // MySQL: an INVISIBLE column, which `*` leaves out.
+                    hidden: r.get(7).is_some_and(|h| h == "YES"),
                 },
             )
         };
@@ -388,6 +465,7 @@ fn assemble(db_type: String, list: TableList, cols: Columns, mut fallback: Fallb
             kind: entry.kind,
             columns,
             row_count: entry.estimated_rows,
+            special: TableSpecial::None,
         });
     }
     SchemaInfo {
@@ -484,7 +562,8 @@ const MYSQL_ALL_COLUMNS: &str = "\
 SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
   CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
   CASE WHEN column_key = 'PRI' THEN 'YES' ELSE 'NO' END, \
-  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END \
+  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns \
 WHERE table_schema = DATABASE() \
 ORDER BY table_name, ordinal_position";
@@ -510,7 +589,8 @@ WHERE table_schema = ? AND table_name = ? \
 const MYSQL_COLUMNS: &str = "\
 SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
   CAST(column_key AS CHAR), \
-  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END \
+  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns \
 WHERE table_schema = ? AND table_name = ? \
 ORDER BY ordinal_position";
@@ -617,7 +697,7 @@ fn detail(
             is_primary_key: is_pk(r),
             masked: false,
             generated: r[4] == "YES",
-            hidden: false,
+            hidden: r.get(5).is_some_and(|h| h == "YES"),
         })
         .collect();
     TableDetail {
