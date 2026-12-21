@@ -42,6 +42,9 @@ pub struct ColumnInfo {
     pub data_type: String,
     pub is_nullable: bool,
     pub is_primary_key: bool,
+    /// A `[[mask]]` rule covers this column. Set when the schema is loaded.
+    #[serde(default)]
+    pub masked: bool,
 }
 
 impl SchemaInfo {
@@ -200,6 +203,7 @@ mod tests {
             data_type: "text".into(),
             is_nullable: true,
             is_primary_key: false,
+            masked: false,
         }
     }
 

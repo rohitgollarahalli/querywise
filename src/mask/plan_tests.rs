@@ -1,0 +1,765 @@
+//! Tests for the provenance analyser. Each runs the public `plan` + `apply`
+//! on a fabricated result and reads off which columns were replaced:
+//! `-` unchanged, `R` redacted, `H` hashed, `P` partial.
+
+use super::*;
+use crate::db::{ColumnInfo, QueryResult, SchemaInfo, TableInfo, TableKind};
+use crate::policy::DbKind;
+
+fn col(name: &str) -> ColumnInfo {
+    ColumnInfo {
+        name: name.into(),
+        data_type: "text".into(),
+        is_nullable: true,
+        is_primary_key: false,
+        masked: false,
+    }
+}
+
+fn table(schema: Option<&str>, name: &str, kind: TableKind, cols: &[&str]) -> TableInfo {
+    TableInfo {
+        name: name.into(),
+        schema: schema.map(Into::into),
+        kind,
+        columns: cols.iter().map(|c| col(c)).collect(),
+        row_count: None,
+    }
+}
+
+fn catalog(db_type: &str) -> SchemaInfo {
+    let s = if db_type == "sqlite" {
+        None
+    } else {
+        Some("public")
+    };
+    SchemaInfo {
+        tables: vec![
+            table(
+                s,
+                "users",
+                TableKind::Table,
+                &["id", "name", "email", "phone", "ssn", "card"],
+            ),
+            table(s, "leads", TableKind::Table, &["id", "email"]),
+            table(s, "orgs", TableKind::Table, &["id", "title"]),
+            table(s, "orders", TableKind::Table, &["id", "user_id", "total"]),
+            table(s, "some_view", TableKind::View, &["id", "email_copy"]),
+        ],
+        db_type: db_type.into(),
+        truncated: false,
+        warnings: 0,
+        first_error: None,
+    }
+}
+
+fn config(extra: &str) -> MaskConfig {
+    #[derive(serde::Deserialize)]
+    struct T {
+        #[serde(default)]
+        mask: Vec<rules::RawMaskRule>,
+        mask_filters: Option<MaskFilters>,
+        #[serde(default)]
+        mask_trusted_relations: Vec<String>,
+        #[serde(default)]
+        mask_trusted_functions: Vec<String>,
+    }
+    let text = format!(
+        "{extra}\n\
+         [[mask]]\ntable='users'\ncolumns=['email']\n\
+         [[mask]]\ntable='leads'\ncolumns=['email']\n\
+         [[mask]]\ntable='users'\ncolumns=['ssn']\nmode='hash'\n\
+         [[mask]]\ntable='users'\ncolumns=['card']\nmode='partial'\nkeep=4\n"
+    );
+    let t: T = toml::from_str(&text).unwrap();
+    rules::resolve(
+        &t.mask,
+        t.mask_filters,
+        &t.mask_trusted_relations,
+        &t.mask_trusted_functions,
+    )
+    .unwrap()
+}
+
+fn kind_of(db: &str) -> DbKind {
+    DbKind::from_db_type(db).unwrap()
+}
+
+fn result(headers: &[&str]) -> QueryResult {
+    QueryResult {
+        columns: headers.iter().map(|h| h.to_string()).collect(),
+        rows: vec![(0..headers.len())
+            .map(|i| format!("secret{i}@x.com-value"))
+            .collect()],
+        row_count: 1,
+        execution_time_ms: 0,
+        truncated: false,
+        bytes_truncated: false,
+        truncated_cells: 0,
+        masked_columns: vec![],
+    }
+}
+
+fn key() -> MaskKey {
+    MaskKey::from_bytes([7; 32])
+}
+
+fn go(db: &str, cfg: &MaskConfig, sql: &str, headers: &[&str]) -> (String, Plan, Outcome) {
+    let cat = catalog(db);
+    let p = plan(sql, kind_of(db), Some(&cat), cfg);
+    let mut r = result(headers);
+    let o = apply(&p, cfg, Some(&key()), &mut r);
+    let mut s = String::new();
+    for cell in &r.rows[0] {
+        s.push(if cell.starts_with("secret") {
+            '-'
+        } else if cell == "***" {
+            'R'
+        } else if cell.starts_with("h:") {
+            'H'
+        } else if cell.starts_with("***") {
+            'P'
+        } else {
+            '?'
+        });
+        // Whatever was replaced must not carry the original.
+        assert!(
+            !cell.contains("@x.com") || cell.starts_with("secret"),
+            "{sql}: {cell}"
+        );
+    }
+    (s, p, o)
+}
+
+fn run(sql: &str, headers: &[&str]) -> String {
+    go("postgresql", &config(""), sql, headers).0
+}
+
+fn run_db(db: &str, sql: &str, headers: &[&str]) -> String {
+    go(db, &config(""), sql, headers).0
+}
+
+fn refused(sql: &str) -> bool {
+    let cfg = config("");
+    let cat = catalog("postgresql");
+    plan(sql, DbKind::Postgres, Some(&cat), &cfg)
+        .refusal()
+        .is_some()
+}
+
+const USERS: [&str; 6] = ["id", "name", "email", "phone", "ssn", "card"];
+
+#[test]
+fn plan_alias_star_and_joins() {
+    assert_eq!(run("SELECT email AS e FROM users", &["e"]), "R");
+    assert_eq!(run("SELECT email FROM users", &["email"]), "R");
+    assert_eq!(run("SELECT id, name FROM users", &["id", "name"]), "--");
+    assert_eq!(run("SELECT * FROM users", &USERS), "--R-HP");
+    assert_eq!(
+        run(
+            "SELECT u.*, o.title FROM users u JOIN orgs o ON o.id = u.id",
+            &["id", "name", "email", "phone", "ssn", "card", "title"]
+        ),
+        "--R-HP-"
+    );
+    assert_eq!(
+        run("SELECT e.* FROM (SELECT * FROM users) e", &USERS),
+        "--R-HP"
+    );
+    assert_eq!(run("SELECT users.* FROM users", &USERS), "--R-HP");
+    assert_eq!(run("SELECT id, email FROM users", &["id", "email"]), "-R");
+}
+
+#[test]
+fn plan_hash_and_partial_only_for_plain_copies() {
+    assert_eq!(run("SELECT ssn FROM users", &["ssn"]), "H");
+    assert_eq!(run("SELECT ssn AS s FROM users", &["s"]), "H");
+    assert_eq!(run("SELECT card FROM users", &["card"]), "P");
+    assert_eq!(run("SELECT (card) FROM users", &["card"]), "P");
+    assert_eq!(
+        run("SELECT x FROM (SELECT ssn AS x FROM users) s", &["x"]),
+        "H"
+    );
+    // Anything computed is redacted outright: a hash of one letter gives the
+    // letter away.
+    assert_eq!(run("SELECT lower(ssn) FROM users", &["lower"]), "R");
+    assert_eq!(
+        run("SELECT substr(card, 1, 1) FROM users", &["substr"]),
+        "R"
+    );
+    assert_eq!(run("SELECT ssn::text FROM users", &["ssn"]), "R");
+    assert_eq!(run("SELECT ssn || 'x' FROM users", &["?column?"]), "R");
+    assert_eq!(run("SELECT max(ssn) FROM users", &["max"]), "R");
+}
+
+#[test]
+fn plan_aggregates_and_count() {
+    assert_eq!(run("SELECT count(*) FROM users", &["count"]), "-");
+    assert_eq!(
+        run(
+            "SELECT count(email), count(DISTINCT email), max(id) FROM users",
+            &["count", "count", "max"]
+        ),
+        "---"
+    );
+    assert_eq!(
+        run(
+            "SELECT round(100.0 * count(email) / count(*)) FROM users",
+            &["round"]
+        ),
+        "-"
+    );
+    assert_eq!(
+        run(
+            "SELECT min(email), string_agg(email, ','), lower(email), email::text FROM users",
+            &["min", "string_agg", "lower", "email"]
+        ),
+        "RRRR"
+    );
+    assert_eq!(
+        run(
+            "SELECT array_agg(email), json_agg(email), first_value(email) OVER () FROM users",
+            &["a", "b", "c"]
+        ),
+        "RRR"
+    );
+}
+
+#[test]
+fn plan_expressions_over_masked_columns() {
+    assert_eq!(
+        run(
+            "SELECT CASE WHEN email LIKE 'a%' THEN 1 ELSE 0 END, id FROM users",
+            &["case", "id"]
+        ),
+        "R-"
+    );
+    assert_eq!(run("SELECT email || '!' FROM users", &["?column?"]), "R");
+    assert_eq!(
+        run("SELECT coalesce(email, 'none') FROM users", &["coalesce"]),
+        "R"
+    );
+    assert_eq!(
+        run(
+            "SELECT row_number() OVER (ORDER BY email) FROM users",
+            &["rn"]
+        ),
+        "R"
+    );
+    assert_eq!(
+        run(
+            "SELECT (SELECT l.email FROM leads l WHERE l.id = u.id) FROM users u",
+            &["email"]
+        ),
+        "R"
+    );
+    assert_eq!(
+        run("VALUES ((SELECT email FROM users LIMIT 1))", &["column1"]),
+        "R"
+    );
+}
+
+#[test]
+fn plan_whole_row_references() {
+    assert_eq!(run("SELECT u FROM users u", &["u"]), "R");
+    assert_eq!(
+        run(
+            "SELECT row_to_json(u.*), to_jsonb(u) FROM users u",
+            &["row_to_json", "to_jsonb"]
+        ),
+        "RR"
+    );
+    assert_eq!(run("SELECT json_agg(users) FROM users", &["json_agg"]), "R");
+    assert_eq!(run("SELECT (u).email FROM users u", &["email"]), "R");
+    assert_eq!(run("SELECT to_jsonb(orgs) FROM orgs", &["to_jsonb"]), "-");
+}
+
+#[test]
+fn plan_derived_tables_ctes_and_lateral() {
+    assert_eq!(
+        run("SELECT x FROM (SELECT email AS x FROM users) s", &["x"]),
+        "R"
+    );
+    assert_eq!(
+        run(
+            "WITH c(a, b) AS (SELECT id, email FROM users) SELECT b, a FROM c",
+            &["b", "a"]
+        ),
+        "R-"
+    );
+    assert_eq!(
+        run(
+            "WITH c AS (SELECT email AS x FROM users) SELECT * FROM c",
+            &["x"]
+        ),
+        "R"
+    );
+    assert_eq!(
+        run(
+            "SELECT x.* FROM users u, LATERAL (SELECT u.email AS e) x",
+            &["e"]
+        ),
+        "R"
+    );
+    // A CTE named like a table hides the table.
+    assert_eq!(
+        run(
+            "WITH users AS (SELECT 1 AS email) SELECT email FROM users",
+            &["email"]
+        ),
+        "-"
+    );
+}
+
+#[test]
+fn plan_recursive_cte() {
+    assert_eq!(
+        run(
+            "WITH RECURSIVE r(n, v) AS (SELECT 1, 'a' UNION ALL \
+             SELECT n + 1, (SELECT email FROM users LIMIT 1) FROM r WHERE n < 3) \
+             SELECT n, v FROM r",
+            &["n", "v"]
+        ),
+        "-R"
+    );
+}
+
+#[test]
+fn plan_set_operations() {
+    assert_eq!(
+        run(
+            "SELECT name FROM users UNION ALL SELECT email FROM leads",
+            &["name"]
+        ),
+        "R"
+    );
+    assert_eq!(
+        run(
+            "SELECT id FROM users UNION ALL SELECT id FROM leads",
+            &["id"]
+        ),
+        "-"
+    );
+    // Different widths: nothing can be said, so everything goes.
+    assert_eq!(
+        run(
+            "SELECT id, name FROM users UNION ALL SELECT email FROM leads",
+            &["id", "name"]
+        ),
+        "RR"
+    );
+}
+
+#[test]
+fn plan_using_and_natural_match_by_header() {
+    let h = ["id", "name", "email", "phone", "ssn", "card", "email"];
+    assert_eq!(
+        run("SELECT * FROM users JOIN leads USING (id)", &h),
+        "--R-HPR"
+    );
+    assert_eq!(run("SELECT * FROM users NATURAL JOIN leads", &h), "--R-HPR");
+}
+
+#[test]
+fn unknown_relations_functions_and_names_are_redacted() {
+    // 2. a relation outside the catalog, and a view
+    assert_eq!(run("SELECT id FROM mystery", &["id"]), "R");
+    assert_eq!(run("SELECT id FROM other.users", &["id"]), "R");
+    assert_eq!(run("SELECT * FROM some_view", &["id", "email_copy"]), "RR");
+    assert_eq!(
+        run(
+            "SELECT most_common_vals FROM pg_stats",
+            &["most_common_vals"]
+        ),
+        "R"
+    );
+    // 3. a name that resolves to nothing
+    assert_eq!(run("SELECT nope FROM users", &["nope"]), "R");
+    // 4. a function that is not on the list
+    assert_eq!(run("SELECT get_email(id) FROM users", &["get_email"]), "R");
+    // ...unless the user trusts it
+    let cfg = config("mask_trusted_functions = ['get_email']");
+    assert_eq!(
+        go(
+            "postgresql",
+            &cfg,
+            "SELECT get_email(id) FROM users",
+            &["get_email"]
+        )
+        .0,
+        "-"
+    );
+    // 5. projections the walker does not model
+    assert_eq!(run("SELECT * EXCLUDE (email) FROM users", &["id"]), "R");
+    // count(*) needs no provenance
+    assert_eq!(run("SELECT count(*) FROM mystery", &["count"]), "-");
+    assert_eq!(run("SELECT 1, now()", &["?column?", "now"]), "--");
+}
+
+#[test]
+fn unknown_relations_that_are_known_clean() {
+    assert_eq!(
+        run(
+            "SELECT table_name FROM information_schema.tables",
+            &["table_name"]
+        ),
+        "-"
+    );
+    assert_eq!(run("SELECT g FROM generate_series(1, 3) g", &["g"]), "-");
+    assert_eq!(
+        run_db("sqlite", "SELECT name FROM sqlite_master", &["name"]),
+        "-"
+    );
+    let cfg = config("mask_trusted_relations = ['reporting.daily']");
+    assert_eq!(
+        go(
+            "postgresql",
+            &cfg,
+            "SELECT total FROM reporting.daily",
+            &["total"]
+        )
+        .0,
+        "-"
+    );
+    // A trusted relation still has its columns masked by name.
+    assert_eq!(
+        go(
+            "postgresql",
+            &cfg,
+            "SELECT email FROM reporting.daily",
+            &["email"]
+        )
+        .0,
+        "R"
+    );
+}
+
+#[test]
+fn unknown_statements_mask_everything() {
+    for (sql, h) in [
+        ("SELECT 1; SELECT email FROM users", vec!["a"]),
+        ("TABLE users", USERS.to_vec()),
+        ("SELECT email INTO x FROM users", vec!["email"]),
+        (
+            "INSERT INTO users (id) VALUES (1) RETURNING *",
+            USERS.to_vec(),
+        ),
+        ("SELEC email FROM", vec!["email"]),
+        ("", vec!["a"]),
+        ("   ", vec!["a"]),
+    ] {
+        let (s, p, _) = go("postgresql", &config(""), sql, &h);
+        assert!(s.chars().all(|c| c == 'R'), "{sql}: {s}");
+        assert!(p.masks_everything(), "{sql}");
+    }
+    let (s, _, _) = go(
+        "mysql",
+        &config(""),
+        "SELECT id /*! , email */ FROM users",
+        &["id", "email"],
+    );
+    assert_eq!(s, "RR");
+}
+
+#[test]
+fn plan_disagreeing_with_the_result_masks_everything() {
+    // The table gained a column after the schema was read.
+    let h = ["id", "name", "email", "phone", "ssn", "card", "extra"];
+    let (s, _, o) = go("postgresql", &config(""), "SELECT * FROM users", &h);
+    assert_eq!(s, "RRRRRRR");
+    assert_eq!(o, Outcome::Mismatch);
+    // A plain column whose header is not what the plan expects.
+    let (s, _, o) = go(
+        "postgresql",
+        &config(""),
+        "SELECT id, name FROM users",
+        &["name", "id"],
+    );
+    assert_eq!(s, "RR");
+    assert_eq!(o, Outcome::Mismatch);
+    // Header case does not matter.
+    assert_eq!(run("SELECT EMAIL, id FROM users", &["email", "ID"]), "R-");
+}
+
+#[test]
+fn plan_dialect_quirks() {
+    assert_eq!(run("SELECT \"Email\" FROM users", &["Email"]), "R");
+    assert_eq!(
+        run_db(
+            "mysql",
+            "SELECT `EMAIL`, \"email\" FROM Users",
+            &["EMAIL", "email"]
+        ),
+        "RR"
+    );
+    assert_eq!(
+        run_db(
+            "sqlite",
+            "SELECT rowid, [email], \"email\" FROM users",
+            &["rowid", "email", "email"]
+        ),
+        "-RR"
+    );
+    assert_eq!(
+        run_db("sqlite", "SELECT \"nope\" FROM users", &["nope"]),
+        "R"
+    );
+    assert_eq!(
+        run("SELECT public.users.email FROM public.users", &["email"]),
+        "R"
+    );
+}
+
+#[test]
+fn plan_names_in_more_than_one_schema_take_the_union() {
+    let mut cat = catalog("postgresql");
+    cat.tables.push(table(
+        Some("archive"),
+        "orgs",
+        TableKind::Table,
+        &["id", "email"],
+    ));
+    let cfg = config("");
+    // `orgs.email` is not masked (the rules name users and leads) ...
+    let p = plan(
+        "SELECT email FROM archive.orgs",
+        DbKind::Postgres,
+        Some(&cat),
+        &cfg,
+    );
+    let mut r = result(&["email"]);
+    apply(&p, &cfg, Some(&key()), &mut r);
+    assert!(r.rows[0][0].starts_with("secret"));
+    // ... and a new rule for any schema's `orgs` covers both copies.
+    let cfg2 = config("[[mask]]\ntable='orgs'\ncolumns=['email']\n");
+    let p = plan(
+        "SELECT email FROM orgs",
+        DbKind::Postgres,
+        Some(&cat),
+        &cfg2,
+    );
+    let mut r = result(&["email"]);
+    apply(&p, &cfg2, Some(&key()), &mut r);
+    assert_eq!(r.rows[0][0], "***");
+}
+
+#[test]
+fn plan_shadowing_aliases_do_not_hide_the_column() {
+    assert_eq!(
+        run(
+            "SELECT 'x' AS email, email AS id FROM users",
+            &["email", "id"]
+        ),
+        "-R"
+    );
+}
+
+#[test]
+fn plan_explain_and_show_are_clear() {
+    assert_eq!(run("EXPLAIN SELECT email FROM users", &["QUERY PLAN"]), "-");
+    assert!(refused("EXPLAIN SELECT id FROM users WHERE email = 'x'"));
+}
+
+#[test]
+fn plan_off_without_rules() {
+    let cfg = MaskConfig::default();
+    let cat = catalog("postgresql");
+    let p = plan(
+        "SELECT email FROM users",
+        DbKind::Postgres,
+        Some(&cat),
+        &cfg,
+    );
+    let mut r = result(&["email"]);
+    assert_eq!(apply(&p, &cfg, None, &mut r), Outcome::Untouched);
+    assert!(r.rows[0][0].starts_with("secret"));
+    assert!(!p.touched() && p.refusal().is_none());
+}
+
+#[test]
+fn plan_without_a_catalog_masks_everything_it_reads() {
+    let cfg = config("");
+    let p = plan("SELECT id FROM users", DbKind::Postgres, None, &cfg);
+    let mut r = result(&["id"]);
+    apply(&p, &cfg, None, &mut r);
+    assert_eq!(r.rows[0][0], "***");
+}
+
+#[test]
+fn filter_every_flagged_form_is_refused() {
+    for sql in [
+        "SELECT id FROM users WHERE email LIKE 'a%'",
+        "SELECT id FROM users WHERE email = 'bob@x.com'",
+        "SELECT id FROM users WHERE email IS NULL",
+        "SELECT id FROM users WHERE lower(email) = 'x'",
+        "SELECT id, name, email FROM users ORDER BY email",
+        "SELECT id, name, email FROM users ORDER BY 3",
+        "SELECT email AS n FROM users ORDER BY n",
+        "SELECT id FROM users GROUP BY id HAVING max(email) > 'm'",
+        "SELECT 'bob@x.com' INTERSECT SELECT email FROM users",
+        "SELECT email FROM users EXCEPT SELECT 'bob@x.com'",
+        "SELECT id FROM users LIMIT (SELECT length(email) FROM users LIMIT 1)",
+        "SELECT count(*) FILTER (WHERE email LIKE 'a%') FROM users",
+        "SELECT count(CASE WHEN email LIKE 'a%' THEN 1 END) FROM users",
+        "SELECT count(*) OVER (ORDER BY email) FROM users",
+        "SELECT u.id FROM users u JOIN (SELECT 'bob@x.com' AS e) v ON u.email = v.e",
+        "SELECT u.id FROM users u JOIN leads l ON lower(l.email) = lower(u.email)",
+        "SELECT u.id FROM users u JOIN leads l ON l.email LIKE u.email",
+        "SELECT id FROM users WHERE id IN (SELECT id FROM leads WHERE email = 'x')",
+        "SELECT id FROM users WHERE get_email(id) = 'x'",
+        "SELECT DISTINCT ON (email) id FROM users",
+        "SELECT id FROM users GROUP BY lower(email), id",
+        "SELECT id FROM users WHERE ssn = 'x'",
+        "SELECT id FROM mystery WHERE name = 'x'",
+        "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM leads WHERE leads.email = 'x')",
+    ] {
+        assert!(refused(sql), "should be refused: {sql}");
+    }
+}
+
+#[test]
+fn filter_allowed_forms_pass() {
+    for sql in [
+        "SELECT u.id FROM users u JOIN leads l ON l.email = u.email",
+        "SELECT u.id FROM users u, leads l WHERE u.email = l.email AND u.id > 1",
+        "SELECT email, count(*) FROM users GROUP BY email",
+        "SELECT DISTINCT email FROM users",
+        "SELECT id FROM users WHERE id > 5 ORDER BY name",
+        "SELECT name AS n FROM users ORDER BY n",
+        "SELECT count(email) FROM users",
+        "SELECT count(DISTINCT email) FROM users",
+        "SELECT count(*) FROM users WHERE name = 'x'",
+        "SELECT id FROM users ORDER BY id LIMIT 10 OFFSET 5",
+        "SELECT email FROM users",
+        "SELECT * FROM users",
+        "SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id WHERE o.total > 5",
+    ] {
+        assert!(!refused(sql), "should pass: {sql}");
+    }
+}
+
+#[test]
+fn filter_allow_turns_the_refusal_off_but_not_the_masks() {
+    let cfg = config("mask_filters = 'allow'");
+    let (s, p, _) = go(
+        "postgresql",
+        &cfg,
+        "SELECT id, email FROM users WHERE email LIKE 'a%'",
+        &["id", "email"],
+    );
+    assert_eq!(s, "-R");
+    assert!(p.refusal().is_none());
+}
+
+#[test]
+fn deep_input_does_not_panic_or_overflow() {
+    // 1200 terms: a left-deep tree 1200 levels down.
+    let plus = vec!["id"; 1200].join(" + ");
+    let sql = format!("SELECT {plus} FROM users");
+    assert_eq!(run(&sql, &["?column?"]), "-");
+    let cat = vec!["email"; 1200].join(" || ");
+    let sql = format!("SELECT {cat} FROM users");
+    assert_eq!(run(&sql, &["?column?"]), "R");
+    let wh = vec!["id > 0"; 1200].join(" AND ");
+    let _ = refused(&format!("SELECT id FROM users WHERE {wh}"));
+    // 300 nested subqueries and parentheses: whatever the parser does with
+    // them, the answer is a plan, never a crash, and nothing leaks.
+    let mut sql = String::from("email");
+    for _ in 0..300 {
+        sql = format!("(SELECT {sql} FROM users)");
+    }
+    let sql = format!("SELECT {sql}");
+    assert_eq!(run(&sql, &["email"]), "R");
+    let sql = format!(
+        "SELECT {}email{} FROM users",
+        "(".repeat(300),
+        ")".repeat(300)
+    );
+    assert_eq!(run(&sql, &["email"]), "R");
+    let sql = format!("SELECT * FROM {}users{}", "(".repeat(300), ")".repeat(300));
+    assert_eq!(run(&sql, &USERS).len(), 6);
+    assert!(run(&sql, &USERS).contains('R'));
+    // A huge statement is not analysed: everything is masked.
+    let sql = format!(
+        "SELECT id FROM users WHERE name = '{}'",
+        "x".repeat(200_000)
+    );
+    assert_eq!(run(&sql, &["id"]), "R");
+}
+
+#[test]
+fn touched_is_set_when_a_query_reads_masked_or_unknown_columns() {
+    let cfg = config("");
+    let cat = catalog("postgresql");
+    let t = |sql: &str| plan(sql, DbKind::Postgres, Some(&cat), &cfg).touched();
+    assert!(t("SELECT email FROM users"));
+    assert!(t("SELECT * FROM users"));
+    assert!(t("SELECT id FROM users WHERE email = 'x'"));
+    assert!(t("SELECT id FROM mystery"));
+    assert!(t("not sql"));
+    assert!(!t("SELECT id, name FROM users"));
+    assert!(!t("SELECT count(*) FROM users"));
+}
+
+#[test]
+fn plan_more_bypass_attempts() {
+    for (sql, h, want) in [
+        ("SELECT users.email FROM users", vec!["email"], "R"),
+        ("SELECT x.email FROM (SELECT * FROM users) x", vec!["email"], "R"),
+        ("SELECT json_agg(t) FROM (SELECT * FROM users) t", vec!["json_agg"], "R"),
+        ("SELECT to_jsonb(users.*) FROM users", vec!["to_jsonb"], "R"),
+        ("SELECT row(u.*) FROM users u", vec!["row"], "R"),
+        (
+            "SELECT e FROM users u1 CROSS JOIN LATERAL (SELECT u1.email) x(e)",
+            vec!["e"],
+            "R",
+        ),
+        ("SELECT c FROM users AS u(a, b, c, d, e, f)", vec!["c"], "R"),
+        ("SELECT a FROM users AS u(a, b, c, d, e, f)", vec!["a"], "-"),
+        (
+            "SELECT * FROM unnest(ARRAY[(SELECT email FROM users LIMIT 1)]) AS g",
+            vec!["g"],
+            "R",
+        ),
+        (
+            "SELECT json_object('e', email) FROM users",
+            vec!["json_object"],
+            "R",
+        ),
+        (
+            "SELECT email FROM (SELECT email FROM users) a JOIN (SELECT 1) b ON true",
+            vec!["email"],
+            "R",
+        ),
+        (
+            "SELECT * FROM (SELECT email, id FROM users) s(x, y)",
+            vec!["x", "y"],
+            "R-",
+        ),
+        (
+            "SELECT t.* FROM (SELECT * FROM users UNION ALL SELECT id, title, title, title, title, title FROM orgs) t",
+            vec!["id", "name", "email", "phone", "ssn", "card"],
+            "--R-RR",
+        ),
+    ] {
+        assert_eq!(run(sql, &h), want, "{sql}");
+    }
+    assert_eq!(
+        run_db(
+            "mysql",
+            "SELECT MATCH(email) AGAINST ('x') FROM users",
+            &["m"]
+        ),
+        "R"
+    );
+    for sql in [
+        "SELECT id FROM users ORDER BY email",
+        "SELECT id AS email FROM users ORDER BY email",
+        "SELECT sum(1) OVER w FROM users WINDOW w AS (ORDER BY email)",
+        "SELECT id FROM users WHERE id = (SELECT id FROM leads WHERE email = 'x' LIMIT 1)",
+        "SELECT id FROM users WHERE email::text > 'a'",
+        "SELECT id FROM users u WHERE u IS NOT NULL",
+        "SELECT id FROM users WHERE (u.email) = 'x'",
+    ] {
+        assert!(refused(sql), "should be refused: {sql}");
+    }
+}

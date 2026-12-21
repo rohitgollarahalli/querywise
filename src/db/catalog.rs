@@ -311,6 +311,7 @@ async fn all_columns(db: &Database) -> Columns {
                     data_type: r[2].clone(),
                     is_nullable: r[3] == "0",
                     is_primary_key: r[4].parse::<i64>().unwrap_or(0) > 0,
+                    masked: false,
                 },
             )
         } else {
@@ -321,6 +322,7 @@ async fn all_columns(db: &Database) -> Columns {
                     data_type: r[3].clone(),
                     is_nullable: r[4] == "YES",
                     is_primary_key: r[5] == "YES",
+                    masked: false,
                 },
             )
         };
@@ -565,6 +567,7 @@ pub async fn describe_table(
                     data_type: r[1].clone(),
                     is_nullable: r[2] == "0",
                     is_primary_key: r[3].parse::<i64>().unwrap_or(0) > 0,
+                    masked: false,
                 })
                 .collect();
             Ok(TableDetail {
@@ -591,6 +594,7 @@ fn detail(
             data_type: r[1].clone(),
             is_nullable: r[2] == "YES",
             is_primary_key: is_pk(r),
+            masked: false,
         })
         .collect();
     TableDetail {
@@ -767,6 +771,7 @@ mod tests {
             data_type: "int".into(),
             is_nullable: true,
             is_primary_key: false,
+            masked: false,
         }
     }
 
