@@ -90,14 +90,18 @@ async fn gate_masks_select_star() {
         r.masked_columns,
         vec!["email".to_string(), "ssn".to_string()]
     );
-    // The aliased and computed forms too.
-    let r = g
-        .query(
-            "SELECT email AS e, lower(email) AS l, upper(ssn) AS s FROM users",
-            "t",
-        )
-        .await
-        .unwrap();
+    // The aliased form too.
+    let r = g.query("SELECT email AS e FROM users", "t").await.unwrap();
+    assert!(r.rows.iter().all(|row| row[0] == "***"), "{r:?}");
+    // Computed forms are refused by default (an expression can fail for some
+    // values only); where filters are allowed they come back redacted.
+    let computed = "SELECT email AS e, lower(email) AS l, upper(ssn) AS s FROM users";
+    let e = g.query(computed, "t").await.unwrap_err();
+    assert!(e.to_string().contains("masked"), "{e}");
+    let d2 = Dir::new("star-allow");
+    let g = gate(&d2, &format!("mask_filters = \"allow\"\n{RULES}"), false).await;
+    g.schema().await.unwrap();
+    let r = g.query(computed, "t").await.unwrap();
     assert!(!flat(&r).contains(CANARY));
     assert!(
         r.rows.iter().all(|row| row.iter().all(|c| c == "***")),
@@ -425,6 +429,379 @@ async fn bypass_attempts_on_sqlite_never_show_the_canary() {
     );
     let log = std::fs::read_to_string(d.p("audit.jsonl")).unwrap();
     assert!(!log.contains(CANARY));
+}
+
+// ---------------------------------------------------------------------------
+// Reproductions from the adversarial review of #93. The database is the one
+// the review used: three users, and an `orders` table that no rule covers.
+
+const EMAILS: [&str; 3] = ["bob@x.com", "alice@y.org", "carol@z.net"];
+const BREAKER_RULES: &str = "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n";
+
+async fn breaker_gate(dir: &Dir, allow: bool) -> Gate {
+    let url = format!("sqlite:{}?mode=rwc", dir.p("x.db").display());
+    let db = Database::connect(&url).await.unwrap();
+    let g = Gate::new(db, None);
+    g.set_read_only(false);
+    for sql in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+        "INSERT INTO users VALUES (1, 'Bob', 'bob@x.com'), (2, 'Alice', 'alice@y.org'), (3, 'Carol', 'carol@z.net')",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT)",
+        "INSERT INTO orders VALUES (1, 'widget'), (2, 'bob@x.com')",
+    ] {
+        g.query(sql, "setup").await.unwrap();
+    }
+    drop(g);
+    let db = Database::connect(&url).await.unwrap();
+    let mut g = Gate::new(db, None);
+    let rules = if allow {
+        format!("mask_filters = \"allow\"\n{BREAKER_RULES}")
+    } else {
+        BREAKER_RULES.to_string()
+    };
+    let cfg: AppConfig = toml::from_str(&rules).unwrap();
+    g.set_masks(cfg.resolved_masks().unwrap());
+    g.set_mask_key_path(dir.p("mask.key"));
+    g.schema().await.unwrap();
+    g
+}
+
+/// The query must be refused for its use of a masked column, before it runs.
+async fn assert_refused(g: &Gate, sql: &str) {
+    match g.query(sql, "t").await {
+        Ok(r) => panic!("should be refused: {sql}\n{r:?}"),
+        Err(e) => assert!(
+            matches!(
+                e.downcast_ref::<QueryError>(),
+                Some(QueryError::MaskedColumn(_))
+            ),
+            "{sql}: refused for another reason: {e}"
+        ),
+    }
+}
+
+/// With `mask_filters = "allow"` nothing is refused, so the masks alone must
+/// hold: the query runs and no email shows.
+async fn assert_runs_masked(g: &Gate, sql: &str) {
+    let r = g
+        .query(sql, "t")
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let text = flat(&r);
+    for e in EMAILS {
+        // `orders.item` holds bob@x.com in clear by design; these queries do
+        // not read it.
+        assert!(!text.contains(e), "{sql}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn c1_opaque_inner_relation_does_not_hide_an_outer_masked_column() {
+    let d = Dir::new("c1");
+    let g = breaker_gate(&d, true).await;
+    for sql in [
+        "SELECT (SELECT e FROM sqlite_master LIMIT 1) AS x FROM (SELECT email AS e FROM users)",
+        "SELECT (SELECT e FROM json_each('[1]')) AS x FROM (SELECT email AS e FROM users)",
+        "SELECT (SELECT e FROM pragma_table_info('users') LIMIT 1) AS x FROM (SELECT email AS e FROM users)",
+        "SELECT (SELECT e FROM sqlite_master m, json_each('[1]') j LIMIT 1) AS x FROM (SELECT email AS e FROM users)",
+        "SELECT (SELECT (SELECT e FROM json_each('[1]')) FROM sqlite_master LIMIT 1) AS x FROM (SELECT email AS e FROM users)",
+    ] {
+        assert_runs_masked(&g, sql).await;
+    }
+    // A column the opaque relation does have stays readable.
+    let r = g
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], "orders", "{r:?}");
+}
+
+#[tokio::test]
+async fn c2_cte_names_are_bound_before_any_body_is_read() {
+    let d = Dir::new("c2");
+    let g = breaker_gate(&d, true).await;
+    for sql in [
+        // A later sibling shadows the catalog table inside an earlier CTE.
+        "WITH a AS (SELECT * FROM orders), orders(id, item) AS (SELECT id, email FROM users) SELECT * FROM a",
+        "WITH a AS (SELECT item FROM orders), orders(id, item) AS (SELECT id, email FROM users) SELECT item FROM a",
+        // SQLite needs no RECURSIVE keyword for a CTE to read itself.
+        "WITH orders(id, item) AS (SELECT email, 'x' FROM users UNION ALL SELECT 1, id FROM orders LIMIT 6) SELECT item FROM orders",
+        "WITH RECURSIVE orders(id, item) AS (SELECT email, 'x' FROM users UNION ALL SELECT 1, id FROM orders LIMIT 6) SELECT item FROM orders",
+        // A CTE in a nested query is not seen as the catalog table either.
+        "SELECT * FROM (WITH a AS (SELECT * FROM orders), orders(id, item) AS (SELECT id, email FROM users) SELECT * FROM a)",
+    ] {
+        assert_runs_masked(&g, sql).await;
+    }
+    // A CTE that only reads earlier ones keeps its clear columns.
+    let r = g
+        .query(
+            "WITH a AS (SELECT id, name FROM users), b AS (SELECT name FROM a WHERE id = 1) SELECT name FROM b",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], "Bob", "{r:?}");
+}
+
+#[tokio::test]
+async fn sibling_derived_tables_do_not_hide_an_outer_masked_column() {
+    // SQLite resolves `e` inside `b` to the outer query, not to its sibling
+    // `a`: a FROM subquery cannot see the tables next to it.
+    let d = Dir::new("sibling");
+    let g = breaker_gate(&d, true).await;
+    for sql in [
+        "SELECT (SELECT b.x FROM (SELECT 1 AS e) a, (SELECT e AS x) b) AS y FROM (SELECT email AS e FROM users)",
+        "SELECT (SELECT b.x FROM (SELECT 1 AS e) a JOIN (SELECT e AS x) b ON 1) AS y FROM (SELECT email AS e FROM users)",
+        "SELECT (SELECT x FROM orders e, (SELECT e AS x) b LIMIT 1) AS y FROM (SELECT email AS e FROM users)",
+    ] {
+        assert_runs_masked(&g, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn i1_group_by_is_refused_for_a_masked_column_alias_or_position() {
+    let d = Dir::new("i1");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        "SELECT group_concat(id), email LIKE 'b%' AS x FROM users GROUP BY x",
+        "SELECT group_concat(id), email AS x FROM users GROUP BY x",
+        "SELECT group_concat(id), email FROM users GROUP BY 2",
+        "SELECT min(id) FROM users GROUP BY email",
+        "SELECT min(id) FROM users GROUP BY users.email",
+        "SELECT min(id) FROM users GROUP BY (email)",
+        "SELECT u.id FROM users u GROUP BY u.id, u.email LIKE 'b%'",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn i2_row_order_by_a_masked_column_is_refused() {
+    let d = Dir::new("i2");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        "SELECT min(id) FROM (SELECT id, email FROM users UNION ALL SELECT -1, 'bz') GROUP BY email",
+        "SELECT email, id FROM users UNION SELECT 'bz', -1",
+        "SELECT id, row_number() OVER (ORDER BY email) AS r FROM (SELECT id, email FROM users UNION ALL SELECT -1, 'bz')",
+        "SELECT id, ntile(2) OVER (ORDER BY email) FROM users",
+        "SELECT first_value(id) OVER (ORDER BY email) FROM users",
+        "SELECT first_value(id) OVER (ORDER BY email LIKE 'c%' DESC) FROM users LIMIT 1",
+        "SELECT id, sum(1) OVER (PARTITION BY email LIKE 'b%') FROM users",
+        "SELECT id, sum(1) OVER (PARTITION BY email) FROM users",
+        "SELECT id, sum(1) OVER w FROM users WINDOW w AS (ORDER BY email)",
+        "SELECT group_concat(id ORDER BY email) FROM users",
+        "SELECT id FROM users ORDER BY email",
+        "SELECT id, email AS e FROM users ORDER BY e",
+        "SELECT id, email FROM users ORDER BY 2",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn i3_dedup_over_a_masked_column_is_refused() {
+    let d = Dir::new("i3");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        "SELECT email FROM users UNION SELECT 'bob@x.com'",
+        "SELECT email FROM users UNION SELECT 'nobody@x.com'",
+        "SELECT DISTINCT email FROM (SELECT email FROM users UNION ALL SELECT 'bob@x.com')",
+        "SELECT DISTINCT email FROM (SELECT email FROM users UNION ALL SELECT 'nobody@x.com')",
+        "SELECT DISTINCT email FROM users",
+        "SELECT DISTINCT id, email FROM users",
+        "SELECT count(DISTINCT email) FROM users",
+        "SELECT count(DISTINCT email) FROM (SELECT email FROM users UNION ALL SELECT 'bob@x.com')",
+        "SELECT x FROM (SELECT email x FROM users) EXCEPT SELECT 'bob@x.com'",
+        "SELECT email FROM users INTERSECT SELECT 'bob@x.com'",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    // UNION ALL compares nothing.
+    let r = g
+        .query("SELECT email FROM users UNION ALL SELECT 'x'", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows.len(), 4);
+    assert!(r.rows.iter().all(|row| row[0] == "***"), "{r:?}");
+}
+
+#[tokio::test]
+async fn i4_error_or_no_error_does_not_depend_on_a_masked_value() {
+    let d = Dir::new("i4");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        "SELECT CASE WHEN email LIKE 'b%' THEN abs(-9223372036854775807 - 1) ELSE 1 END AS c FROM users WHERE id = 1",
+        "SELECT CASE WHEN email LIKE 'q%' THEN abs(-9223372036854775807 - 1) ELSE 1 END AS c FROM users WHERE id = 1",
+        "SELECT iif(email LIKE 'b%', abs(-9223372036854775807 - 1), 1) FROM users",
+        "SELECT json(email) FROM users",
+        "SELECT email || zeroblob(999999990) FROM users",
+        "SELECT sum(CASE WHEN email LIKE 'b%' THEN 9223372036854775807 ELSE 0 END) + sum(1) FROM users",
+        "SELECT x FROM (SELECT CASE WHEN email LIKE 'b%' THEN abs(-9223372036854775807 - 1) ELSE 1 END AS x FROM users)",
+        "SELECT CAST(email AS INTEGER) FROM users",
+        "SELECT lower(email) FROM users",
+        "VALUES ((SELECT CASE WHEN email LIKE 'b%' THEN abs(-9223372036854775807 - 1) END FROM users))",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn i5_table_function_arguments_from_a_masked_column_are_refused() {
+    let d = Dir::new("i5");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        "SELECT u.id FROM users u JOIN json_each(CASE WHEN u.email LIKE 'b%' THEN '[1]' ELSE '[]' END)",
+        "SELECT u.id, j.key FROM users u, json_each('[' || replace(hex(u.email), '', '') || ']') j",
+        "SELECT u.id FROM users u, json_each(u.email)",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    let r = g
+        .query("SELECT j.value FROM json_each('[7]') j", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], "7", "{r:?}");
+}
+
+#[tokio::test]
+async fn i6_bare_column_next_to_min_or_max_of_a_masked_column_is_refused() {
+    let d = Dir::new("i6");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        "SELECT id, max(email) FROM users",
+        "SELECT id, max(email LIKE 'c%') FROM users",
+        "SELECT id, min(email) FROM users",
+        "SELECT max(email) FROM users HAVING id = 3",
+        "SELECT id, length(email), typeof(email), min(email), count(email) FROM users",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn m1_equality_is_only_let_through_between_two_masked_columns_of_different_tables() {
+    let d = Dir::new("m1");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        // A clear column that equals the masked one would show its value.
+        "SELECT o.item FROM users u JOIN orders o ON u.email = o.item",
+        "SELECT count(*) FROM users u JOIN orders o ON u.email = o.item",
+        "SELECT id FROM users WHERE email = name",
+        "SELECT id FROM users WHERE email = email",
+        "SELECT id FROM users u WHERE EXISTS (SELECT 1 FROM users WHERE u.email = name)",
+        "SELECT * FROM users u JOIN (SELECT item AS email FROM orders) o USING (email)",
+        "SELECT * FROM users NATURAL JOIN (SELECT item AS email FROM orders)",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    // The same masked column of two copies of the table: which rows pair up.
+    let r = g
+        .query(
+            "SELECT u.id, v.id FROM users u JOIN users v ON u.email = v.email ORDER BY u.id",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows.len(), 3, "{r:?}");
+    let r = g
+        .query("SELECT u.id FROM users u JOIN users v USING (email)", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows.len(), 3, "{r:?}");
+}
+
+#[tokio::test]
+async fn m2_rowid_aliases_stay_readable() {
+    let d = Dir::new("m2");
+    let g = breaker_gate(&d, false).await;
+    let r = g
+        .query(
+            "SELECT rowid, _rowid_, oid, email FROM users ORDER BY id",
+            "t",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0], ["1", "1", "1", "***"], "{r:?}");
+}
+
+#[tokio::test]
+async fn a_statement_that_cannot_be_analysed_is_refused_not_run_blind() {
+    let d = Dir::new("blind");
+    let g = breaker_gate(&d, false).await;
+    // Padding past the size limit used to skip the filter check: the row
+    // count then answered the LIKE.
+    let pad = " ".repeat(70_000);
+    assert_refused(
+        &g,
+        &format!("SELECT 1 AS one FROM users WHERE email LIKE 'b%' {pad}"),
+    )
+    .await;
+    // Too deep for the parser: the read-only policy refuses what it cannot
+    // parse, so this does not run either.
+    let mut nested = String::from("SELECT id FROM users WHERE email LIKE 'b%'");
+    for _ in 0..60 {
+        nested = format!("SELECT * FROM ({nested})");
+    }
+    assert!(g.query(&nested, "t").await.is_err());
+    // With `mask_filters = "allow"` it runs with every column masked.
+    let d2 = Dir::new("blind-allow");
+    let g = breaker_gate(&d2, true).await;
+    let r = g
+        .query(&format!("SELECT id, name FROM users {pad}"), "t")
+        .await
+        .unwrap();
+    assert!(
+        r.rows.iter().all(|row| row.iter().all(|c| c == "***")),
+        "{r:?}"
+    );
+}
+
+/// The refusals must not catch queries that read nothing masked, or that only
+/// show a masked column as a plain (masked) output.
+#[tokio::test]
+async fn refuse_mode_still_runs_ordinary_queries() {
+    let d = Dir::new("ordinary");
+    let g = breaker_gate(&d, false).await;
+    for (sql, rows) in [
+        ("SELECT id, email FROM users", 3),
+        ("SELECT * FROM users ORDER BY id", 3),
+        ("SELECT u.*, o.item FROM users u JOIN orders o ON o.id = u.id", 2),
+        ("SELECT * FROM users NATURAL JOIN orders", 2),
+        ("SELECT name, count(*) FROM users GROUP BY name ORDER BY 2 DESC, name", 3),
+        ("SELECT name, max(id) FROM users GROUP BY name", 3),
+        ("SELECT DISTINCT name FROM users", 3),
+        ("SELECT id FROM users UNION SELECT id FROM orders ORDER BY id", 3),
+        ("SELECT id FROM users UNION ALL SELECT id FROM orders ORDER BY id DESC LIMIT 4", 4),
+        ("SELECT id, email FROM users UNION ALL SELECT id, item FROM orders", 5),
+        ("SELECT id, row_number() OVER (ORDER BY name) FROM users", 3),
+        ("SELECT lower(name), id + 1, CASE WHEN id > 1 THEN 'x' END FROM users WHERE name LIKE 'B%'", 1),
+        ("SELECT e FROM (SELECT email AS e, id FROM users) WHERE id = 1", 1),
+        ("WITH c AS (SELECT id, email FROM users) SELECT email FROM c ORDER BY id", 3),
+        ("SELECT (SELECT email FROM users WHERE id = 1) AS e", 1),
+        ("SELECT count(*), max(id), group_concat(name) FROM users", 1),
+        ("SELECT id, max(name) FROM users", 1),
+        ("SELECT name FROM sqlite_master WHERE type = 'table'", 2),
+        ("SELECT j.value FROM json_each('[1,2]') j", 2),
+        ("SELECT item FROM orders ORDER BY item", 2),
+    ] {
+        let r = g
+            .query(sql, "t")
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.rows.len(), rows, "{sql}: {r:?}");
+        let text = flat(&r);
+        if !sql.contains("orders") {
+            assert!(!text.contains(CANARY), "{sql}: {text}");
+        }
+    }
+    let r = g
+        .query("SELECT id, email FROM users ORDER BY id", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0], ["1", "***"]);
 }
 
 #[tokio::test]

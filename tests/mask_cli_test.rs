@@ -92,7 +92,7 @@ fn e_flag_output_is_masked() {
     for sql in [
         "SELECT * FROM users",
         "SELECT email FROM users",
-        "SELECT lower(email) AS e FROM users",
+        "SELECT email AS e, id FROM users ORDER BY id",
         "SELECT u.* FROM users u",
     ] {
         let o = qw(&d, &["-e", sql]);
@@ -108,10 +108,17 @@ fn e_flag_output_is_masked() {
 #[test]
 fn e_flag_refuses_filters_on_masked_columns() {
     let d = seeded("filter", RULES);
-    let o = qw(&d, &["-e", "SELECT id FROM users WHERE email LIKE 'b%'"]);
-    assert!(!o.status.success());
-    assert!(text(&o).contains("masked"), "{}", text(&o));
-    assert!(!text(&o).contains(CANARY));
+    for sql in [
+        "SELECT id FROM users WHERE email LIKE 'b%'",
+        "SELECT lower(email) AS e FROM users",
+        "SELECT email, count(*) FROM users GROUP BY email",
+        "SELECT DISTINCT email FROM users",
+    ] {
+        let o = qw(&d, &["-e", sql]);
+        assert!(!o.status.success(), "{sql}");
+        assert!(text(&o).contains("masked"), "{sql}: {}", text(&o));
+        assert!(!text(&o).contains(CANARY));
+    }
 }
 
 #[test]

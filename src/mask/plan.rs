@@ -13,6 +13,22 @@
 //! whole result. `Select` and `Query` are destructured with every field named,
 //! so a sqlparser upgrade that adds a field stops the build instead of
 //! leaving a new place for a value to hide.
+//!
+//! The same pass finds the uses of a masked column that would tell the
+//! reader about its values without showing them (`Plan::refusal`). The rule:
+//! a masked or unknown column may be a plain select-list item, or one side of
+//! an equality between two masked base columns of different table
+//! references. Every other use is a finding: filters, sort and group keys,
+//! DISTINCT and set operations that compare it, table function arguments,
+//! and any expression over it (an expression can fail for some values only,
+//! and whether the query failed is visible). A query that cannot be analysed
+//! is a finding too.
+//!
+//! Names are resolved pessimistically. Only a column that a visible relation
+//! lists settles what a name means; a relation whose columns are not known,
+//! an output alias, a sibling in FROM that may not be visible, and a later
+//! entry of a WITH list are readings the database may or may not take, so
+//! the search continues outwards and the result covers all of them.
 
 use super::functions::is_pure;
 use super::rules::{MaskConfig, MaskFilters, MaskMode};
@@ -21,8 +37,9 @@ use crate::policy::DbKind;
 use sqlparser::ast::{
     Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Join,
     JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, OrderByKind, Query,
-    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Statement,
-    TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor, WildcardAdditionalOptions,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
+    Statement, TableAlias, TableFactor, TableWithJoins, Value, Visit, Visitor,
+    WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -40,6 +57,11 @@ const MAX_QUERY_DEPTH: usize = 48;
 const STACK_BYTES: usize = 256 * 1024 * 1024;
 /// Rounds of re-analysis a recursive CTE gets before it is given up on.
 const MAX_CTE_ROUNDS: usize = 8;
+/// Most (sub)queries one statement may make us analyse. Recursive CTEs are
+/// analysed several times and nest, so depth alone does not bound the work.
+const MAX_QUERIES: usize = 20_000;
+const UNMODELLED: &str =
+    "it uses syntax the masking analysis does not follow, or is nested too deep";
 
 /// Columns of unknown number and position (a `*` over something whose
 /// columns we cannot list). A result column in that stretch is masked when
@@ -111,6 +133,22 @@ impl Plan {
             touched: true,
         }
     }
+    /// A statement that may be a query and could not be analysed (`why`).
+    /// Under `mask_filters = "refuse"` it is not run: with every column
+    /// masked, the number of rows would still answer a filter on a masked
+    /// column that nobody checked.
+    fn blind(cfg: &MaskConfig, why: &str) -> Self {
+        let mut p = Plan::all();
+        if cfg.filters == MaskFilters::Refuse {
+            p.filter = Some(format!(
+                "blocked: QueryWise could not analyse this statement ({why}), so it cannot tell \
+                 whether it filters or sorts on a masked column. Make it simpler, or set \
+                 mask_filters = \"allow\" in config.toml to run such statements with every \
+                 column masked"
+            ));
+        }
+        p
+    }
     /// True when every column will be masked because analysis gave up.
     pub fn masks_everything(&self) -> bool {
         matches!(self.mode, PlanMode::All)
@@ -133,7 +171,7 @@ pub fn plan(sql: &str, kind: DbKind, catalog: Option<&SchemaInfo>, cfg: &MaskCon
         return Plan::off();
     }
     if sql.len() > MAX_SQL_BYTES {
-        return Plan::all();
+        return Plan::blind(cfg, "it is longer than 64 KiB");
     }
     // MySQL runs the inside of `/*! ... */` as SQL, but the parser drops
     // comments: judge it on the raw text, like the read-only policy does.
@@ -149,7 +187,15 @@ pub fn plan(sql: &str, kind: DbKind, catalog: Option<&SchemaInfo>, cfg: &MaskCon
     });
     match spawned {
         Ok(Ok(Some(p))) => p,
-        _ => Plan::all(),
+        // Not parseable, several statements, or a kind of statement whose
+        // rows we cannot place: masked whole. (The read-only policy refuses
+        // the first two before they run.)
+        Ok(Ok(None)) => Plan::all(),
+        Ok(Err(_)) => Plan::blind(cfg, "the analysis failed"),
+        Err(_) => Plan::blind(
+            cfg,
+            "the analysis thread could not start; it needs 256 MiB of address space",
+        ),
     }
 }
 
@@ -170,16 +216,18 @@ fn analyse(
     }
     let mut an = Analyzer::new(kind, catalog, cfg);
     let mode = match &statements[0] {
-        Statement::Query(q) => {
-            let out = an.query(q).ok()?;
-            PlanMode::Segs(an.segs(out))
-        }
+        Statement::Query(q) => match an.query(q) {
+            Ok(out) => PlanMode::Segs(an.segs(out)),
+            Err(Fail) => return Some(Plan::blind(cfg, UNMODELLED)),
+        },
         Statement::Explain { statement, .. } => {
             // A plan holds no row data, but a masked column in its filters
             // is still a filter on a masked column.
             match statement.as_ref() {
                 Statement::Query(q) => {
-                    an.query(q).ok()?;
+                    if an.query(q).is_err() {
+                        return Some(Plan::blind(cfg, UNMODELLED));
+                    }
                     PlanMode::Clear
                 }
                 _ => return None,
@@ -227,6 +275,9 @@ struct Taint {
     /// A plain copy of a column of a real table (not a literal or an
     /// expression). Join equality is only let through between two of these.
     base: bool,
+    /// Which table reference in the query a `base` column was read from
+    /// (0: none). Two columns of the same reference are the same row.
+    src: u32,
 }
 
 impl Taint {
@@ -246,6 +297,7 @@ impl Taint {
             unknown: self.unknown | o.unknown,
             direct: None,
             base: false,
+            src: 0,
         }
     }
     /// The same column found twice (two schemas, a USING join): still a plain
@@ -260,6 +312,21 @@ impl Taint {
                 None
             },
             base: self.base && o.base,
+            src: if self.src == o.src { self.src } else { 0 },
+        }
+    }
+    /// A reading that may not be the one the database takes (`maybe`) next
+    /// to the one found further out: both count, and nothing is certain
+    /// enough to be a join key.
+    fn either(self, maybe: Taint) -> Taint {
+        if maybe.is_clear() {
+            Taint {
+                base: false,
+                src: 0,
+                ..self
+            }
+        } else {
+            self.union(maybe)
         }
     }
     fn action(&self) -> Option<MaskMode> {
@@ -312,6 +379,11 @@ struct Scope {
     /// A USING or NATURAL join is in this FROM: `*` merges columns, so it
     /// cannot be expanded by position.
     merged: bool,
+    /// Relations from this index on may or may not be visible to what is
+    /// being analysed (the siblings of a FROM subquery, the tables to the
+    /// right of an ON clause). A name found there is one possible reading;
+    /// the search goes on outwards and takes both.
+    soft_from: Option<usize>,
 }
 
 /// Names visible to ORDER BY / GROUP BY / HAVING besides the FROM columns.
@@ -323,6 +395,29 @@ struct AliasCtx {
     pos: Option<Vec<Taint>>,
 }
 
+/// One name of a WITH list that is in scope.
+#[derive(Debug)]
+struct Cte {
+    name: String,
+    out: Out,
+    /// Not visible right now: a CTE that is not recursive does not see
+    /// itself, so its name means whatever it meant outside.
+    hidden: bool,
+    /// Something read it since this was last cleared.
+    used: bool,
+}
+
+/// Work on a FROM clause that waits until every relation of it is known.
+enum Deferred<'s> {
+    /// A join condition, and how many relations were in scope where it is
+    /// written.
+    On(&'s Expr, usize, &'static str),
+    /// The arguments of the table function that is relation number `.1`.
+    Args(&'s [FunctionArg], usize),
+    /// The same for UNNEST.
+    Exprs(&'s [Expr], usize),
+}
+
 #[derive(Debug)]
 struct Fail;
 type R<T> = Result<T, Fail>;
@@ -332,7 +427,10 @@ struct Analyzer<'a> {
     catalog: Option<&'a SchemaInfo>,
     cfg: &'a MaskConfig,
     scopes: Vec<Scope>,
-    ctes: Vec<(String, Out)>,
+    ctes: Vec<Cte>,
+    next_src: u32,
+    /// Queries analysed so far, re-analysis of recursive CTEs included.
+    work: usize,
     alias_ctx: Option<AliasCtx>,
     depth: usize,
     finding: Option<String>,
@@ -385,6 +483,8 @@ impl<'a> Analyzer<'a> {
             cfg,
             scopes: Vec::new(),
             ctes: Vec::new(),
+            next_src: 0,
+            work: 0,
             alias_ctx: None,
             depth: 0,
             finding: None,
@@ -403,9 +503,10 @@ impl<'a> Analyzer<'a> {
         self.touched = true;
         if self.finding.is_none() {
             self.finding = Some(format!(
-                "blocked: a masked column cannot be used in {what}: the rows that come back would \
-                 tell the reader about its values. Set mask_filters = \"allow\" in config.toml to \
-                 turn this check off"
+                "blocked: a masked column (or one QueryWise cannot trace) cannot be used in \
+                 {what}: the rows that come back, their order, or an error would tell the reader \
+                 about its values. It can only be selected as it is, and it comes back masked. \
+                 Set mask_filters = \"allow\" in config.toml to turn this check off"
             ));
         }
     }
@@ -427,9 +528,18 @@ impl<'a> Analyzer<'a> {
     }
 
     fn visit_taint<V: Visit>(&mut self, node: &V) -> R<Taint> {
+        let (columns, functions) = self.visit_parts(node)?;
+        Ok(self.note(columns.union(functions)))
+    }
+
+    /// The taint of `node` in two parts: what comes from the columns,
+    /// relations and subqueries it reads, and what comes only from calling a
+    /// function that is not known to be pure.
+    fn visit_parts<V: Visit>(&mut self, node: &V) -> R<(Taint, Taint)> {
         let mut w = Walker {
             an: self,
             taint: Taint::default(),
+            functions: Taint::default(),
             skip: None,
             err: false,
         };
@@ -437,8 +547,10 @@ impl<'a> Analyzer<'a> {
         if w.err {
             return Err(Fail);
         }
-        let t = w.taint;
-        Ok(self.note(t))
+        let (columns, functions) = (w.taint, w.functions);
+        self.note(columns);
+        self.note(functions);
+        Ok((columns, functions))
     }
 
     /// `node` is used to filter, sort or the like: any masked or unknown
@@ -451,10 +563,12 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
-    /// `e` filters rows (WHERE, ON, ...). `a.x = b.y` between two plain
-    /// columns of real tables only says which rows pair up, which is what a
-    /// join is, so a conjunct like that is let through. Everything else that
-    /// touches a masked or unknown column is a finding.
+    /// `e` filters rows (WHERE, ON, ...). `a.x = b.y` between two masked
+    /// columns, each a plain copy of a column of a different table reference,
+    /// only says which rows pair up, which is what a join is, so a conjunct
+    /// like that is let through. Everything else that touches a masked or
+    /// unknown column is a finding. (A clear column on one side is not let
+    /// through: selecting it would show the masked value it matched.)
     fn flag_expr(&mut self, e: &Expr, what: &str) -> R<()> {
         match e {
             Expr::Nested(inner) => self.flag_expr(inner, what),
@@ -473,8 +587,8 @@ impl<'a> Analyzer<'a> {
             } if bare_ref(left).is_some() && bare_ref(right).is_some() => {
                 let l = self.expr(left)?;
                 let r = self.expr(right)?;
-                if !(l.base && r.base && !l.unknown && !r.unknown) {
-                    self.flag_visit(e, what)?;
+                if !(l.is_clear() && r.is_clear() || join_key(l, r)) {
+                    self.flag(what);
                 }
                 Ok(())
             }
@@ -534,9 +648,45 @@ impl<'a> Analyzer<'a> {
         self.scopes.iter().any(|s| !s.rels.is_empty())
     }
 
+    /// What `name` (or `qualifier.name`) can refer to, innermost scope first.
+    ///
+    /// Only a column a relation lists by name settles the search. Everything
+    /// else is a reading the database may or may not take, so it is kept and
+    /// the search goes on outwards: a relation whose columns we cannot list
+    /// (it may not have the column at all), an output alias (only some
+    /// clauses and dialects see those), and a relation that may not be
+    /// visible from here (`Scope::soft_from`). The result covers every
+    /// reading, so a name is never clearer than the least clear thing it can
+    /// mean.
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Option<Taint> {
         let lname = name.to_lowercase();
         let q = qualifier.map(str::to_lowercase);
+        let mut soft: Vec<Taint> = Vec::new();
+        let maybe = |t: Taint, soft: &mut Vec<Taint>| {
+            if !soft.contains(&t) {
+                soft.push(t);
+            }
+        };
+        // Several readings together: nothing is certain enough to be a join
+        // key, and only a single one keeps its mode.
+        let fold = |soft: &[Taint]| -> Option<Taint> {
+            let (first, rest) = soft.split_first()?;
+            let first = Taint {
+                base: false,
+                src: 0,
+                ..*first
+            };
+            Some(rest.iter().fold(first, |a, b| a.union(*b)))
+        };
+        if q.is_none() {
+            if let Some(ctx) = &self.alias_ctx {
+                for (n, t) in &ctx.named {
+                    if *n == lname {
+                        maybe(*t, &mut soft);
+                    }
+                }
+            }
+        }
         for scope in self.scopes.iter().rev() {
             let mut hit: Option<Taint> = None;
             let add = |t: Taint, hit: &mut Option<Taint>| {
@@ -545,41 +695,44 @@ impl<'a> Analyzer<'a> {
                     None => t,
                 });
             };
-            for rel in &scope.rels {
+            for (i, rel) in scope.rels.iter().enumerate() {
                 if let Some(q) = &q {
                     if &rel.name != q {
                         continue;
                     }
                 }
+                let visible = scope.soft_from.is_none_or(|from| i < from);
                 for c in &rel.cols {
                     if c.name.to_lowercase() == lname {
-                        add(c.taint, &mut hit);
-                    }
-                }
-                if let Some(o) = &rel.opq {
-                    add(self.opq_taint(o, rel.trusted, &lname), &mut hit);
-                }
-            }
-            if let Some(ctx) = &self.alias_ctx {
-                if q.is_none() {
-                    for (n, t) in &ctx.named {
-                        if *n == lname {
-                            hit = Some(match hit {
-                                Some(h) => h.union(*t),
-                                None => *t,
-                            });
+                        if visible {
+                            add(c.taint, &mut hit);
+                        } else {
+                            maybe(c.taint, &mut soft);
                         }
                     }
                 }
+                if let Some(o) = &rel.opq {
+                    maybe(self.opq_taint(o, &lname), &mut soft);
+                }
             }
-            if hit.is_some() {
-                return hit;
+            if let Some(h) = hit {
+                // An output alias that is this very column is no second
+                // reading.
+                if h.src != 0 && soft.iter().all(|s| *s == h) {
+                    return Some(h);
+                }
+                return Some(match fold(&soft) {
+                    Some(s) => h.either(s),
+                    None => h,
+                });
             }
         }
-        None
+        fold(&soft)
     }
 
-    fn opq_taint(&self, o: &Opq, _trusted: bool, lname: &str) -> Taint {
+    /// A column called `lname` in a relation whose columns we cannot list,
+    /// if it has one.
+    fn opq_taint(&self, o: &Opq, lname: &str) -> Taint {
         if o.unknown {
             return Taint::unknown();
         }
@@ -602,16 +755,26 @@ impl<'a> Analyzer<'a> {
     /// `u` where `u` is a relation alias: every column of it.
     fn whole_row(&self, name: &str) -> Option<Taint> {
         let l = name.to_lowercase();
+        let mut soft: Option<Taint> = None;
         for scope in self.scopes.iter().rev() {
             let mut hit: Option<Taint> = None;
-            for rel in scope.rels.iter().filter(|r| r.name == l) {
-                hit = Some(hit.unwrap_or_default().union(self.rel_taint(rel)));
+            for (i, rel) in scope.rels.iter().enumerate() {
+                if rel.name != l {
+                    continue;
+                }
+                let t = self.rel_taint(rel);
+                if scope.soft_from.is_none_or(|from| i < from) {
+                    hit = Some(hit.unwrap_or_default().union(t));
+                } else {
+                    // Maybe not visible from here: see `lookup`.
+                    soft = Some(soft.unwrap_or_default().union(t));
+                }
             }
-            if hit.is_some() {
-                return hit;
+            if let Some(h) = hit {
+                return Some(h.union(soft.unwrap_or_default()));
             }
         }
-        None
+        soft
     }
 
     fn rel_taint(&self, rel: &Relation) -> Taint {
@@ -638,7 +801,9 @@ impl<'a> Analyzer<'a> {
 
     fn query(&mut self, q: &Query) -> R<Out> {
         self.depth += 1;
-        if self.depth > MAX_QUERY_DEPTH {
+        self.work += 1;
+        if self.depth > MAX_QUERY_DEPTH || self.work > MAX_QUERIES {
+            self.depth -= 1;
             return Err(Fail);
         }
         let saved_alias = self.alias_ctx.take();
@@ -671,16 +836,7 @@ impl<'a> Analyzer<'a> {
             return Err(Fail);
         }
         if let Some(w) = with {
-            for cte in &w.cte_tables {
-                let name = cte.alias.name.value.to_lowercase();
-                let out = if w.recursive {
-                    self.recursive_cte(&name, &cte.alias, &cte.query)?
-                } else {
-                    self.query(&cte.query)?
-                };
-                let out = rename(out, &cte.alias)?;
-                self.ctes.push((name, out));
-            }
+            self.with_list(w)?;
         }
         match body.as_ref() {
             SetExpr::Select(s) => self.select(s, Some(q)),
@@ -694,17 +850,57 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn recursive_cte(&mut self, name: &str, alias: &TableAlias, q: &Query) -> R<Out> {
+    /// Binds the names of a WITH list.
+    ///
+    /// Which sibling a CTE body may read differs by database: SQLite lets it
+    /// read any name of the list, also a later one, and itself without the
+    /// RECURSIVE keyword; PostgreSQL does the same under RECURSIVE; otherwise
+    /// only earlier names are visible. A name read as the catalog table when
+    /// the database reads the CTE is a leak, so every name of the list is
+    /// bound before any body is analysed. A later sibling is bound as
+    /// unknown (masked). The body's own name is bound to itself where the
+    /// database allows recursion, and left to mean what it meant outside
+    /// where it does not.
+    fn with_list(&mut self, w: &With) -> R<()> {
+        let first = self.ctes.len();
+        for cte in &w.cte_tables {
+            self.ctes.push(Cte {
+                name: cte.alias.name.value.to_lowercase(),
+                out: vec![Item::Opq(Opq {
+                    unknown: true,
+                    names: vec![],
+                })],
+                hidden: false,
+                used: false,
+            });
+        }
+        for (i, cte) in w.cte_tables.iter().enumerate() {
+            let slot = first + i;
+            let out = if w.recursive || self.kind == DbKind::Sqlite {
+                self.recursive_cte(slot, &cte.alias, &cte.query)?
+            } else {
+                self.ctes[slot].hidden = true;
+                let r = self.query(&cte.query);
+                self.ctes[slot].hidden = false;
+                rename(r?, &cte.alias)?
+            };
+            self.ctes[slot].out = out;
+        }
+        Ok(())
+    }
+
+    fn recursive_cte(&mut self, slot: usize, alias: &TableAlias, q: &Query) -> R<Out> {
         // Round 0 binds the name to "something clear of unknown width"; each
         // later round binds it to what the last round produced, until the
         // taints stop changing.
         let mut bound: Out = vec![Item::Opq(Opq::default())];
         for _ in 0..MAX_CTE_ROUNDS {
-            self.ctes.push((name.to_string(), bound.clone()));
-            let r = self.query(q);
-            self.ctes.pop();
-            let out = rename(r?, alias)?;
-            if same_taints(&out, &bound) {
+            self.ctes[slot].out = bound.clone();
+            self.ctes[slot].used = false;
+            let out = rename(self.query(q)?, alias)?;
+            // A body that never read its own name gives the same answer
+            // whatever the name was bound to.
+            if !self.ctes[slot].used || same_taints(&out, &bound) {
                 return Ok(out);
             }
             bound = out;
@@ -719,21 +915,23 @@ impl<'a> Analyzer<'a> {
             SetExpr::SetOperation {
                 left,
                 op,
-                set_quantifier: _,
+                set_quantifier,
                 right,
             } => {
                 let l = self.set_expr(left)?;
                 let r = self.set_expr(right)?;
                 let combined = combine_set(l, r);
-                if matches!(
-                    op,
-                    SetOperator::Intersect | SetOperator::Except | SetOperator::Minus
-                ) && combined.iter().any(|i| match i {
-                    Item::Col(c) => !c.taint.is_clear(),
-                    Item::Opq(_) => true,
-                }) {
-                    // Which rows survive depends on the masked values.
-                    self.flag("INTERSECT or EXCEPT");
+                // Only UNION ALL compares nothing. Every other form drops or
+                // keeps rows by comparing them (and SQLite sorts to do it), so
+                // which rows come back, and in what order, depends on the
+                // values.
+                let keeps_all = matches!(op, SetOperator::Union)
+                    && matches!(
+                        set_quantifier,
+                        SetQuantifier::All | SetQuantifier::AllByName
+                    );
+                if !keeps_all && any_tainted(&combined) {
+                    self.flag("UNION, INTERSECT or EXCEPT (only UNION ALL compares nothing)");
                 }
                 Ok(combined)
             }
@@ -746,7 +944,7 @@ impl<'a> Analyzer<'a> {
                         return Err(Fail);
                     }
                     for (i, e) in row.content.iter().enumerate() {
-                        let t = self.expr(e)?;
+                        let t = self.item(e)?;
                         cols[i] = cols[i].union(t);
                     }
                 }
@@ -881,12 +1079,34 @@ impl<'a> Analyzer<'a> {
         }
         self.scopes.push(Scope::default());
         let r = (|| -> R<Out> {
+            let mut later: Vec<Deferred> = Vec::new();
             for twj in from {
-                self.table_with_joins(twj)?;
+                self.table_with_joins(twj, &mut later)?;
             }
-            if let Some(Distinct::On(exprs)) = distinct {
-                for e in exprs {
-                    self.flag_expr(e, "DISTINCT ON")?;
+            // Table function arguments and join conditions are judged with
+            // the whole FROM clause known: SQLite lets them name a table
+            // written further right.
+            self.table_function_args(&later)?;
+            let out = self.projection(projection)?;
+            // SQLite also reads output aliases in WHERE, ON and GROUP BY, so
+            // from here on a name can mean an output column as well.
+            self.alias_ctx = Some(alias_ctx_of(&out));
+            for d in &later {
+                if let Deferred::On(e, visible, what) = d {
+                    self.with_soft(*visible, |an| an.flag_expr(e, what))?;
+                }
+            }
+            match distinct {
+                None | Some(Distinct::All) => {}
+                Some(Distinct::Distinct) => {
+                    if any_tainted(&out) {
+                        self.flag("SELECT DISTINCT");
+                    }
+                }
+                Some(Distinct::On(exprs)) => {
+                    for e in exprs {
+                        self.flag_visit(e, "DISTINCT ON")?;
+                    }
                 }
             }
             if let Some(e) = prewhere {
@@ -895,28 +1115,30 @@ impl<'a> Analyzer<'a> {
             if let Some(e) = selection {
                 self.flag_expr(e, "WHERE")?;
             }
-            let out = self.projection(projection)?;
-            // From here on names can also mean output columns.
-            self.alias_ctx = Some(alias_ctx_of(&out));
             match group_by {
-                GroupByExpr::All(_) => {}
-                GroupByExpr::Expressions(exprs, _modifiers) => {
+                GroupByExpr::All(_) => {
+                    if any_tainted(&out) {
+                        self.flag("GROUP BY");
+                    }
+                }
+                GroupByExpr::Expressions(exprs, modifiers) => {
                     for e in exprs {
                         self.group_expr(e)?;
                     }
+                    self.flag_visit(modifiers, "GROUP BY")?;
                 }
             }
             for e in cluster_by.iter().chain(distribute_by.iter()) {
-                self.flag_expr(e, "CLUSTER BY")?;
+                self.flag_visit(e, "CLUSTER BY")?;
             }
             for oe in sort_by {
-                self.flag_expr(&oe.expr, "SORT BY")?;
+                self.flag_visit(&oe.expr, "SORT BY")?;
             }
             if let Some(e) = having {
-                self.flag_expr(e, "HAVING")?;
+                self.flag_visit(e, "HAVING")?;
             }
             if let Some(e) = qualify {
-                self.flag_expr(e, "QUALIFY")?;
+                self.flag_visit(e, "QUALIFY")?;
             }
             for w in named_window {
                 self.flag_visit(w, "a WINDOW definition")?;
@@ -931,14 +1153,67 @@ impl<'a> Analyzer<'a> {
         r
     }
 
-    /// GROUP BY: a plain column (or position of one) is fine, grouping by an
-    /// expression over a masked column is not.
-    fn group_expr(&mut self, e: &Expr) -> R<()> {
-        if bare_ref(e).is_some() {
-            return Ok(());
+    /// Runs `f` while the relations of the innermost FROM from number
+    /// `visible` on only may be visible (see `Scope::soft_from`).
+    fn with_soft<T>(&mut self, visible: usize, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let Some(scope) = self.scopes.last_mut() else {
+            return Err(Fail);
+        };
+        let saved = scope.soft_from.replace(visible);
+        let r = f(self);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.soft_from = saved;
         }
+        r
+    }
+
+    /// The arguments of every table function of the innermost FROM. One that
+    /// reads a masked column decides which rows there are (`json_each` of a
+    /// CASE over the column is a filter), so that is a finding, and what the
+    /// function returns is unknown. One function can read another's output,
+    /// in either order, so all of them are unknown then.
+    fn table_function_args(&mut self, later: &[Deferred]) -> R<()> {
+        let mut functions = Vec::new();
+        let mut tainted = false;
+        for d in later {
+            let (t, idx) = match d {
+                Deferred::On(..) => continue,
+                Deferred::Args(args, idx) => {
+                    let mut t = Taint::default();
+                    for a in *args {
+                        t = t.union(self.with_soft(*idx, |an| an.visit_taint(a))?);
+                    }
+                    (t, *idx)
+                }
+                Deferred::Exprs(exprs, idx) => {
+                    let mut t = Taint::default();
+                    for e in *exprs {
+                        t = t.union(self.with_soft(*idx, |an| an.visit_taint(e))?);
+                    }
+                    (t, *idx)
+                }
+            };
+            functions.push(idx);
+            tainted |= !t.is_clear();
+        }
+        if tainted {
+            self.flag("the arguments of a table function");
+            let scope = self.scopes.last_mut().ok_or(Fail)?;
+            for idx in functions {
+                if let Some(o) = scope.rels.get_mut(idx).and_then(|r| r.opq.as_mut()) {
+                    o.unknown = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// GROUP BY: rows that share a value land in one group, and SQLite
+    /// returns the groups in the order of the key, so grouping on a masked
+    /// column, on an alias of one or on its position is a finding.
+    fn group_expr(&mut self, e: &Expr) -> R<()> {
         if let Some(t) = self.positional(e) {
-            if t.unknown || (t.masked && t.direct.is_none()) {
+            if !t.is_clear() {
                 self.flag("GROUP BY");
             }
             return Ok(());
@@ -946,14 +1221,64 @@ impl<'a> Analyzer<'a> {
         self.flag_visit(e, "GROUP BY")
     }
 
+    /// One expression of a select list or VALUES row.
+    ///
+    /// A masked or unknown column may be selected as it is: `email`,
+    /// `(u.email)`, a whole row, or a scalar subquery (whose own select list
+    /// is held to the same rule). Anything computed from one is a finding,
+    /// although its output would be masked: an expression can fail for some
+    /// values and not for others (`CASE WHEN email LIKE 'b%' THEN
+    /// abs(-9223372036854775808) END`, an invalid cast, `json(email)`), and
+    /// whether the query failed is visible. An aggregate over the column also
+    /// decides which row SQLite takes the bare columns next to it from.
+    fn item(&mut self, e: &Expr) -> R<Taint> {
+        let mut peeled = e;
+        while let Expr::Nested(inner) = peeled {
+            peeled = inner;
+        }
+        if let Some(parts) = bare_ref(peeled) {
+            let t = self.resolve(&parts)?;
+            return Ok(self.note(t));
+        }
+        let (columns, functions) = self.visit_parts(e)?;
+        if !columns.is_clear() && !matches!(peeled, Expr::Subquery(_)) {
+            self.flag(
+                "an expression (a function, an aggregate, a cast, an operator, CASE or a \
+                 window)",
+            );
+        }
+        Ok(self.note(columns.union(functions)))
+    }
+
+    /// `name` is SQLite's row id (`rowid`, `_rowid_`, `oid`) and not a
+    /// column of that name. Its header is the name of the INTEGER PRIMARY KEY
+    /// column when the table has one, so it cannot be checked.
+    fn is_rowid(&self, parts: &[String]) -> bool {
+        self.kind == DbKind::Sqlite
+            && parts.len() == 1
+            && matches!(
+                parts[0].to_lowercase().as_str(),
+                "rowid" | "_rowid_" | "oid"
+            )
+            && self.lookup(None, &parts[0]).is_none()
+            && self.whole_row(&parts[0]).is_none()
+    }
+
     fn projection(&mut self, items: &[SelectItem]) -> R<Out> {
         let mut out: Out = Vec::new();
         for item in items {
             match item {
                 SelectItem::UnnamedExpr(e) => {
-                    let t = self.expr(e)?;
-                    let plain = bare_ref(e).and_then(|p| p.last().cloned());
-                    let name = plain.clone().unwrap_or_else(|| "?column?".into());
+                    let t = self.item(e)?;
+                    let parts = bare_ref(e);
+                    let plain = match &parts {
+                        Some(p) if self.is_rowid(p) => None,
+                        Some(p) => p.last().cloned(),
+                        None => None,
+                    };
+                    let name = parts
+                        .and_then(|p| p.last().cloned())
+                        .unwrap_or_else(|| "?column?".into());
                     out.push(Item::Col(OutCol {
                         name,
                         taint: t,
@@ -961,7 +1286,7 @@ impl<'a> Analyzer<'a> {
                     }));
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    let t = self.expr(expr)?;
+                    let t = self.item(expr)?;
                     out.push(Item::Col(OutCol {
                         name: alias.value.clone(),
                         taint: t,
@@ -1059,21 +1384,27 @@ impl<'a> Analyzer<'a> {
 
     // --- FROM -------------------------------------------------------------
 
-    fn table_with_joins(&mut self, t: &TableWithJoins) -> R<()> {
-        self.factor(&t.relation)?;
+    fn table_with_joins<'s>(
+        &mut self,
+        t: &'s TableWithJoins,
+        later: &mut Vec<Deferred<'s>>,
+    ) -> R<()> {
+        self.factor(&t.relation, later)?;
         for j in &t.joins {
-            self.join(j)?;
+            self.join(j, later)?;
         }
         Ok(())
     }
 
-    fn join(&mut self, j: &Join) -> R<()> {
+    fn join<'s>(&mut self, j: &'s Join, later: &mut Vec<Deferred<'s>>) -> R<()> {
         let Join {
             relation,
             global: _,
             join_operator,
         } = j;
-        self.factor(relation)?;
+        let left = self.scopes.last().ok_or(Fail)?.rels.len();
+        self.factor(relation, later)?;
+        let visible = self.scopes.last().ok_or(Fail)?.rels.len();
         let constraint = match join_operator {
             JoinOperator::Join(c)
             | JoinOperator::Inner(c)
@@ -1094,7 +1425,7 @@ impl<'a> Analyzer<'a> {
                 match_condition,
                 constraint,
             } => {
-                self.flag_expr(match_condition, "a JOIN condition")?;
+                later.push(Deferred::On(match_condition, visible, "a JOIN condition"));
                 Some(constraint)
             }
             JoinOperator::CrossApply
@@ -1104,10 +1435,20 @@ impl<'a> Analyzer<'a> {
             | JoinOperator::InnerArrayJoin => None,
         };
         match constraint {
-            Some(JoinConstraint::On(e)) => self.flag_expr(e, "a JOIN condition")?,
-            Some(
-                JoinConstraint::Using(_) | JoinConstraint::UsingAlias(..) | JoinConstraint::Natural,
-            ) => {
+            Some(JoinConstraint::On(e)) => {
+                later.push(Deferred::On(e, visible, "a JOIN condition"));
+            }
+            Some(JoinConstraint::Using(cols) | JoinConstraint::UsingAlias(cols, _)) => {
+                for c in cols {
+                    let name = name_parts(c).last().cloned().ok_or(Fail)?;
+                    self.using_column(&name.to_lowercase(), left);
+                }
+                if let Some(s) = self.scopes.last_mut() {
+                    s.merged = true;
+                }
+            }
+            Some(JoinConstraint::Natural) => {
+                self.natural_join(left);
                 if let Some(s) = self.scopes.last_mut() {
                     s.merged = true;
                 }
@@ -1117,9 +1458,74 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
-    fn push_rel(&mut self, rel: Relation) -> R<()> {
-        self.scopes.last_mut().ok_or(Fail)?.rels.push(rel);
-        Ok(())
+    /// `USING (name)` is `left.name = right.name`: held to the same rule as
+    /// an equality in ON. `left` is how many relations the left side has.
+    fn using_column(&mut self, lname: &str, left: usize) {
+        let Some(scope) = self.scopes.last() else {
+            return;
+        };
+        let mut sides = [Vec::new(), Vec::new()];
+        let mut unlisted = false;
+        for (i, rel) in scope.rels.iter().enumerate() {
+            let side = &mut sides[usize::from(i >= left)];
+            for c in &rel.cols {
+                if c.name.to_lowercase() == lname {
+                    side.push(c.taint);
+                }
+            }
+            if let Some(o) = &rel.opq {
+                unlisted = true;
+                side.push(self.opq_taint(o, lname));
+            }
+        }
+        let all: Vec<Taint> = sides.iter().flatten().copied().collect();
+        if all.iter().all(Taint::is_clear) {
+            return;
+        }
+        // A relation whose columns we cannot list may hold a clear column of
+        // that name; then the join would show what the masked one equals.
+        let ok = !unlisted
+            && !sides[0].is_empty()
+            && !sides[1].is_empty()
+            && all
+                .iter()
+                .enumerate()
+                .all(|(i, a)| all[i + 1..].iter().all(|b| join_key(*a, *b)));
+        if !ok {
+            self.flag("a JOIN ... USING or NATURAL JOIN with a column that is not masked too");
+        }
+    }
+
+    /// NATURAL JOIN: USING over every name the two sides share.
+    fn natural_join(&mut self, left: usize) {
+        let Some(scope) = self.scopes.last() else {
+            return;
+        };
+        if scope.rels.iter().any(|r| r.opq.is_some()) {
+            // The shared names are not known: any masked column may be one.
+            let tainted = scope.rels.iter().any(|r| !self.rel_taint(r).is_clear());
+            if tainted {
+                self.flag("a NATURAL JOIN with a relation whose columns are not known");
+            }
+            return;
+        }
+        let names = |rels: &[Relation]| -> Vec<String> {
+            rels.iter()
+                .flat_map(|r| r.cols.iter().map(|c| c.name.to_lowercase()))
+                .collect()
+        };
+        let (l, r) = scope.rels.split_at(left.min(scope.rels.len()));
+        let right = names(r);
+        let shared: Vec<String> = names(l).into_iter().filter(|n| right.contains(n)).collect();
+        for n in shared {
+            self.using_column(&n, left);
+        }
+    }
+
+    fn push_rel(&mut self, rel: Relation) -> R<usize> {
+        let rels = &mut self.scopes.last_mut().ok_or(Fail)?.rels;
+        rels.push(rel);
+        Ok(rels.len() - 1)
     }
 
     fn alias_name(alias: &Option<TableAlias>, default: &str) -> String {
@@ -1129,7 +1535,39 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn factor(&mut self, f: &TableFactor) -> R<()> {
+    /// A relation we cannot follow at all.
+    fn unknown_factor(&mut self, alias: &Option<TableAlias>) -> R<()> {
+        self.touched = true;
+        self.push_rel(Relation {
+            name: Self::alias_name(alias, ""),
+            cols: vec![],
+            opq: Some(Opq {
+                unknown: true,
+                names: vec![],
+            }),
+            trusted: false,
+        })?;
+        Ok(())
+    }
+
+    /// A table function: what it returns is clean if the function is known
+    /// and, as `table_function_args` checks later, its arguments are.
+    fn function_factor(&mut self, last: &str, alias: &Option<TableAlias>) -> R<usize> {
+        let unknown = !crate::policy::is_allowed_table_function(last)
+            && !self.cfg.trusted_functions.contains(&last.to_lowercase());
+        self.touched |= unknown;
+        self.push_rel(Relation {
+            name: Self::alias_name(alias, last),
+            cols: vec![],
+            opq: Some(Opq {
+                unknown,
+                names: vec![],
+            }),
+            trusted: false,
+        })
+    }
+
+    fn factor<'s>(&mut self, f: &'s TableFactor, later: &mut Vec<Deferred<'s>>) -> R<()> {
         match f {
             TableFactor::Table {
                 name,
@@ -1147,51 +1585,45 @@ impl<'a> Analyzer<'a> {
                 let parts = name_parts(name);
                 let last = parts.last().cloned().ok_or(Fail)?;
                 if let Some(a) = args {
-                    let unknown = !crate::policy::is_allowed_table_function(&last)
-                        && !self.cfg.trusted_functions.contains(&last.to_lowercase());
-                    let mut t = Taint::default();
-                    for arg in &a.args {
-                        t = t.union(self.visit_taint(arg)?);
-                    }
-                    let o = Opq {
-                        unknown: unknown || !t.is_clear(),
-                        names: vec![],
-                    };
-                    self.touched |= o.unknown;
-                    let rel = Relation {
-                        name: Self::alias_name(alias, &last),
-                        cols: vec![],
-                        opq: Some(o),
-                        trusted: false,
-                    };
-                    return self.push_rel(rel);
+                    let idx = self.function_factor(&last, alias)?;
+                    later.push(Deferred::Args(&a.args, idx));
+                    return Ok(());
                 }
                 let mut rel = self.table_relation(&parts)?;
                 rel.name = Self::alias_name(alias, &last);
                 if let Some(a) = alias {
                     rel = rename_relation(rel, a);
                 }
-                self.push_rel(rel)
+                self.push_rel(rel)?;
+                Ok(())
             }
             TableFactor::Derived {
-                lateral: _,
+                lateral,
                 subquery,
                 alias,
                 sample: _,
             } => {
-                let out = self.query(subquery)?;
+                // Without LATERAL a FROM subquery does not see the tables
+                // next to it: a name in it that one of them has may as well
+                // belong to an outer query.
+                let out = if *lateral {
+                    self.query(subquery)?
+                } else {
+                    self.with_soft(0, |an| an.query(subquery))?
+                };
                 let out = match alias {
                     Some(a) => rename(out, a)?,
                     None => out,
                 };
                 let name = Self::alias_name(alias, "");
                 let rel = relation_of(name, &out);
-                self.push_rel(rel)
+                self.push_rel(rel)?;
+                Ok(())
             }
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias: _,
-            } => self.table_with_joins(table_with_joins),
+            } => self.table_with_joins(table_with_joins, later),
             TableFactor::Function {
                 lateral: _,
                 name,
@@ -1201,23 +1633,9 @@ impl<'a> Analyzer<'a> {
             } => {
                 let parts = name_parts(name);
                 let last = parts.last().cloned().ok_or(Fail)?;
-                let unknown = !crate::policy::is_allowed_table_function(&last)
-                    && !self.cfg.trusted_functions.contains(&last.to_lowercase());
-                let mut t = Taint::default();
-                for a in args {
-                    t = t.union(self.visit_taint(a)?);
-                }
-                let o = Opq {
-                    unknown: unknown || !t.is_clear(),
-                    names: vec![],
-                };
-                self.touched |= o.unknown;
-                self.push_rel(Relation {
-                    name: Self::alias_name(alias, &last),
-                    cols: vec![],
-                    opq: Some(o),
-                    trusted: false,
-                })
+                let idx = self.function_factor(&last, alias)?;
+                later.push(Deferred::Args(args, idx));
+                Ok(())
             }
             TableFactor::UNNEST {
                 alias,
@@ -1226,23 +1644,18 @@ impl<'a> Analyzer<'a> {
                 with_offset_alias: _,
                 with_ordinality: _,
             } => {
-                let mut t = Taint::default();
-                for e in array_exprs {
-                    t = t.union(self.expr(e)?);
-                }
-                let o = Opq {
-                    unknown: !t.is_clear(),
-                    names: vec![],
-                };
-                self.push_rel(Relation {
+                let idx = self.push_rel(Relation {
                     name: Self::alias_name(alias, "unnest"),
                     cols: vec![],
-                    opq: Some(o),
+                    opq: Some(Opq::default()),
                     trusted: false,
-                })
+                })?;
+                later.push(Deferred::Exprs(array_exprs, idx));
+                Ok(())
             }
             // Everything below reads data in ways we do not follow: an
-            // unnameable-width relation that is unknown.
+            // unnameable-width relation that is unknown, and since it can
+            // filter on anything inside itself, a finding.
             TableFactor::TableFunction { alias, .. }
             | TableFactor::JsonTable { alias, .. }
             | TableFactor::OpenJsonTable { alias, .. }
@@ -1251,16 +1664,8 @@ impl<'a> Analyzer<'a> {
             | TableFactor::MatchRecognize { alias, .. }
             | TableFactor::XmlTable { alias, .. }
             | TableFactor::SemanticView { alias, .. } => {
-                self.touched = true;
-                self.push_rel(Relation {
-                    name: Self::alias_name(alias, ""),
-                    cols: vec![],
-                    opq: Some(Opq {
-                        unknown: true,
-                        names: vec![],
-                    }),
-                    trusted: false,
-                })
+                self.flag("a table expression QueryWise does not follow");
+                self.unknown_factor(alias)
             }
             TableFactor::UnpivotExpr { .. } => Err(Fail),
         }
@@ -1277,8 +1682,14 @@ impl<'a> Analyzer<'a> {
             None
         };
         if parts.len() == 1 {
-            if let Some((_, out)) = self.ctes.iter().rev().find(|(n, _)| *n == lt) {
-                let out = out.clone();
+            if let Some(c) = self
+                .ctes
+                .iter_mut()
+                .rev()
+                .find(|c| !c.hidden && c.name == lt)
+            {
+                c.used = true;
+                let out = c.out.clone();
                 return Ok(relation_of(lt, &out));
             }
         }
@@ -1340,6 +1751,8 @@ impl<'a> Analyzer<'a> {
             return Ok(unknown_rel(self, lt));
         }
         let mut cols: Vec<Col> = Vec::new();
+        self.next_src += 1;
+        let src = self.next_src;
         for t in &cands {
             if t.kind == TableKind::View
                 && !self.cfg.is_trusted_relation(t.schema.as_deref(), &t.name)
@@ -1356,6 +1769,7 @@ impl<'a> Analyzer<'a> {
                     unknown: false,
                     direct: mode,
                     base: true,
+                    src,
                 };
                 match cols
                     .iter_mut()
@@ -1376,6 +1790,20 @@ impl<'a> Analyzer<'a> {
             trusted: false,
         })
     }
+}
+
+/// The two sides of an equality that is let through as a join: both masked,
+/// both plain copies of base columns, from two different table references.
+fn join_key(l: Taint, r: Taint) -> bool {
+    let key = |t: Taint| t.masked && !t.unknown && t.base && t.src != 0;
+    key(l) && key(r) && l.src != r.src
+}
+
+fn any_tainted(out: &Out) -> bool {
+    out.iter().any(|i| match i {
+        Item::Col(c) => !c.taint.is_clear(),
+        Item::Opq(_) => true,
+    })
 }
 
 fn push_opq(out: &mut Out, o: Opq) {
@@ -1551,6 +1979,8 @@ impl Analyzer<'_> {
 struct Walker<'x, 'a> {
     an: &'x mut Analyzer<'a>,
     taint: Taint,
+    /// Unknown only because of a function that is not known to be pure.
+    functions: Taint,
     /// While set, everything inside the node at this address is ignored (it
     /// was handled whole).
     skip: Option<usize>,
@@ -1574,7 +2004,7 @@ impl Walker<'_, '_> {
             return self.count(f);
         }
         if !is_pure(&name) && !self.an.cfg.trusted_functions.contains(&name) {
-            self.add(Taint::unknown());
+            self.functions = Taint::unknown();
             self.an.touched = true;
         }
         // `row_to_json(u.*)`, `f(*)`: whole rows.
@@ -1606,8 +2036,8 @@ impl Walker<'_, '_> {
         false
     }
 
-    /// `count(...)`: counting rows or non-null values is allowed, anything
-    /// cleverer inside it is a filter. Returns true when handled whole.
+    /// `count(...)`: counting rows is allowed, anything else inside it is a
+    /// filter. Returns true when handled whole.
     fn count(&mut self, f: &sqlparser::ast::Function) -> bool {
         let sqlparser::ast::Function {
             name: _,
@@ -1632,9 +2062,9 @@ impl Walker<'_, '_> {
                         continue;
                     }
                 };
-                if bare_ref(e).is_some() {
-                    continue;
-                }
+                // `count(col)` is a number, not a value, so its output stays
+                // clear; but it says which rows are NULL, and with DISTINCT
+                // whether a value is already there, so it is a finding.
                 ok &= self.an.flag_visit(e, "count()").is_ok();
             }
             ok &= self.an.flag_visit(&l.clauses, "count()").is_ok();
@@ -1763,8 +2193,10 @@ impl Visitor for Walker<'_, '_> {
                 for i in &out {
                     let t = match i {
                         Item::Col(c) => c.taint,
+                        // Columns we cannot list: one of them may be masked
+                        // by its name alone.
                         Item::Opq(o) => Taint {
-                            masked: !o.names.is_empty(),
+                            masked: true,
                             unknown: o.unknown,
                             ..Taint::default()
                         },

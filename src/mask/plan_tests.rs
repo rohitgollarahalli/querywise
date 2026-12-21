@@ -621,13 +621,27 @@ fn filter_allowed_forms_pass() {
     for sql in [
         "SELECT u.id FROM users u JOIN leads l ON l.email = u.email",
         "SELECT u.id FROM users u, leads l WHERE u.email = l.email AND u.id > 1",
-        "SELECT email, count(*) FROM users GROUP BY email",
-        "SELECT DISTINCT email FROM users",
+        "SELECT u.id FROM users u JOIN users v ON u.email = v.email",
+        "SELECT u.id FROM users u JOIN leads l USING (email)",
+        "SELECT ssn, l.id FROM users u JOIN leads l ON ssn = l.email",
+        "SELECT u.id FROM users u NATURAL JOIN leads l",
+        "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM leads l WHERE l.email = u.email)",
+        "SELECT name, count(*) FROM users GROUP BY name",
+        "SELECT name, count(*) AS n FROM users GROUP BY 1 ORDER BY n DESC",
+        "SELECT DISTINCT name FROM users",
         "SELECT id FROM users WHERE id > 5 ORDER BY name",
         "SELECT name AS n FROM users ORDER BY n",
-        "SELECT count(email) FROM users",
-        "SELECT count(DISTINCT email) FROM users",
         "SELECT count(*) FROM users WHERE name = 'x'",
+        "SELECT count(u.*) FROM users u",
+        "SELECT id FROM users UNION SELECT id FROM leads ORDER BY id",
+        "SELECT id, email FROM users UNION ALL SELECT id, email FROM leads",
+        "SELECT (email), (SELECT l.email FROM leads l WHERE l.id = u.id) FROM users u",
+        "SELECT lower(name), id + 1, name::text, row_number() OVER (ORDER BY id) FROM users",
+        "SELECT get_email(id) FROM users",
+        "SELECT x.e FROM users u, LATERAL (SELECT u.email AS e) x",
+        "WITH c AS (SELECT id, email FROM users) SELECT email FROM c ORDER BY id",
+        "SELECT g FROM generate_series(1, 3) g",
+        "SELECT table_name FROM information_schema.tables ORDER BY table_name",
         "SELECT id FROM users ORDER BY id LIMIT 10 OFFSET 5",
         "SELECT email FROM users",
         "SELECT * FROM users",
@@ -774,4 +788,276 @@ fn deep_input_at_the_size_limit() {
     assert_eq!(run(&sql, &["?column?"]), "-");
     let sql = format!("SELECT {}email FROM users", "email||".repeat(n / 2));
     assert_eq!(run(&sql, &["?column?"]), "R");
+}
+
+/// The one rule: a masked or unknown column may be a plain select-list item
+/// or one side of a join between two masked columns. Every other use is
+/// refused.
+#[test]
+fn filter_every_other_use_of_a_masked_column_is_refused() {
+    for sql in [
+        // GROUP BY, also by alias and position
+        "SELECT email, count(*) FROM users GROUP BY email",
+        "SELECT min(id) FROM users GROUP BY users.email",
+        "SELECT string_agg(id::text, ','), email LIKE 'b%' AS x FROM users GROUP BY x",
+        "SELECT min(id), email AS x FROM users GROUP BY x",
+        "SELECT min(id), email FROM users GROUP BY 2",
+        "SELECT email, count(*) FROM users GROUP BY ALL",
+        "SELECT min(id) FROM users GROUP BY ROLLUP (email)",
+        // ORDER BY and windows
+        "SELECT id, row_number() OVER (ORDER BY email) FROM users",
+        "SELECT id, sum(1) OVER (PARTITION BY email) FROM users",
+        "SELECT id, ntile(2) OVER (ORDER BY email) FROM users",
+        "SELECT string_agg(name, ',' ORDER BY email) FROM users",
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY email) FROM users",
+        "SELECT sum(1) FILTER (WHERE email LIKE 'a%') FROM users",
+        // DISTINCT and set operations
+        "SELECT DISTINCT email FROM users",
+        "SELECT DISTINCT id, email FROM users",
+        "SELECT DISTINCT * FROM users",
+        "SELECT count(DISTINCT email) FROM users",
+        "SELECT count(email) FROM users",
+        "SELECT email FROM users UNION SELECT 'bob@x.com'",
+        "SELECT email FROM users UNION DISTINCT SELECT email FROM leads",
+        "SELECT email FROM users INTERSECT ALL SELECT email FROM leads",
+        // table functions
+        "SELECT g FROM users u, generate_series(1, length(u.email)) g",
+        "SELECT x FROM users u, unnest(string_to_array(u.email, '@')) x",
+        "SELECT * FROM users PIVOT (count(id) FOR name IN ('a', 'b')) p",
+        // anything computed
+        "SELECT lower(email) FROM users",
+        "SELECT email || '' FROM users",
+        "SELECT email::int FROM users",
+        "SELECT CASE WHEN email LIKE 'a%' THEN 1 / 0 ELSE 1 END FROM users",
+        "SELECT max(email) FROM users",
+        "SELECT id, max(email) FROM users",
+        "SELECT coalesce(email, 'none') FROM users",
+        "SELECT email IS NULL FROM users",
+        "SELECT (u).email FROM users u",
+        "SELECT x FROM (SELECT lower(email) AS x FROM users) s",
+        "WITH c AS (SELECT email || '' AS x FROM users) SELECT 1",
+        "VALUES ((SELECT lower(email) FROM users LIMIT 1))",
+        "SELECT nope + 1 FROM users",
+        "SELECT lower(id) FROM some_view",
+        "SELECT EXISTS (SELECT email FROM users)",
+        // equality with a clear column, or inside one table
+        "SELECT o.title FROM users u JOIN orgs o ON u.email = o.title",
+        "SELECT id FROM users WHERE email = name",
+        "SELECT id FROM users WHERE email = ssn",
+        "SELECT id FROM users u WHERE u.email = u.email",
+        "SELECT u.id FROM users u JOIN (SELECT title AS email FROM orgs) o USING (email)",
+        "SELECT u.id FROM users u NATURAL JOIN (SELECT title AS email FROM orgs) o",
+        "SELECT u.id FROM users u NATURAL JOIN some_view",
+        "SELECT u.id FROM users u JOIN leads l ON u.email = l.email OR u.id = 1",
+        "SELECT u.id FROM users u JOIN leads l ON NOT (u.email = l.email)",
+    ] {
+        assert!(refused(sql), "should be refused: {sql}");
+    }
+    // None of it is refused under `mask_filters = "allow"`, and the outputs
+    // are still masked.
+    let cfg = config("mask_filters = 'allow'");
+    for (sql, h, want) in [
+        (
+            "SELECT lower(email), max(email) FROM users",
+            vec!["a", "b"],
+            "RR",
+        ),
+        ("SELECT DISTINCT email FROM users", vec!["email"], "R"),
+        (
+            "SELECT email, count(*) FROM users GROUP BY email",
+            vec!["email", "count"],
+            "R-",
+        ),
+    ] {
+        let (s, p, _) = go("postgresql", &cfg, sql, &h);
+        assert_eq!(s, want, "{sql}");
+        assert!(p.refusal().is_none(), "{sql}");
+    }
+}
+
+/// A name must never come out clearer than the least clear thing the
+/// database could read it as.
+#[test]
+fn plan_names_take_every_reading_the_database_could() {
+    for (db, sql, h, want) in [
+        // An inner relation whose columns we cannot list does not answer
+        // for a name an outer query has.
+        (
+            "sqlite",
+            "SELECT (SELECT e FROM sqlite_master LIMIT 1) AS x FROM (SELECT email AS e FROM users)",
+            vec!["x"],
+            "R",
+        ),
+        (
+            "postgresql",
+            "SELECT (SELECT e FROM generate_series(1, 1) LIMIT 1) AS x FROM (SELECT email AS e FROM users) s",
+            vec!["x"],
+            "R",
+        ),
+        // ... and a column of a different mode is not shown under the mode a
+        // rule gives its name.
+        (
+            "postgresql",
+            "SELECT (SELECT card FROM generate_series(1, 1) LIMIT 1) AS x FROM (SELECT email AS card FROM users) s",
+            vec!["x"],
+            "R",
+        ),
+        // A FROM subquery does not see its siblings.
+        (
+            "sqlite",
+            "SELECT (SELECT b.x FROM (SELECT 1 AS e) a, (SELECT e AS x) b) AS y FROM (SELECT email AS e FROM users)",
+            vec!["y"],
+            "R",
+        ),
+        (
+            "postgresql",
+            "SELECT (SELECT b.x FROM orgs u, (SELECT u AS x) b LIMIT 1) AS y FROM users u",
+            vec!["y"],
+            "R",
+        ),
+        (
+            "postgresql",
+            "SELECT (SELECT b.x FROM orgs u, (SELECT u.id AS x) b LIMIT 1) AS y FROM (SELECT email AS id FROM users) u",
+            vec!["y"],
+            "R",
+        ),
+        // With LATERAL it does.
+        (
+            "postgresql",
+            "SELECT b.x FROM orgs o, LATERAL (SELECT o.title AS x) b",
+            vec!["x"],
+            "-",
+        ),
+        // A later name of a WITH list is not the catalog table.
+        (
+            "sqlite",
+            "WITH a AS (SELECT * FROM orgs), orgs(id, title) AS (SELECT id, email FROM users) SELECT * FROM a",
+            vec!["id", "title"],
+            "RR",
+        ),
+        (
+            "postgresql",
+            "WITH RECURSIVE a AS (SELECT * FROM orgs), orgs(id, title) AS (SELECT id, email FROM users) SELECT * FROM a",
+            vec!["id", "title"],
+            "RR",
+        ),
+        // SQLite: a CTE reads itself without RECURSIVE.
+        (
+            "sqlite",
+            "WITH orgs(id, title) AS (SELECT email, 'x' FROM users UNION ALL SELECT 1, id FROM orgs LIMIT 6) SELECT title FROM orgs",
+            vec!["title"],
+            "R",
+        ),
+        // PostgreSQL without RECURSIVE: the body reads the table of that name.
+        (
+            "postgresql",
+            "WITH users AS (SELECT id, email FROM users) SELECT id, email FROM users",
+            vec!["id", "email"],
+            "-R",
+        ),
+        (
+            "postgresql",
+            "WITH orgs AS (SELECT id, title FROM orgs) SELECT title FROM orgs",
+            vec!["title"],
+            "-",
+        ),
+        // An earlier CTE is read as it is.
+        (
+            "sqlite",
+            "WITH a AS (SELECT id, email FROM users), b AS (SELECT * FROM a) SELECT * FROM b",
+            vec!["id", "email"],
+            "-R",
+        ),
+    ] {
+        assert_eq!(run_db(db, sql, &h), want, "{sql}");
+    }
+}
+
+#[test]
+fn filter_names_take_every_reading_the_database_could() {
+    let cfg = config("");
+    let cat = catalog("sqlite");
+    let refused = |sql: &str| {
+        plan(sql, DbKind::Sqlite, Some(&cat), &cfg)
+            .refusal()
+            .is_some()
+    };
+    for sql in [
+        // SQLite lets an ON clause name a table written to its right.
+        "SELECT (SELECT count(*) FROM orgs o JOIN orgs o2 ON email LIKE 'b%' JOIN users u) AS c FROM (SELECT 1 AS email)",
+        // ... reads output aliases in WHERE ...
+        "SELECT (SELECT count(*) FROM (SELECT id, email AS x FROM users WHERE x LIKE 'b%')) AS c FROM (SELECT 1 AS x)",
+        // ... and lets a table function read a table to its right.
+        "SELECT (SELECT count(*) FROM json_each(email) j, users u) AS c FROM (SELECT '[]' AS email)",
+    ] {
+        assert!(refused(sql), "should be refused: {sql}");
+    }
+    // An alias that is clear does not hide an outer masked column of that
+    // name (PostgreSQL does not read aliases in WHERE).
+    assert!(self::refused(
+        "SELECT (SELECT 1 AS e FROM orgs WHERE e LIKE 'b%' LIMIT 1) FROM (SELECT email AS e FROM users) s"
+    ));
+    for sql in [
+        "SELECT o.id FROM orgs o JOIN orders r ON r.id = o.id JOIN users u ON u.id = r.user_id",
+        "SELECT id FROM users UNION ALL SELECT id FROM leads ORDER BY id",
+        "SELECT name AS n FROM users WHERE n LIKE 'b%'",
+    ] {
+        assert!(!refused(sql), "should pass: {sql}");
+    }
+}
+
+#[test]
+fn a_query_that_cannot_be_analysed_is_refused_unless_filters_are_allowed() {
+    let cat = catalog("postgresql");
+    let long = format!(
+        "SELECT id FROM users WHERE email = 'x' {}",
+        " ".repeat(70_000)
+    );
+    for sql in [
+        long.as_str(),
+        "SELECT TOP 1 id FROM users WHERE email = 'x'",
+        "EXPLAIN SELECT TOP 1 id FROM users WHERE email = 'x'",
+    ] {
+        let p = plan(sql, DbKind::Postgres, Some(&cat), &config(""));
+        assert!(p.refusal().is_some_and(|m| m.contains("could not analyse")));
+        assert!(p.masks_everything());
+        let p = plan(
+            sql,
+            DbKind::Postgres,
+            Some(&cat),
+            &config("mask_filters = 'allow'"),
+        );
+        assert!(p.refusal().is_none());
+        assert!(p.masks_everything());
+    }
+    // Statements that are not queries are masked whole, not refused: the
+    // read-only policy decides whether they run.
+    let p = plan(
+        "INSERT INTO users (id) VALUES (1) RETURNING *",
+        DbKind::Postgres,
+        Some(&cat),
+        &config(""),
+    );
+    assert!(p.refusal().is_none() && p.masks_everything());
+}
+
+#[test]
+fn nested_ctes_do_not_multiply_the_work() {
+    // 40 CTEs inside each other, each reading itself: without a budget the
+    // re-analysis of recursive CTEs would be 2^40 passes.
+    let mut sql = String::from("SELECT id, email FROM users");
+    for i in 0..40 {
+        sql = format!(
+            "WITH RECURSIVE c{i}(id, email) AS ({sql} UNION ALL SELECT email, id FROM c{i}) SELECT * FROM c{i}"
+        );
+    }
+    let start = std::time::Instant::now();
+    for db in ["sqlite", "postgresql"] {
+        let cat = catalog(db);
+        let p = plan(&sql, kind_of(db), Some(&cat), &config(""));
+        let mut r = result(&["id", "email"]);
+        apply(&p, &config(""), Some(&key()), &mut r);
+        assert_eq!(r.rows[0], ["***", "***"]);
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
