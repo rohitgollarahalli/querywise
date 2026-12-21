@@ -219,6 +219,38 @@ fn an_unreadable_config_refuses_to_run_queries() {
     assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_config_behind_an_unreadable_directory_refuses_to_run_queries() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("blockeddir");
+    let db = dir.p("x.db");
+    std::fs::File::create(&db).unwrap();
+    config_bytes(&dir, b"audit = true\n");
+    let cfg = dir.p("cfg");
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&cfg).is_ok() {
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return; // running as root: permissions do not apply
+    }
+    let out = qw(
+        &dir,
+        &[
+            "-f",
+            db.to_str().unwrap(),
+            "--allow-writes",
+            "-e",
+            "CREATE TABLE t (a INTEGER)",
+        ],
+    );
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "ran anyway: {err}");
+    assert!(err.contains("ermission denied"), "{err}");
+    assert!(err.contains("move it away"), "{err}");
+    assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+}
+
 #[test]
 fn a_missing_config_means_defaults() {
     let dir = Dir::new("noconfig");

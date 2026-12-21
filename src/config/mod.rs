@@ -69,16 +69,22 @@ impl AppConfig {
     /// error) or parsed means queries must be refused: `refuse_queries` holds
     /// the message, with the path and the reason (never the file's text).
     pub fn load_checked() -> LoadedConfig {
-        let path = match Self::config_path() {
-            Ok(path) => path,
-            Err(e) => {
-                return LoadedConfig {
+        // Only "this system has no config directory at all" means defaults:
+        // no file can exist then. The directory is not created here, so a
+        // config behind a directory we cannot search reaches `load_file` and
+        // its permission error refuses queries instead of being skipped.
+        let path =
+            match dirs::config_dir() {
+                Some(dir) => dir.join("querywise").join("config.toml"),
+                None => return LoadedConfig {
                     config: Self::default(),
-                    warning: Some(format!("Could not find config.toml: {}", e)),
+                    warning: Some(
+                        "No config directory (HOME and XDG_CONFIG_HOME are unset); using defaults"
+                            .to_string(),
+                    ),
                     refuse_queries: None,
-                }
-            }
-        };
+                },
+            };
         match Self::load_file(&path) {
             Ok(config) => LoadedConfig {
                 config,
