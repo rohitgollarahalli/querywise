@@ -26,7 +26,10 @@
 //!
 //! Names are resolved pessimistically. Only a column that a visible relation
 //! lists settles what a name means; a relation whose columns are not known,
-//! an output alias, a sibling in FROM that may not be visible, and a later
+//! an output alias of the same SELECT or of any enclosing one (SQLite reads
+//! those from WHERE, GROUP BY, HAVING, ORDER BY, table function arguments
+//! and every subquery inside them, before anything further out), a sibling
+//! in FROM that may not be visible, and a later
 //! entry of a WITH list are readings the database may or may not take, so
 //! the search continues outwards and the result covers all of them.
 
@@ -384,6 +387,10 @@ struct Scope {
     /// right of an ON clause). A name found there is one possible reading;
     /// the search goes on outwards and takes both.
     soft_from: Option<usize>,
+    /// The output columns of this SELECT, once its list has been analysed.
+    alias: Option<AliasCtx>,
+    /// Until then: the lower-case names its list gives to expressions.
+    pending: Vec<String>,
 }
 
 /// Names visible to ORDER BY / GROUP BY / HAVING besides the FROM columns.
@@ -431,7 +438,6 @@ struct Analyzer<'a> {
     next_src: u32,
     /// Queries analysed so far, re-analysis of recursive CTEs included.
     work: usize,
-    alias_ctx: Option<AliasCtx>,
     depth: usize,
     finding: Option<String>,
     touched: bool,
@@ -485,7 +491,6 @@ impl<'a> Analyzer<'a> {
             ctes: Vec::new(),
             next_src: 0,
             work: 0,
-            alias_ctx: None,
             depth: 0,
             finding: None,
             touched: false,
@@ -678,15 +683,6 @@ impl<'a> Analyzer<'a> {
             };
             Some(rest.iter().fold(first, |a, b| a.union(*b)))
         };
-        if q.is_none() {
-            if let Some(ctx) = &self.alias_ctx {
-                for (n, t) in &ctx.named {
-                    if *n == lname {
-                        maybe(*t, &mut soft);
-                    }
-                }
-            }
-        }
         for scope in self.scopes.iter().rev() {
             let mut hit: Option<Taint> = None;
             let add = |t: Taint, hit: &mut Option<Taint>| {
@@ -713,6 +709,30 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(o) = &rel.opq {
                     maybe(self.opq_taint(o, &lname), &mut soft);
+                }
+            }
+            // The output aliases of this SELECT. They stay readable from
+            // every subquery inside it, however deep: SQLite looks at them
+            // right after the tables of the same SELECT and before anything
+            // further out.
+            if q.is_none() {
+                match &scope.alias {
+                    Some(ctx) => {
+                        for (n, t) in &ctx.named {
+                            if *n == lname {
+                                maybe(*t, &mut soft);
+                            }
+                        }
+                    }
+                    // Not analysed yet (we are inside this SELECT's own
+                    // list or table function arguments). A table of the same
+                    // SELECT wins over its alias; without one, the name may
+                    // be the alias, whose taint is not known yet.
+                    None => {
+                        if hit.is_none() && scope.pending.contains(&lname) {
+                            maybe(Taint::unknown(), &mut soft);
+                        }
+                    }
                 }
             }
             if let Some(h) = hit {
@@ -806,11 +826,9 @@ impl<'a> Analyzer<'a> {
             self.depth -= 1;
             return Err(Fail);
         }
-        let saved_alias = self.alias_ctx.take();
         let cte_mark = self.ctes.len();
         let r = self.query_inner(q);
         self.ctes.truncate(cte_mark);
-        self.alias_ctx = saved_alias;
         self.depth -= 1;
         r
     }
@@ -842,9 +860,15 @@ impl<'a> Analyzer<'a> {
             SetExpr::Select(s) => self.select(s, Some(q)),
             other => {
                 let out = self.set_expr(other)?;
-                self.alias_ctx = Some(alias_ctx_of(&out));
-                self.tail(q)?;
-                self.alias_ctx = None;
+                // ORDER BY and LIMIT of a compound query see its output
+                // columns and no table: a scope with aliases only.
+                self.scopes.push(Scope {
+                    alias: Some(alias_ctx_of(&out)),
+                    ..Scope::default()
+                });
+                let r = self.tail(q);
+                self.scopes.pop();
+                r?;
                 Ok(out)
             }
         }
@@ -1034,7 +1058,7 @@ impl<'a> Analyzer<'a> {
             return None;
         };
         let i: usize = n.parse().ok()?;
-        let ctx = self.alias_ctx.as_ref()?;
+        let ctx = self.scopes.last()?.alias.as_ref()?;
         Some(match &ctx.pos {
             Some(p) if i >= 1 && i <= p.len() => p[i - 1],
             _ => Taint::unknown(),
@@ -1077,7 +1101,10 @@ impl<'a> Analyzer<'a> {
         {
             return Err(Fail);
         }
-        self.scopes.push(Scope::default());
+        self.scopes.push(Scope {
+            pending: pending_aliases(projection),
+            ..Scope::default()
+        });
         let r = (|| -> R<Out> {
             let mut later: Vec<Deferred> = Vec::new();
             for twj in from {
@@ -1088,9 +1115,11 @@ impl<'a> Analyzer<'a> {
             // written further right.
             self.table_function_args(&later)?;
             let out = self.projection(projection)?;
-            // SQLite also reads output aliases in WHERE, ON and GROUP BY, so
-            // from here on a name can mean an output column as well.
-            self.alias_ctx = Some(alias_ctx_of(&out));
+            // SQLite also reads output aliases in WHERE, ON and GROUP BY, and
+            // in every subquery inside them, so from here on a name can mean
+            // an output column as well. The aliases stay on the scope until
+            // this SELECT is done.
+            self.scopes.last_mut().ok_or(Fail)?.alias = Some(alias_ctx_of(&out));
             for d in &later {
                 if let Deferred::On(e, visible, what) = d {
                     self.with_soft(*visible, |an| an.flag_expr(e, what))?;
@@ -1146,7 +1175,6 @@ impl<'a> Analyzer<'a> {
             if let Some(q) = tail_of {
                 self.tail(q)?;
             }
-            self.alias_ctx = None;
             Ok(out)
         })();
         self.scopes.pop();
@@ -1812,6 +1840,24 @@ fn push_opq(out: &mut Out, o: Opq) {
     } else {
         out.push(Item::Opq(o));
     }
+}
+
+/// The names a select list gives to its expressions with `AS`. (`x AS x`
+/// and a bare column name nothing new.)
+fn pending_aliases(items: &[SelectItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let l = alias.value.to_lowercase();
+                let same = bare_ref(expr)
+                    .and_then(|p| p.last().map(|n| n.to_lowercase()))
+                    .is_some_and(|n| n == l);
+                (!same).then_some(l)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn alias_ctx_of(out: &Out) -> AliasCtx {

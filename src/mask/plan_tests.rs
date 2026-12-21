@@ -1061,3 +1061,50 @@ fn nested_ctes_do_not_multiply_the_work() {
     }
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
+
+/// Round 2: the output aliases of every enclosing SELECT are readings of a
+/// bare name, whatever tables lie further out.
+#[test]
+fn filter_aliases_of_enclosing_selects_are_readings_of_a_bare_name() {
+    for sql in [
+        "SELECT (SELECT count(*) FROM (SELECT email AS title FROM users WHERE id = 1 AND EXISTS (SELECT 1 WHERE title LIKE 'b%')) d) AS c FROM orgs",
+        "SELECT (SELECT count(*) FROM (SELECT email AS name FROM users WHERE EXISTS (SELECT 1 WHERE EXISTS (SELECT 1 WHERE name LIKE 'b%'))) d) FROM users o",
+        "SELECT (SELECT count(*) FROM (SELECT email AS title FROM users GROUP BY id HAVING (SELECT title LIKE 'b%')) d) FROM orgs",
+        "SELECT (SELECT count(*) FROM (SELECT id, email AS title FROM users ORDER BY (SELECT title)) d) FROM orgs",
+        "SELECT (SELECT count(*) FROM (SELECT email AS title FROM users u, generate_series(1, (SELECT length(title))) g) d) FROM orgs",
+        "SELECT (SELECT count(*) FROM (SELECT email AS title FROM users UNION ALL SELECT 'q' ORDER BY (SELECT title LIKE 'b%')) d) FROM orgs",
+    ] {
+        assert!(refused(sql), "should be refused: {sql}");
+    }
+    for (sql, h, want) in [
+        // Read through the alias, the output is the masked column.
+        (
+            "SELECT (SELECT (SELECT title) FROM (SELECT 1) x, (SELECT email AS title FROM users) y LIMIT 1) FROM orgs",
+            vec!["t"],
+            "R",
+        ),
+        // Inside its own select list an alias is not known yet: unknown.
+        (
+            "SELECT (SELECT x FROM (SELECT email AS title, (SELECT title) AS x FROM users) d LIMIT 1) FROM orgs",
+            vec!["x"],
+            "R",
+        ),
+        // A column of the same SELECT wins there, so plain queries are
+        // not disturbed.
+        ("SELECT lower(name) AS name, id AS k FROM users", vec!["name", "k"], "--"),
+        (
+            "SELECT title AS t, (SELECT count(*) FROM users u WHERE u.id = o.id) AS n FROM orgs o",
+            vec!["t", "n"],
+            "--",
+        ),
+    ] {
+        assert_eq!(run(sql, &h), want, "{sql}");
+    }
+    for sql in [
+        "SELECT name AS n FROM users WHERE EXISTS (SELECT 1 WHERE n LIKE 'B%')",
+        "SELECT id AS k FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = k)",
+        "SELECT name AS title FROM users WHERE id IN (SELECT id FROM orgs WHERE title <> 'x')",
+    ] {
+        assert!(!refused(sql), "should pass: {sql}");
+    }
+}

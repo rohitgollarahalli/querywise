@@ -832,3 +832,72 @@ async fn i7_rules_that_match_nothing_are_reported_after_the_schema_read() {
     g.schema().await.unwrap();
     assert!(g.mask_warnings().is_empty(), "{:?}", g.mask_warnings());
 }
+
+/// Round 2 of the review. SQLite reads a bare name as an output alias of an
+/// enclosing SELECT before it looks at the tables of a query further out, so
+/// a masked column aliased to the name of a clear outer column (`orders.item`,
+/// `users.name`) must not be read as that clear column.
+#[tokio::test]
+async fn an_alias_of_an_enclosing_select_is_a_possible_reading_of_a_bare_name() {
+    let d = Dir::new("r2-alias");
+    let g = breaker_gate(&d, false).await;
+    for sql in [
+        // The reported oracle, and its patterns.
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users WHERE id=1 AND EXISTS(SELECT 1 WHERE item LIKE 'b%'))) AS c FROM orders",
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users WHERE id=1 AND EXISTS(SELECT 1 WHERE item LIKE 'a%'))) AS c FROM orders",
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users WHERE id=2 AND EXISTS(SELECT 1 WHERE item = 'alice@y.org'))) AS c FROM orders",
+        // Alias named like a column of the same table further out.
+        "SELECT (SELECT count(*) FROM (SELECT email AS name FROM users WHERE id=1 AND EXISTS(SELECT 1 WHERE name LIKE 'b%'))) AS c FROM users o",
+        // Two subqueries down.
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users WHERE EXISTS(SELECT 1 WHERE EXISTS (SELECT 1 WHERE item LIKE 'b%')))) FROM orders",
+        // A subquery with a FROM of its own that has no such column.
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users WHERE EXISTS(SELECT 1 FROM users u2 WHERE item LIKE 'b%'))) FROM orders",
+        // GROUP BY, HAVING, ORDER BY.
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users GROUP BY (SELECT item LIKE 'b%'))) FROM orders",
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users GROUP BY id HAVING (SELECT item LIKE 'b%'))) FROM orders",
+        "SELECT (SELECT group_concat(id) FROM (SELECT id, email AS item FROM users ORDER BY (SELECT item))) FROM orders LIMIT 1",
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users ORDER BY id LIMIT (SELECT item LIKE 'b%'))) FROM orders",
+        // Table function arguments see the aliases of their own SELECT.
+        "SELECT (SELECT email AS item FROM users u, json_each(CASE WHEN item LIKE 'b%' THEN '[1]' ELSE '[]' END) WHERE u.id = 1) IS NULL FROM orders LIMIT 1",
+        "SELECT (SELECT count(*) FROM (SELECT email AS item FROM users u, json_each(CASE WHEN item LIKE 'b%' THEN '[1]' ELSE '[]' END))) FROM orders LIMIT 1",
+        // The outer column comes from a derived table or a CTE.
+        "SELECT (SELECT count(*) FROM (SELECT email AS z FROM users WHERE EXISTS(SELECT 1 WHERE z LIKE 'b%'))) FROM (SELECT 1 AS z)",
+        "WITH o AS (SELECT 'x' AS z) SELECT (SELECT count(*) FROM (SELECT email AS z FROM users WHERE EXISTS(SELECT 1 WHERE z LIKE 'b%'))) FROM o",
+        // Controls from the report (no collision): refused before, still refused.
+        "SELECT (SELECT count(*) FROM (SELECT email AS zzz FROM users WHERE id=1 AND EXISTS(SELECT 1 WHERE zzz LIKE 'b%'))) AS c FROM orders",
+        "SELECT count(*) FROM (SELECT email AS item FROM users WHERE id=1 AND EXISTS(SELECT 1 WHERE item LIKE 'b%'))",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    // Under "allow" a clear-looking output that is the alias is masked.
+    let d2 = Dir::new("r2-alias-allow");
+    let g2 = breaker_gate(&d2, true).await;
+    for sql in [
+        "SELECT (SELECT x FROM (SELECT email AS item, (SELECT item) AS x FROM users) LIMIT 1) FROM orders",
+        "SELECT (SELECT (SELECT item) FROM (SELECT email AS item FROM users) LIMIT 1) FROM orders",
+        "SELECT (SELECT max(v) FROM (SELECT email AS item, id FROM users u, (SELECT 1) GROUP BY id HAVING (SELECT item) IS NOT NULL), (SELECT 1 AS v)) FROM orders",
+    ] {
+        match g2.query(sql, "t").await {
+            Ok(r) => {
+                let text = flat(&r);
+                for e in EMAILS {
+                    assert!(!text.contains(e), "{sql}: {text}");
+                }
+            }
+            Err(e) => assert!(!e.to_string().contains("@"), "{sql}: {e}"),
+        }
+    }
+    // Aliases of clear columns, and correlated names that are real columns,
+    // still run.
+    for (sql, rows) in [
+        ("SELECT name AS n FROM users WHERE EXISTS (SELECT 1 WHERE n LIKE 'B%')", 1),
+        ("SELECT id AS k, name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.id = k)", 2),
+        ("SELECT id, (SELECT item FROM orders WHERE orders.id = users.id) AS item FROM users ORDER BY id", 3),
+        ("SELECT id, name AS item, (SELECT count(*) FROM orders o WHERE o.item = name) AS c FROM users", 3),
+        ("SELECT name AS item FROM users WHERE id IN (SELECT id FROM orders WHERE item <> 'zz')", 2),
+        ("SELECT id, email FROM users WHERE EXISTS (SELECT 1 FROM orders WHERE item = 'widget')", 3),
+    ] {
+        let r = g.query(sql, "t").await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.rows.len(), rows, "{sql}: {r:?}");
+    }
+}
