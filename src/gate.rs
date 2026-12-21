@@ -3,6 +3,11 @@
 //! crate-private. The TUI, the `-e` path and the startup schema read all go
 //! through `Gate`, which applies the read-only policy and writes the audit
 //! records, for refusals and errors too.
+//!
+//! The audit guarantee is "every query through a `Gate` with audit on".
+//! `Gate::new(db, None)` has no `AuditLog`, so a program that embeds this
+//! library and builds a gate that way gets no audit records. The `querywise`
+//! binary builds its gate from config.toml and cannot do that.
 
 use anyhow::Result;
 use std::time::Instant;
@@ -14,13 +19,14 @@ use crate::policy::{check_read_only, DbKind, PolicyError};
 pub struct Gate {
     db: Database,
     pub(crate) audit: Option<AuditLog>,
-    /// Set when the config file asked for auditing but could not be read:
+    /// Set when the config file exists but could not be read or parsed:
     /// every query is refused with this message.
     locked: Option<String>,
 }
 
 impl Gate {
-    /// Starts in read-only (safe) mode.
+    /// Starts in read-only (safe) mode. With `audit` = `None` nothing is
+    /// logged: only pass `None` when auditing is meant to be off.
     pub fn new(db: Database, audit: Option<AuditLog>) -> Self {
         db.set_read_only(true);
         Self {
@@ -31,7 +37,7 @@ impl Gate {
     }
 
     /// Refuse every query and schema read with `message`, until the process
-    /// ends. Used when `audit = true` is in a config file that did not parse.
+    /// ends. Used when config.toml exists but cannot be read or parsed.
     pub fn lock(&mut self, message: String) {
         self.locked = Some(message);
     }

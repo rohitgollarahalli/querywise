@@ -12,6 +12,7 @@ This is a one-maintainer project, so replies are best effort; we aim for a first
 
 - A way to get a write, file access or other side effect through read-only mode.
 - A query or schema read that runs without a `started` line (or a refusal without a line) while `audit = true`, a way to write through a symbolic link at the log path, or an audit line that contains result values.
+- Scope of the audit guarantee: every query through a `Gate` with auditing on. Anyone embedding the library who builds `Gate::new(db, None)` gets no audit log; that is the embedder's choice, not a bug. The log path is checked for a symbolic link at the file itself only: a symlinked parent directory is followed and hard links are not detected (known limits). A config file that exists but cannot be read or parsed stops all queries instead of falling back to defaults, so a broken file cannot turn auditing off.
 - Later, once those features exist: a way around masking or limits.
 
 ## What does not count

@@ -14,7 +14,8 @@ use thiserror::Error;
 const MAX_REASON_CHARS: usize = 300;
 
 /// Longest `sql` and `request` kept in the log (bytes each). Longer text is
-/// cut on a character boundary and `sql_truncated` is set.
+/// cut on a character boundary and `sql_truncated` / `request_truncated` is
+/// set.
 pub const MAX_LOGGED_TEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
@@ -68,9 +69,12 @@ pub struct AuditRecord {
     pub bytes_truncated: bool,
     /// Cells shortened by the cell byte cap.
     pub truncated_cells: usize,
-    /// `sql` or `request` was longer than 64 KiB and was cut.
+    /// `sql` was longer than 64 KiB and was cut.
     #[serde(default)]
     pub sql_truncated: bool,
+    /// `request` was longer than 64 KiB and was cut.
+    #[serde(default)]
+    pub request_truncated: bool,
 }
 
 /// `text` cut to at most `max` bytes on a character boundary.
@@ -119,7 +123,8 @@ impl AuditRecord {
             who: who.to_string(),
             request,
             sql,
-            sql_truncated: sql_cut || request_cut,
+            sql_truncated: sql_cut,
+            request_truncated: request_cut,
             decision: "ran".to_string(),
             reason: None,
             row_count: None,
@@ -189,10 +194,13 @@ impl AuditLog {
             }
             dirs.create(parent).map_err(fail)?;
         }
-        let file = open_log_file(&self.path).map_err(fail)?;
+        let (file, torn) = open_log_file(&self.path).map_err(fail)?;
         Ok(AuditWriter {
-            file,
+            file: Box::new(file),
             path: self.path.clone(),
+            // A last line with no newline is what an earlier failed write
+            // left behind: end it first so the next record starts alone.
+            needs_newline: torn,
         })
     }
 }
@@ -218,7 +226,7 @@ fn refuse(msg: &str) -> std::io::Error {
 /// with what it saw, so a path swapped for a link in between is refused. On
 /// Unix, a file looser than 0600 is tightened to 0600; if that is not
 /// possible (not our file) the open fails.
-fn open_log_file(path: &Path) -> std::io::Result<File> {
+fn open_log_file(path: &Path) -> std::io::Result<(File, bool)> {
     for _ in 0..3 {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -228,13 +236,14 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
                 if !meta.is_file() {
                     return Err(refuse("is not a regular file"));
                 }
-                let file = OpenOptions::new().append(true).open(path)?;
+                let mut file = OpenOptions::new().read(true).append(true).open(path)?;
                 let opened = file.metadata()?;
                 if file_identity(&opened) != file_identity(&meta) {
                     return Err(refuse("changed while it was being opened"));
                 }
                 tighten_mode(&file, &opened)?;
-                return Ok(file);
+                let torn = ends_mid_line(&mut file, opened.len())?;
+                return Ok((file, torn));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut options = OpenOptions::new();
@@ -245,7 +254,7 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
                     options.mode(0o600);
                 }
                 match options.open(path) {
-                    Ok(file) => return Ok(file),
+                    Ok(file) => return Ok((file, false)),
                     // Someone created it just now: look at it again.
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
@@ -255,6 +264,17 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
         }
     }
     Err(refuse("keeps changing while it is being opened"))
+}
+
+/// True if the file is not empty and its last byte is not a newline.
+fn ends_mid_line(file: &mut File, len: u64) -> std::io::Result<bool> {
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::Start(len - 1))?;
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 #[cfg(unix)]
@@ -282,8 +302,24 @@ fn tighten_mode(_file: &File, _meta: &std::fs::Metadata) -> std::io::Result<()> 
 }
 
 pub struct AuditWriter {
-    file: File,
+    file: Box<dyn Write + Send>,
     path: PathBuf,
+    /// The next write must begin with a newline: the file ended mid-line when
+    /// it was opened, or an earlier write in this process failed (and may
+    /// have written part of its line).
+    needs_newline: bool,
+}
+
+#[cfg(test)]
+impl AuditWriter {
+    /// A writer over any sink, for tests that need a write to fail.
+    pub(crate) fn with_sink(sink: Box<dyn Write + Send>, path: PathBuf) -> Self {
+        Self {
+            file: sink,
+            path,
+            needs_newline: false,
+        }
+    }
 }
 
 impl AuditWriter {
@@ -316,7 +352,19 @@ impl AuditWriter {
         let mut line = serde_json::to_string(record)
             .map_err(|e| fail(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         line.push('\n');
-        (&self.file).write_all(line.as_bytes()).map_err(fail)
+        if self.needs_newline {
+            line.insert(0, '\n');
+        }
+        match self.file.write_all(line.as_bytes()) {
+            Ok(()) => {
+                self.needs_newline = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.needs_newline = true;
+                Err(fail(e))
+            }
+        }
     }
 }
 
@@ -445,17 +493,36 @@ impl Follower {
     }
 }
 
+/// Format characters that change how text is shown without being visible:
+/// bidi embeddings, overrides and isolates (U+202A-202E, U+2066-2069), the
+/// marks (U+200E, U+200F, U+061C), zero-width characters, line and paragraph
+/// separators, invisible operators and the byte order mark.
+fn is_display_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x061C | 0x180E
+        | 0x200B..=0x200F
+        | 0x2028..=0x202E
+        | 0x2060..=0x206F
+        | 0xFEFF)
+}
+
 fn plain(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || is_display_format_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// One readable line: time, who, decision, row count, a short SQL. Control
-/// characters are removed so a logged query cannot drive the terminal.
+/// One readable line: time, who, decision, row count, a short SQL. Control and
+/// display-format characters (bidi overrides and the like) are removed so a logged query cannot drive the terminal.
 pub fn format_line(line: &str) -> String {
     let Ok(rec) = serde_json::from_str::<AuditRecord>(line) else {
         return "(unreadable line)".to_string();
@@ -479,4 +546,64 @@ pub fn format_line(line: &str) -> String {
         rows,
         short
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A sink that fails the writes listed in `fail_on` (counting from 0) and
+    /// otherwise keeps what it is given, except that a failed write keeps its
+    /// first half, like a disk that filled up part-way.
+    struct Flaky {
+        out: Arc<Mutex<Vec<u8>>>,
+        calls: usize,
+        fail_on: Vec<usize>,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.calls;
+            self.calls += 1;
+            if self.fail_on.contains(&n) {
+                self.out
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buf[..buf.len() / 2]);
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.out.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_after_a_failed_write_starts_on_a_new_line() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = Flaky {
+            out: out.clone(),
+            calls: 0,
+            fail_on: vec![1],
+        };
+        let mut w = AuditWriter::with_sink(Box::new(sink), PathBuf::from("x"));
+        let rec = |sql: &str| AuditRecord::new("cli", None, sql);
+        w.write(&rec("SELECT 1")).unwrap();
+        assert!(w.write(&rec("SELECT 2")).is_err());
+        w.write(&rec("SELECT 3")).unwrap();
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let ok: Vec<String> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<AuditRecord>(l).ok())
+            .map(|r| r.sql)
+            .collect();
+        assert_eq!(ok, ["SELECT 1", "SELECT 3"], "{text}");
+        assert!(
+            text.lines().count() == 3,
+            "torn half is its own line: {text}"
+        );
+    }
 }

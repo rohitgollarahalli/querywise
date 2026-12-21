@@ -139,10 +139,16 @@ async fn main() -> Result<()> {
         std::env::set_var("OLLAMA_MODEL", model);
     }
 
-    let (config, config_warning) = querywise::config::AppConfig::load_with_warning();
-    if let Some(warning) = config_warning {
+    let loaded = querywise::config::AppConfig::load_checked();
+    if let Some(warning) = loaded.warning {
         eprintln!("warning: {}", warning);
     }
+    // `-e` has no screen to show a locked gate on: stop with an error. The
+    // TUI starts with the gate locked and says why (see App::new).
+    if let (Some(message), Some(_)) = (&loaded.refuse_queries, &cli.execute) {
+        return Err(anyhow::anyhow!("{}", message));
+    }
+    let config = loaded.config;
     let ai_provider = config.resolve_provider(cli.ai_provider);
     let mut app = App::new(conn_url, ai_provider).await?;
 

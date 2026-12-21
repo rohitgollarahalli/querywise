@@ -1112,15 +1112,14 @@ mod tests {
     #[tokio::test]
     async fn tui_blocks_queries_when_the_config_is_locked() {
         let mut app = test_app().await;
-        app.db
-            .lock("config.toml has audit = true but is broken".to_string());
+        app.db.lock("config.toml is broken".to_string());
         for q in ["SELECT 1", "DELETE FROM t"] {
             app.query_input = q.to_string();
             app.submit_query().await.unwrap();
             let last = app.chat_messages.last().unwrap();
             assert_eq!(last.role, "error");
             assert!(
-                last.content.contains("audit = true but is broken"),
+                last.content.contains("config.toml is broken"),
                 "{}",
                 last.content
             );

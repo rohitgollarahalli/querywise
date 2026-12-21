@@ -240,6 +240,7 @@ fn format_line_is_one_short_readable_line() {
         ts: "2026-12-20T10:00:00.000Z".into(),
         id: "x".into(),
         sql_truncated: false,
+        request_truncated: false,
         who: "tui".into(),
         request: None,
         sql: format!("SELECT\n  a,\x1b[31m b FROM {}", "t".repeat(300)),
@@ -412,8 +413,10 @@ async fn a_started_line_is_written_before_the_result_with_the_same_id() {
 }
 
 #[tokio::test]
-async fn a_failed_started_write_stops_the_query() {
-    // A log whose writes fail: /dev/full accepts open but not write.
+async fn a_device_as_the_log_is_refused_at_open() {
+    // Not a write-failure test: /dev/full is not a regular file, so the open
+    // is refused before any write. Real write failures are tested below and
+    // in cli_audit_test.rs.
     if !Path::new("/dev/full").exists() {
         return;
     }
@@ -422,13 +425,81 @@ async fn a_failed_started_write_stops_the_query() {
     gate.set_read_only(false);
     let err = gate
         .query("INSERT INTO t (secret) VALUES ('never')", "cli")
-        .await;
-    // /dev/full is not a regular file, so it is refused at open; either way
-    // the insert must not have run.
-    assert!(err.is_err());
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is not a regular file"), "{err}");
     let plain = seeded(&dir, None).await;
     let n = plain.query("SELECT COUNT(*) FROM t", "cli").await.unwrap();
     assert_eq!(n.rows[0][0], "2");
+}
+
+/// A log already bigger than the file-size limit (`ulimit -f 64`: 32 or 64 KiB
+/// depending on the shell), so any append fails with EFBIG once SIGXFSZ is
+/// ignored. A regular file, so it passes the open checks.
+#[cfg(unix)]
+fn oversize_log(path: &Path) {
+    std::fs::write(path, format!("{}\n", "x".repeat(99)).repeat(10_000)).unwrap();
+}
+
+/// Re-runs this test binary on one test, under a file-size limit if asked.
+#[cfg(unix)]
+fn run_child(test: &str, dir: &Scratch, log: &Path, limited: bool) -> std::process::Output {
+    let script = if limited {
+        r#"trap "" XFSZ; ulimit -f 64; exec "$0" --exact "$1" --nocapture --test-threads=1"#
+    } else {
+        r#"exec "$0" --exact "$1" --nocapture --test-threads=1"#
+    };
+    Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg(std::env::current_exe().unwrap())
+        .arg(test)
+        .env("QW_CHILD_DIR", &dir.0)
+        .env("QW_CHILD_LOG", log)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+async fn child_gate() -> Option<(Gate, PathBuf)> {
+    let dir = std::env::var("QW_CHILD_DIR").ok()?;
+    let log = std::env::var("QW_CHILD_LOG").ok()?;
+    let url = format!("sqlite:{}/x.db?mode=rw", dir);
+    let db = Database::connect(&url).await.unwrap();
+    Some((
+        Gate::new(db, Some(AuditLog::new(PathBuf::from(&log)))),
+        log.into(),
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refusal_the_disk_cannot_hold_is_an_error() {
+    const NAME: &str = "a_refusal_the_disk_cannot_hold_is_an_error";
+    if let Some((gate, _)) = child_gate().await {
+        let err = gate.refusal("DELETE FROM t", "tui", None).unwrap_err();
+        assert!(
+            matches!(err, audit::AuditError::RefusalNotLogged { .. }),
+            "{err}"
+        );
+        println!("CHILD-OK {err}");
+        return;
+    }
+    let dir = Scratch::new("refusal-full");
+    let _ = seeded(&dir, None).await;
+    let log = dir.path("audit.jsonl");
+    oversize_log(&log);
+    let out = run_child(NAME, &dir, &log, true);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("CHILD-OK"),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Control: without the limit the same refusal is recorded, so the child
+    // would fail its assertion. That shows the limit is what caused the error.
+    let out = run_child(NAME, &dir, &log, false);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("CHILD-OK"));
 }
 
 #[tokio::test]
@@ -492,6 +563,7 @@ async fn sql_and_request_are_capped_at_64_kib_with_a_flag() {
     assert!(rec.sql.len() <= 64 * 1024 && rec.sql.len() > 60 * 1024);
     assert!(rec.request.unwrap().len() <= 64 * 1024);
     assert!(rec.sql_truncated);
+    assert!(rec.request_truncated);
     gate.query("SELECT 1", "cli").await.unwrap();
     assert!(!last(&log).sql_truncated);
 }
@@ -629,4 +701,75 @@ fn follow_errors_name_the_path() {
     let mut f = audit::Follower::new(&path, 0);
     let err = f.poll().unwrap_err();
     assert!(err.to_string().contains("audit.jsonl"), "{err}");
+}
+
+#[tokio::test]
+async fn a_torn_last_line_does_not_swallow_the_next_record() {
+    let dir = Scratch::new("torn");
+    let log = dir.path("audit.jsonl");
+    let good = serde_json::to_string(&AuditRecord::new("cli", None, "SELECT 0")).unwrap();
+    std::fs::write(&log, format!("{good}\n{{\"ts\":\"2026-12-2")).unwrap();
+    let gate = seeded(&dir, Some(&log)).await;
+    gate.query("SELECT 1", "cli").await.unwrap();
+    let text = std::fs::read_to_string(&log).unwrap();
+    let parsed: Vec<AuditRecord> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    // SELECT 0, the schema record, the started line and the result line.
+    let sqls: Vec<&str> = parsed.iter().map(|r| r.sql.as_str()).collect();
+    assert_eq!(
+        sqls.iter().filter(|s| **s == "SELECT 1").count(),
+        2,
+        "{text}"
+    );
+    assert!(sqls.contains(&"SELECT 0"), "{text}");
+    let torn = text
+        .lines()
+        .filter(|l| serde_json::from_str::<AuditRecord>(l).is_err())
+        .count();
+    assert_eq!(torn, 1, "the partial line stays alone: {text}");
+    assert!(text.ends_with('\n'));
+}
+
+#[test]
+fn the_cap_cuts_inside_a_two_byte_char_back_to_a_whole_one() {
+    // "a" then 2-byte chars: char starts are odd, so byte 65536 is the middle
+    // of a char and a naive cut at the cap would split it.
+    let text = format!("a{}", "é".repeat(40_000));
+    assert!(!text.is_char_boundary(audit::MAX_LOGGED_TEXT_BYTES));
+    let rec = AuditRecord::new("cli", Some(&text), &text);
+    for cut in [&rec.sql, rec.request.as_ref().unwrap()] {
+        assert_eq!(cut.len(), 65_535, "one byte short of the cap, not past it");
+        assert!(cut.ends_with('é'));
+        assert!(std::str::from_utf8(cut.as_bytes()).is_ok());
+    }
+    assert!(rec.sql_truncated && rec.request_truncated);
+}
+
+#[test]
+fn the_truncation_flags_say_which_field_was_cut() {
+    let big = "x".repeat(70_000);
+    let only_sql = AuditRecord::new("cli", Some("short"), &big);
+    assert!(only_sql.sql_truncated && !only_sql.request_truncated);
+    let only_request = AuditRecord::new("cli", Some(&big), "SELECT 1");
+    assert!(!only_request.sql_truncated && only_request.request_truncated);
+}
+
+#[test]
+fn format_line_strips_bidi_and_other_format_characters() {
+    let evil = "SELECT '\u{202E}gnirts\u{202C}', '\u{2066}a\u{2069}', 'x\u{200B}y\u{200F}\u{061C}\u{FEFF}z\u{2028}w'";
+    let mut rec = AuditRecord::new("cli\u{202E}", None, evil);
+    rec.decision = "ran\u{2067}".into();
+    let out = audit::format_line(&serde_json::to_string(&rec).unwrap());
+    for c in out.chars() {
+        let n = c as u32;
+        assert!(
+            !(0x202A..=0x202E).contains(&n)
+                && !(0x2066..=0x2069).contains(&n)
+                && ![0x200B, 0x200E, 0x200F, 0x061C, 0xFEFF, 0x2028].contains(&n),
+            "{n:#x} survived in {out:?}"
+        );
+    }
+    assert!(out.contains("gnirts") && out.contains("x y"), "{out}");
 }

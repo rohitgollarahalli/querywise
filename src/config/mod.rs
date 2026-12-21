@@ -33,21 +33,13 @@ pub struct AppConfig {
 /// What `AppConfig::load_checked` found.
 pub struct LoadedConfig {
     pub config: AppConfig,
+    /// Set when the config directory could not be found at all (no file can
+    /// exist then, so defaults apply).
     pub warning: Option<String>,
-    /// Set when the file did not parse but its text asks for auditing: run no
-    /// queries, and show this message.
+    /// Set when a config file exists but cannot be read or parsed: run no
+    /// queries, and show this message. There is no guessing at what the file
+    /// meant; any file we cannot read might have turned auditing on.
     pub refuse_queries: Option<String>,
-}
-
-/// True if some line of the raw text looks like `audit = true` (the same
-/// as the pattern `^\s*audit\s*=\s*true`), whether or not the file parses.
-fn raw_text_sets_audit_true(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix("audit")
-            .and_then(|r| r.trim_start().strip_prefix('='))
-            .is_some_and(|r| r.trim_start().starts_with("true"))
-    })
 }
 
 /// Longest statement timeout: 24 days, which stays below Postgres's
@@ -65,18 +57,17 @@ impl AppConfig {
         }
     }
 
-    /// Load config.toml, falling back to defaults. If the file exists but
-    /// cannot be read or parsed, the second value says so, so the caller can
-    /// tell the user instead of silently ignoring their settings.
+    /// Load config.toml for callers that only want to warn (`audit tail`).
+    /// A broken file gives defaults and the refusal text as the warning.
     pub fn load_with_warning() -> (Self, Option<String>) {
         let loaded = Self::load_checked();
-        (loaded.config, loaded.warning)
+        (loaded.config, loaded.warning.or(loaded.refuse_queries))
     }
 
-    /// Like `load_with_warning`, and also says when queries must be refused:
-    /// the file exists, does not parse, and has a line that sets
-    /// `audit = true`. Falling back to defaults there would silently turn
-    /// auditing off.
+    /// Load config.toml. A file that does not exist means defaults. A file
+    /// that exists but cannot be read (permission, invalid UTF-8, any I/O
+    /// error) or parsed means queries must be refused: `refuse_queries` holds
+    /// the message, with the path and the reason (never the file's text).
     pub fn load_checked() -> LoadedConfig {
         let path = match Self::config_path() {
             Ok(path) => path,
@@ -88,42 +79,39 @@ impl AppConfig {
                 }
             }
         };
-        if !path.exists() {
-            return LoadedConfig {
-                config: Self::default(),
-                warning: None,
-                refuse_queries: None,
-            };
-        }
-        let (outcome, wants_audit) = match std::fs::read_to_string(&path) {
-            Ok(content) => (
-                Self::parse_for_warning(&content),
-                raw_text_sets_audit_true(&content),
-            ),
-            Err(e) => (Err(format!("read error: {}", e.kind())), false),
-        };
-        match outcome {
+        match Self::load_file(&path) {
             Ok(config) => LoadedConfig {
                 config,
                 warning: None,
                 refuse_queries: None,
             },
-            Err(why) => LoadedConfig {
+            Err(message) => LoadedConfig {
                 config: Self::default(),
-                warning: Some(format!(
-                    "Could not load {}, using defaults ({}).",
-                    path.display(),
-                    why
-                )),
-                refuse_queries: wants_audit.then(|| {
-                    format!(
-                        "{} has `audit = true` but could not be parsed ({}); queries are refused so nothing runs unaudited. Fix the file and restart.",
-                        path.display(),
-                        why
-                    )
-                }),
+                warning: None,
+                refuse_queries: Some(message),
             },
         }
+    }
+
+    /// Reads and parses one config file. `Ok(default)` only if the file does
+    /// not exist; every other failure is an `Err` with a message naming the
+    /// path and the reason.
+    pub fn load_file(path: &std::path::Path) -> Result<Self, String> {
+        let fail = |why: String| {
+            format!(
+                "Cannot use {}: {}. QueryWise runs no queries while its config cannot be read, because it might turn auditing on. Fix the file or move it away, then start again.",
+                path.display(),
+                why
+            )
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(fail(format!("read error: {}", e))),
+        };
+        let content = String::from_utf8(bytes)
+            .map_err(|_| fail("read error: the file is not valid UTF-8".to_string()))?;
+        Self::parse_for_warning(&content).map_err(fail)
     }
 
     /// Parse config text. The error only says where and what kind of failure
@@ -210,16 +198,36 @@ mod tests {
         assert!(!err.contains("SECRET"), "{}", err);
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("qw-cfg-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("config.toml")
+    }
+
     #[test]
-    fn raw_text_audit_true_is_spotted_even_in_broken_files() {
-        assert!(raw_text_sets_audit_true("audit = true\n"));
-        assert!(raw_text_sets_audit_true("x = [\n  audit=true"));
-        assert!(raw_text_sets_audit_true("   audit   =   true # note"));
-        assert!(!raw_text_sets_audit_true("audit = false"));
-        assert!(!raw_text_sets_audit_true("audit_log = \"true\""));
-        assert!(!raw_text_sets_audit_true("# audit = true"));
-        assert!(!raw_text_sets_audit_true("auditing = true"));
-        assert!(!raw_text_sets_audit_true("x = 1"));
+    fn load_file_treats_only_a_missing_file_as_defaults() {
+        let p = scratch("missing");
+        assert_eq!(AppConfig::load_file(&p).unwrap().max_rows, None);
+        std::fs::write(&p, "max_rows = 7\n").unwrap();
+        assert_eq!(AppConfig::load_file(&p).unwrap().max_rows, Some(7));
+        for bad in [
+            &b"audit = \"true\"\n"[..],
+            b"\"audit\" = true\nx = [",
+            b"\xff\xfe",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let e = AppConfig::load_file(&p).unwrap_err();
+            assert!(
+                e.contains(p.to_str().unwrap()) && e.contains("move it away"),
+                "{e}"
+            );
+        }
+        // A directory where the file should be is an I/O error, not defaults.
+        let d = scratch("isdir");
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(AppConfig::load_file(&d).is_err());
     }
 
     #[test]
