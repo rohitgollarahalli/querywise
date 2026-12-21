@@ -295,7 +295,7 @@ impl Gate {
                 };
                 Ok((r, n))
             }
-            Err(e) => Err(scrub_error(e, plan)),
+            Err(e) => Err(scrub_error(e, plan, &self.db.db_type)),
         }
     }
 
@@ -370,7 +370,7 @@ fn error_decision(e: &anyhow::Error) -> &'static str {
 /// "bob@x.com"`). When the query read a masked or unknown column, the text is
 /// replaced, keeping only the SQLSTATE if the driver gave one. Timeouts, busy
 /// pools, refusals and audit failures carry no values and pass through.
-fn scrub_error(e: anyhow::Error, plan: &Plan) -> anyhow::Error {
+fn scrub_error(e: anyhow::Error, plan: &Plan, db_type: &str) -> anyhow::Error {
     if !plan.touched()
         || e.downcast_ref::<QueryError>().is_some()
         || e.downcast_ref::<PolicyError>().is_some()
@@ -378,8 +378,10 @@ fn scrub_error(e: anyhow::Error, plan: &Plan) -> anyhow::Error {
     {
         return e;
     }
+    // SQLite's codes are not SQLSTATEs, so only Postgres and MySQL give one.
     let code = e
         .downcast_ref::<sqlx::Error>()
+        .filter(|_| db_type != "sqlite")
         .and_then(|s| s.as_database_error())
         .and_then(|d| d.code().map(|c| c.to_string()));
     match code {

@@ -30,6 +30,8 @@ $ querywise -f mydb.sqlite
 - [Quick start](#quick-start)
 - [Usage](#usage)
 - [Configuration](#configuration)
+- [Masking sensitive columns](#masking-sensitive-columns)
+- [Audit log](#audit-log)
 - [How it works](#how-it-works)
 - [Contributing](#contributing)
 
@@ -60,7 +62,7 @@ Honest limits:
 - The list of blocked functions is best-effort. **Use a read-only database role as the real permission boundary**; safe mode is a second layer, not a replacement.
 - Read-only doesn't mean cheap. A read can still be expensive (huge result sets, `randomblob`, wide `generate_series` ranges). The row cap and timeout bound what QueryWise waits for; the database may keep working (details under [Configuration](#configuration)).
 
-What the AI provider sees: table and column definitions with an approximate row count per table, your questions, the SQL (generated, or typed by you for `:explain` or a fix), and the database's error message when a query is being fixed. Result rows are never sent, though an error message can quote a value (for example a duplicate key).
+What the AI provider sees: table and column definitions with an approximate row count per table, your questions, the SQL (generated, or typed by you for `:explain` or a fix), and the database's error message when a query is being fixed. Result rows are never sent. An error message can quote a value (for example a duplicate key); when the query reads a column you have masked, QueryWise replaces the message with one that has no detail (see [Masking sensitive columns](#masking-sensitive-columns)).
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
@@ -120,6 +122,7 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 | `F1`–`F4` | Jump to a panel |
 | `Ctrl+B` | List bookmarks |
 | `Ctrl+S` | Toggle safe mode |
+| `Ctrl+U` | Show or hide masked values on screen (only with `[[mask]]` rules) |
 | `Ctrl+E` | In Results: export to `~/querywise_export_<timestamp>.csv` |
 | `Ctrl+L` | In chat: clear the chat and its context |
 | `Ctrl+Q` / `Ctrl+C` | Quit |
@@ -174,6 +177,12 @@ anthropic_api_key = "sk-ant-..."
 # max_cell_bytes = 65536         # most bytes of text one cell keeps; longer text is cut on a character boundary and ends in "… [truncated, N bytes in all]" (the marker is added on top of the cap). Missing or 0 = 65536 (64 KiB)
 # max_result_bytes = 16777216    # most bytes of text one result keeps; later rows are dropped and the result says so; column names and markers are not counted. Missing or 0 = 16777216 (16 MiB)
 
+# Masked columns (see "Masking sensitive columns" below)
+# [[mask]]
+# table = "users"
+# columns = ["email", "phone"]
+# mode = "redact"                # or "hash", or "partial" with keep = 4
+
 # Audit log (see "Audit log" below)
 # audit = false                  # true logs every query (started + result lines) and refusal. Default false in the TUI and -e
 # audit_log = "/path/audit.jsonl" # where it goes. Missing or empty = <data dir>/querywise/audit.jsonl. A relative path is resolved against the directory you start QueryWise from, so use an absolute path
@@ -182,6 +191,43 @@ anthropic_api_key = "sk-ant-..."
 The row cap streams rows and cuts the result client-side at the limit, so a huge result never fills memory; the byte caps do the same for wide cells and wide results (the first row is always kept, but its cells are cut once it reaches the result cap; binary values show as `<binary>`, never their bytes; neither key has an upper bound, so a very large value effectively turns that cap off; CSV export writes the shortened cells and its status line says so); the database may still produce the rest. The timeout makes QueryWise stop waiting; it does not cancel the query on the database, which may still finish it (so a write may still be applied). In safe mode PostgreSQL also gets `SET LOCAL statement_timeout`, so the server stops the query too. After a timeout or a cut-short result on PostgreSQL/MySQL, the connection is closed rather than reused. MySQL relies on the client-side timeout only (`max_execution_time` covers SELECT only and is session-wide).
 
 Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
+
+## Masking sensitive columns
+
+Mark columns whose values must not leave the process, and QueryWise replaces them in every result: in the TUI, in `-e` and in CSV export. Add one `[[mask]]` table per rule to config.toml:
+
+```toml
+[[mask]]
+schema  = "public"             # optional; glob
+table   = "users"              # required; glob
+columns = ["email", "phone*"]  # required, not empty; globs
+mode    = "redact"             # redact (default) | hash | partial
+# keep  = 4                    # partial only: trailing characters kept, 1 to 8
+
+mask_filters           = "refuse"   # refuse (default) | allow, see below
+mask_trusted_relations = ["reporting.daily"]  # views or tables you know are clean
+mask_trusted_functions = ["my_round"]         # functions that only transform their arguments
+```
+
+Globs know `*` and `?` and ignore case. Modes: `redact` shows `***`. `hash` shows `h:` and 12 hex characters of a keyed hash, so equal values still match across queries and sessions (the key is in `<data dir>/querywise/mask.key`; keep it, because a new key changes every hash). `partial` shows `***` and the last `keep` characters, and only when the value has at least `2 * keep` characters. `hash` and `partial` apply only when the result column is a plain copy of the masked column; anything computed (`lower(email)`, a cast, `substr`) is always `***`. NULL in a masked column also shows `***`.
+
+How it works:
+
+- QueryWise parses the query and works out which output columns can show a masked value, through aliases, `*`, joins, subqueries, CTEs, `UNION`, whole-row references (`SELECT u FROM users u`, `to_jsonb(u)`) and functions. `count(*)` and `count(col)` stay readable.
+- **When it cannot tell, it masks.** That covers a table or view that is not in the loaded schema, a function that is not known to be a plain transformation (it might read a masked column that the SQL never names), a name it cannot resolve, SQL that does not parse, several statements, more than 64 KiB of SQL, and a result whose columns do not match what the schema said (a table changed after connect). In the last three cases the whole result is masked. Views are treated as unknown; list one in `mask_trusted_relations` if it holds nothing sensitive, and its columns are still masked by name.
+- **Filtering on a masked column is refused.** `SELECT id FROM users WHERE email LIKE 'a%'` returns no email, but the rows that come back answer a yes/no question about it, and repeated questions spell the value out. The same goes for `ORDER BY`, `HAVING`, `LIMIT (subquery)`, `count(CASE ...)`, `INTERSECT`/`EXCEPT` and comparisons with a literal. A masked column may be an output, be counted, be grouped on as it is, and be compared with another plain column in a join. Set `mask_filters = "allow"` to turn the refusal off; results stay masked.
+- **Database errors are scrubbed.** Postgres and MySQL can quote a value in an error (an invalid cast of a masked column, for example). If the query reads a masked column, the error text is replaced by `database error (detail hidden: the query reads masked columns)`, plus the SQLSTATE when the driver gives one. That text is what the chat pane, the AI auto-fix and the audit log get.
+- The schema sent to the AI keeps names and types, marks masked columns with `-- masked` and never has values.
+- The audit log records how many columns were masked (`masked_columns`), never which values.
+- **In the TUI you can look.** `Ctrl+U` shows real values on your own screen (status bar: `MASK OFF`); it is logged when auditing is on, and masks stay on if the log cannot be written. Error text stays hidden even then. `-e` has no such switch.
+- A mistake in any mask key (`[[masks]]`, an unknown field, a bad `mode`, empty `columns`, `keep` outside 1 to 8 or without `partial`) stops all queries with a message that names the problem. It never falls back to "no masking".
+
+Honest limits:
+
+- Grouping and joining on a masked column still show how values are distributed and which rows share a value. `hash` on a column with few different values is guessable. Timing is not covered. Anything you list under `mask_trusted_*` is trusted.
+- This is not a database permission. A read-only role without access to the column is the real boundary; masking is for what reaches an AI or a screen.
+- Masking needs the schema to know what a name means, so a table that QueryWise could not read in full is masked by default. Following a view's definition is not done yet.
+- Tested against SQLite. The Postgres and MySQL behaviour (header names, error texts, `ANSI_QUOTES`) follows the analysis rules but has not been run against live servers in this change.
 
 ## Audit log
 
@@ -196,7 +242,7 @@ Turn on `audit = true` in config.toml and QueryWise appends JSON lines for every
 - A query that times out leaves a `started` line followed by a `timeout` line with the same `id`. `timeout` means QueryWise stopped waiting after the statement timeout. **The statement may still have run, or may still be running, on the server**, so a write that timed out may have been applied. Do not read `timeout` as "nothing happened".
 - The schema read at startup (table and column lists) writes one line: `who` is `schema`, `decision` is `ran` or `error`, `row_count` is the number of tables found. The catalog statements behind it are not logged one by one.
 - **The `sql` and `request` fields hold the text as written, including any literal values in it** (for example `WHERE email = 'a@b.com'` or an `INSERT ... VALUES (...)`), and a database error in `reason` can quote a value too. Treat the file as sensitive, like the data itself. Each of `sql` and `request` is cut at 64 KiB (on a character boundary); `sql_truncated` is `true` when the SQL was cut and `request_truncated` is `true` when the request was cut.
-- There is no field for result values; rows are never written.
+- There is no field for result values; rows are never written. `masked_columns` counts how many result columns masking replaced (it is left out when none were).
 - The file is append-only from QueryWise's side. It is created with mode 0600 (Unix) in a directory created with 0700. QueryWise refuses to open a log that is a symbolic link, and if an existing file is looser than 0600 it tightens it to 0600, or refuses if it cannot. Only the file itself is checked: if a parent directory in the path is a symbolic link it is followed, and a hard link to another file is not detected (known limits; put the log in a directory only you can write). Nothing stops a user with write access from editing the file; it records what QueryWise did, it is not tamper-proof.
 - **Fails closed.** If auditing is on and the log cannot be opened, or the `started` line cannot be written, the query is not run and you get an error, in the TUI and in `-e`. A refusal that cannot be recorded is still a refusal, and the error says the log is unavailable and names the file. If the result line cannot be written after a query ran, the result is withheld; the `started` line stays in the file as evidence that the query was sent. For a write, that means a `started` line with no result line: assume it may have been applied.
 - **A config file that cannot be used stops all queries.** If config.toml exists but cannot be read (permission denied, not valid UTF-8, any I/O error) or cannot be parsed (a syntax error, or a wrong type such as `audit = "true"`), QueryWise runs no queries, because it cannot know whether the file turned auditing on. `-e` exits with an error that names the file and the reason; the TUI locks and shows the same message. QueryWise does not guess from the text of a broken file. Fix the file or move it away and start again. A config file that does not exist means the defaults.
