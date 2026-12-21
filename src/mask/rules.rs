@@ -170,6 +170,26 @@ impl MaskConfig {
         out
     }
 
+    /// The mode for a column of a relation the user marked trusted: the
+    /// rules that name the relation, and every rule that names a column like
+    /// this one in any table. A trusted view is trusted not to compute
+    /// anything sensitive; a column it passes through under its own name is
+    /// still that column.
+    pub fn mode_for_trusted(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        column: &str,
+    ) -> Option<MaskMode> {
+        match (
+            self.mode_for(schema, table, column),
+            self.mode_for_name(column),
+        ) {
+            (Some(a), Some(b)) => combine(Some(a), b),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// The mode for a column of that name in any table (used where the table
     /// is not known).
     pub fn mode_for_name(&self, column: &str) -> Option<MaskMode> {

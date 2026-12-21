@@ -945,3 +945,68 @@ async fn a_name_that_can_be_read_two_ways_takes_both_readings() {
         assert_eq!(r.rows[0][0], want, "{sql}: {r:?}");
     }
 }
+
+/// Code review of #93. NULL reaches the mask as the text "NULL": in `hash`
+/// mode every NULL would share one value, so which rows are NULL would show.
+#[tokio::test]
+async fn null_in_a_hashed_or_partial_column_is_redacted_like_any_other_mode() {
+    let d = Dir::new("null");
+    let rules = "[[mask]]\ntable = \"users\"\ncolumns = [\"ssn\"]\nmode = \"hash\"\n\
+                 [[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nmode = \"partial\"\nkeep = 2\n";
+    let g = gate(&d, rules, false).await;
+    g.set_read_only(false);
+    g.query(
+        "INSERT INTO users (name, email, ssn) VALUES ('Nil', NULL, NULL), ('Str', 'NULL', 'NULL')",
+        "setup",
+    )
+    .await
+    .unwrap();
+    g.set_read_only(true);
+    g.schema().await.unwrap();
+    let r = g
+        .query("SELECT name, email, ssn FROM users ORDER BY id", "t")
+        .await
+        .unwrap();
+    assert!(r.rows[0][2].starts_with("h:"), "{r:?}");
+    assert!(
+        r.rows[0][1].starts_with("***") && r.rows[0][1].len() == 5,
+        "{r:?}"
+    );
+    for row in &r.rows[2..] {
+        assert_eq!(row[1], "***", "{r:?}");
+        assert_eq!(row[2], "***", "{r:?}");
+    }
+}
+
+/// SQLite's statistics tables hold samples of indexed values (`sqlite_stat4`)
+/// and are not in the schema QueryWise reads: unknown, so masked.
+#[tokio::test]
+async fn sqlite_statistics_tables_are_masked() {
+    let d = Dir::new("stat");
+    let g = gate(&d, RULES, false).await;
+    g.set_read_only(false);
+    g.query("CREATE INDEX users_email ON users (email)", "setup")
+        .await
+        .unwrap();
+    g.query("ANALYZE", "setup").await.unwrap();
+    g.set_read_only(true);
+    g.schema().await.unwrap();
+    let mut ran = 0;
+    for sql in [
+        "SELECT * FROM sqlite_stat1",
+        "SELECT * FROM sqlite_stat4",
+        "SELECT tbl, idx, stat FROM sqlite_stat1",
+        "SELECT sample FROM sqlite_stat4",
+    ] {
+        // The table exists only if SQLite was built with it.
+        if let Ok(r) = g.query(sql, "t").await {
+            ran += 1;
+            assert!(
+                r.rows.iter().all(|row| row.iter().all(|c| c == "***")),
+                "{sql}: {r:?}"
+            );
+            assert!(!flat(&r).contains("bob"), "{sql}: {r:?}");
+        }
+    }
+    assert!(ran >= 2, "sqlite_stat1 should exist after ANALYZE");
+}

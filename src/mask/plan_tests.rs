@@ -555,8 +555,44 @@ fn plan_shadowing_aliases_do_not_hide_the_column() {
 
 #[test]
 fn plan_explain_and_show_are_clear() {
-    assert_eq!(run("EXPLAIN SELECT email FROM users", &["QUERY PLAN"]), "-");
     assert!(refused("EXPLAIN SELECT id FROM users WHERE email = 'x'"));
+    // A plan of a query that reads nothing masked is clear.
+    assert_eq!(
+        run("EXPLAIN SELECT id, name FROM users", &["QUERY PLAN"]),
+        "-"
+    );
+    assert!(!refused("EXPLAIN SELECT id, name FROM users"));
+    // PostgreSQL (ANALYZE, VERBOSE) and MySQL (FORMAT=JSON, constant tables)
+    // can print values in a plan: one that reads a masked or unknown column
+    // is refused, and masked whole where filters are allowed.
+    for sql in [
+        "EXPLAIN SELECT email FROM users",
+        "EXPLAIN ANALYZE SELECT * FROM users",
+        "EXPLAIN SELECT id FROM mystery",
+    ] {
+        assert!(refused(sql), "{sql}");
+        let cfg = config("mask_filters = 'allow'");
+        let (s, p, _) = go("postgresql", &cfg, sql, &["QUERY PLAN"]);
+        assert_eq!(s, "R", "{sql}");
+        assert!(p.refusal().is_none());
+    }
+    let (s, p, _) = go(
+        "mysql",
+        &config(""),
+        "EXPLAIN SELECT email FROM users",
+        &["a"],
+    );
+    assert_eq!(s, "R");
+    assert!(p.refusal().is_some());
+    // SQLite prints its program, which holds the query's own text only.
+    let (s, p, _) = go(
+        "sqlite",
+        &config(""),
+        "EXPLAIN SELECT email FROM users",
+        &["a"],
+    );
+    assert_eq!(s, "-");
+    assert!(p.refusal().is_none());
 }
 
 #[test]
@@ -1233,4 +1269,203 @@ fn plan_a_column_of_only_some_candidate_tables_is_one_reading() {
     assert_eq!(go("SELECT id FROM orgs", &["id"]), "-");
     assert_eq!(go("SELECT title FROM public.orgs", &["title"]), "-");
     assert_eq!(go("SELECT note FROM orgs", &["note"]), "-");
+}
+
+/// Code review of #93, finding 2: a view in `mask_trusted_relations` is still
+/// masked by column name, also when the schema lists it.
+#[test]
+fn plan_trusted_catalog_view_is_masked_by_column_name() {
+    let mut cat = catalog("postgresql");
+    cat.tables.push(table(
+        Some("public"),
+        "report",
+        TableKind::View,
+        &["id", "email", "ssn", "total"],
+    ));
+    let cfg = config("mask_trusted_relations = ['report']");
+    let p = plan(
+        "SELECT id, email, ssn, total FROM report",
+        DbKind::Postgres,
+        Some(&cat),
+        &cfg,
+    );
+    let mut r = result(&["id", "email", "ssn", "total"]);
+    apply(&p, &cfg, Some(&key()), &mut r);
+    assert!(r.rows[0][0].starts_with("secret"), "{:?}", r.rows[0]);
+    assert_eq!(r.rows[0][1], "***");
+    assert!(r.rows[0][2].starts_with("h:"), "{:?}", r.rows[0]);
+    assert!(r.rows[0][3].starts_with("secret"), "{:?}", r.rows[0]);
+    let p = plan("SELECT * FROM report", DbKind::Postgres, Some(&cat), &cfg);
+    let mut r = result(&["id", "email", "ssn", "total"]);
+    apply(&p, &cfg, Some(&key()), &mut r);
+    assert_eq!(r.rows[0][1], "***");
+    assert!(plan(
+        "SELECT id FROM report WHERE email = 'x'",
+        DbKind::Postgres,
+        Some(&cat),
+        &cfg
+    )
+    .refusal()
+    .is_some());
+}
+
+/// Finding 3: only relations that hold names and types count as metadata.
+#[test]
+fn plan_only_real_metadata_relations_are_clean() {
+    for (db, sql, want) in [
+        (
+            "mysql",
+            "SELECT table_name AS x FROM information_schema.tables",
+            "-",
+        ),
+        (
+            "mysql",
+            "SELECT column_name AS x FROM INFORMATION_SCHEMA.COLUMNS",
+            "-",
+        ),
+        (
+            "postgresql",
+            "SELECT table_name AS x FROM information_schema.views",
+            "-",
+        ),
+        // Histograms hold values; the process list holds other sessions' SQL.
+        (
+            "mysql",
+            "SELECT histogram AS x FROM information_schema.column_statistics",
+            "R",
+        ),
+        (
+            "mysql",
+            "SELECT info AS x FROM information_schema.processlist",
+            "R",
+        ),
+        (
+            "mysql",
+            "SELECT trace AS x FROM information_schema.optimizer_trace",
+            "R",
+        ),
+        (
+            "postgresql",
+            "SELECT most_common_vals AS x FROM pg_stats",
+            "R",
+        ),
+        (
+            "postgresql",
+            "SELECT most_common_vals AS x FROM pg_catalog.pg_stats",
+            "R",
+        ),
+        (
+            "postgresql",
+            "SELECT stavalues1 AS x FROM pg_catalog.pg_statistic",
+            "R",
+        ),
+        ("postgresql", "SELECT query AS x FROM pg_stat_activity", "R"),
+        ("sqlite", "SELECT sample AS x FROM sqlite_stat4", "R"),
+        ("sqlite", "SELECT stat AS x FROM sqlite_stat1", "R"),
+        ("sqlite", "SELECT name AS x FROM sqlite_master", "-"),
+    ] {
+        assert_eq!(run_db(db, sql, &["x"]), want, "{db}: {sql}");
+    }
+}
+
+/// Finding 4: a schema-qualified function is the built-in only in the
+/// built-in schema. Finding 7: pure means a built-in of this database.
+#[test]
+fn plan_functions_are_pure_only_as_built_ins_of_this_database() {
+    for (db, sql, want) in [
+        (
+            "postgresql",
+            "SELECT lower(title), pg_catalog.lower(title) FROM orgs",
+            "--",
+        ),
+        (
+            "postgresql",
+            "SELECT public.lower(title), myschema.md5(title) FROM orgs",
+            "RR",
+        ),
+        (
+            "postgresql",
+            "SELECT a.b.lower(title), pg_catalog.get_email(id) FROM orgs",
+            "RR",
+        ),
+        (
+            "mysql",
+            "SELECT lower(title), mydb.lower(title) FROM orgs",
+            "-R",
+        ),
+        (
+            "sqlite",
+            "SELECT lower(title), main.lower(title) FROM orgs",
+            "-R",
+        ),
+        // A count() from another schema is a function like any other.
+        (
+            "postgresql",
+            "SELECT count(id), public.count(id) FROM orgs",
+            "-R",
+        ),
+        // Not a built-in anywhere.
+        ("postgresql", "SELECT abs_val(id) FROM orgs", "R"),
+        ("sqlite", "SELECT abs_val(id) FROM orgs", "R"),
+        // Built-ins of one database are unknown in another.
+        (
+            "postgresql",
+            "SELECT initcap(title), split_part(title, ' ', 1) FROM orgs",
+            "--",
+        ),
+        (
+            "sqlite",
+            "SELECT initcap(title), split_part(title, ' ', 1) FROM orgs",
+            "RR",
+        ),
+        (
+            "mysql",
+            "SELECT initcap(title), ifnull(title, ''), lcase(title) FROM orgs",
+            "R--",
+        ),
+        (
+            "postgresql",
+            "SELECT ifnull(title, ''), lcase(title), group_concat(title) FROM orgs",
+            "RRR",
+        ),
+        (
+            "sqlite",
+            "SELECT ifnull(title, ''), group_concat(title), json_extract(title, '$') FROM orgs",
+            "---",
+        ),
+        (
+            "postgresql",
+            "SELECT json_extract(title, '$'), unixepoch(), date_format(title, 'x') FROM orgs",
+            "RRR",
+        ),
+        (
+            "mysql",
+            "SELECT date_format(title, 'x'), md5(title), sha256(title) FROM orgs",
+            "--R",
+        ),
+    ] {
+        let h: Vec<&str> = want.chars().map(|_| "c").collect();
+        assert_eq!(run_db(db, sql, &h), want, "{db}: {sql}");
+    }
+    // A qualified name can be trusted by its full name only.
+    let cfg = config("mask_trusted_functions = ['util.clean', 'plain']");
+    for (sql, want) in [
+        (
+            "SELECT util.clean(title), UTIL.Clean(title) FROM orgs",
+            "--",
+        ),
+        ("SELECT clean(title), other.clean(title) FROM orgs", "RR"),
+        ("SELECT plain(title), other.plain(title) FROM orgs", "-R"),
+    ] {
+        assert_eq!(go("postgresql", &cfg, sql, &["a", "b"]).0, want, "{sql}");
+    }
+    // A table function from another schema is unknown too.
+    assert_eq!(
+        run("SELECT g FROM public.generate_series(1, 3) g", &["g"]),
+        "R"
+    );
+    assert_eq!(
+        run("SELECT g FROM pg_catalog.generate_series(1, 3) g", &["g"]),
+        "-"
+    );
 }

@@ -90,6 +90,13 @@ pub fn mask_cell(mode: MaskMode, key: Option<&MaskKey>, value: &str) -> String {
     // A cell cut by the size cap is not the real value: a hash of it would
     // not match the same value elsewhere, and its tail is the marker.
     let cut = value.ends_with(" bytes in all]") && value.contains("… [truncated, ");
+    // SQL NULL arrives as the text "NULL" (the driver layer has no separate
+    // null). Hashed, every NULL would share one value, and `partial` would
+    // show its tail: both say which rows are NULL. The string 'NULL' cannot
+    // be told apart from it here, so both are redacted outright.
+    if value == "NULL" {
+        return REDACTED.to_string();
+    }
     match mode {
         MaskMode::Hash if !cut => match key {
             Some(k) => k.hash(value),
@@ -246,6 +253,22 @@ mod tests {
             mask_cell(MaskMode::Partial(2), None, "日本語です"),
             "***です"
         );
+    }
+
+    #[test]
+    fn apply_null_is_redacted_in_every_mode() {
+        // SQL NULL reaches us as the text "NULL". A hash would give every
+        // NULL the same value and `partial` would show its tail, so which
+        // rows are NULL would show; the string 'NULL' cannot be told apart
+        // and is redacted with it.
+        let k = key(1);
+        assert_eq!(mask_cell(MaskMode::Hash, Some(&k), "NULL"), "***");
+        assert_eq!(mask_cell(MaskMode::Partial(1), None, "NULL"), "***");
+        assert_eq!(mask_cell(MaskMode::Partial(2), None, "NULL"), "***");
+        assert_eq!(mask_cell(MaskMode::Redact, None, "NULL"), "***");
+        // Other values are as before.
+        assert!(mask_cell(MaskMode::Hash, Some(&k), "null").starts_with("h:"));
+        assert_eq!(mask_cell(MaskMode::Partial(2), None, "NULLS"), "***LS");
     }
 
     #[test]

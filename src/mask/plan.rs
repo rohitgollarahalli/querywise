@@ -66,6 +66,36 @@ const MAX_CTE_ROUNDS: usize = 8;
 /// Most (sub)queries one statement may make us analyse. Recursive CTEs are
 /// analysed several times and nest, so depth alone does not bound the work.
 const MAX_QUERIES: usize = 20_000;
+/// The `information_schema` relations that hold names, types and privileges
+/// only. Others of that schema hold data: MySQL's `column_statistics` has
+/// histograms of the values, `processlist` and `optimizer_trace` the SQL of
+/// other sessions, `routines` and `triggers` source text. Those, and every
+/// relation of `pg_catalog` (`pg_stats.most_common_vals`), are unknown like
+/// any relation outside the loaded schema.
+const INFORMATION_SCHEMA_METADATA: &[&str] = &[
+    "tables",
+    "columns",
+    "views",
+    "schemata",
+    "table_constraints",
+    "key_column_usage",
+    "referential_constraints",
+    "check_constraints",
+    "constraint_column_usage",
+    "constraint_table_usage",
+    "statistics",
+    "sequences",
+    "character_sets",
+    "collations",
+    "collation_character_set_applicability",
+    "engines",
+    "table_privileges",
+    "column_privileges",
+    "schema_privileges",
+    "user_privileges",
+    "enabled_roles",
+    "applicable_roles",
+];
 const UNMODELLED: &str =
     "it uses syntax the masking analysis does not follow, or is nested too deep";
 
@@ -235,7 +265,21 @@ fn analyse(
                     if an.query(q).is_err() {
                         return Some(Plan::blind(cfg, UNMODELLED));
                     }
-                    PlanMode::Clear
+                    if an.touched && kind != DbKind::Sqlite {
+                        // PostgreSQL (ANALYZE, VERBOSE) and MySQL
+                        // (FORMAT=JSON or TREE, rows of constant tables) can
+                        // print values in a plan. SQLite prints its program,
+                        // which holds the text of the query only.
+                        an.flag_what(
+                            "blocked: EXPLAIN of a query that reads a masked column (or one \
+                             QueryWise cannot trace) is refused, because this database can \
+                             print values in a plan. Set mask_filters = \"allow\" in \
+                             config.toml to get the plan with every column masked",
+                        );
+                        PlanMode::All
+                    } else {
+                        PlanMode::Clear
+                    }
                 }
                 _ => return None,
             }
@@ -579,6 +623,39 @@ impl<'a> Analyzer<'a> {
             self.touched = true;
         }
         t
+    }
+
+    /// A finding with its own text.
+    fn flag_what(&mut self, message: &str) {
+        self.touched = true;
+        if self.finding.is_none() {
+            self.finding = Some(message.to_string());
+        }
+    }
+
+    /// How a call names its function: the name to look up (lower case where
+    /// the database ignores case), the full dotted name in lower case for
+    /// `mask_trusted_functions`, and whether the name can be a built-in at
+    /// all. A schema-qualified name is the built-in only in the database's
+    /// own schema (`pg_catalog`); `public.lower` or `myschema.md5` is
+    /// somebody's function, whatever it is called.
+    fn function_name(&self, name: &ObjectName) -> (String, String, bool) {
+        let parts = name_parts(name);
+        let full = parts.join(".").to_ascii_lowercase();
+        let last = parts.last().cloned().unwrap_or_default();
+        // PostgreSQL folds unquoted names itself (`ident`); a quoted "Lower"
+        // is not `lower` there. The others ignore the case of function names.
+        let last = if self.kind == DbKind::Postgres {
+            last
+        } else {
+            last.to_ascii_lowercase()
+        };
+        let built_in_scope = match parts.len() {
+            1 => true,
+            2 => self.kind == DbKind::Postgres && parts[0] == "pg_catalog",
+            _ => false,
+        };
+        (last, full, built_in_scope)
     }
 
     fn flag(&mut self, what: &str) {
@@ -1730,12 +1807,15 @@ impl<'a> Analyzer<'a> {
 
     /// A table function: what it returns is clean if the function is known
     /// and, as `table_function_args` checks later, its arguments are.
-    fn function_factor(&mut self, last: &str, alias: &Option<TableAlias>) -> R<usize> {
-        let unknown = !crate::policy::is_allowed_table_function(last)
-            && !self
-                .cfg
-                .trusted_functions
-                .contains(&last.to_ascii_lowercase());
+    fn function_factor(
+        &mut self,
+        name: &ObjectName,
+        last: &str,
+        alias: &Option<TableAlias>,
+    ) -> R<usize> {
+        let (_, full, built_in_scope) = self.function_name(name);
+        let unknown = !(built_in_scope && crate::policy::is_allowed_table_function(last))
+            && !self.cfg.trusted_functions.contains(&full);
         self.touched |= unknown;
         self.push_rel(Relation {
             name: Self::alias_name(alias, last),
@@ -1767,7 +1847,7 @@ impl<'a> Analyzer<'a> {
                 let parts = name_parts(name);
                 let last = parts.last().cloned().ok_or(Fail)?;
                 if let Some(a) = args {
-                    let idx = self.function_factor(&last, alias)?;
+                    let idx = self.function_factor(name, &last, alias)?;
                     later.push(Deferred::Args(&a.args, idx));
                     return Ok(());
                 }
@@ -1815,7 +1895,7 @@ impl<'a> Analyzer<'a> {
             } => {
                 let parts = name_parts(name);
                 let last = parts.last().cloned().ok_or(Fail)?;
-                let idx = self.function_factor(&last, alias)?;
+                let idx = self.function_factor(name, &last, alias)?;
                 later.push(Deferred::Args(args, idx));
                 Ok(())
             }
@@ -1909,14 +1989,22 @@ impl<'a> Analyzer<'a> {
         if maybe_cte {
             return Ok(unknown_rel(self, lt));
         }
-        let is_meta = schema
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("information_schema"))
-            || (self.kind == DbKind::Sqlite
-                && matches!(
-                    lt.to_ascii_lowercase().as_str(),
-                    "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
-                ));
+        let is_meta = match &schema {
+            Some(s) if s.eq_ignore_ascii_case("information_schema") => {
+                INFORMATION_SCHEMA_METADATA.contains(&lt.to_ascii_lowercase().as_str())
+            }
+            Some(s) if !(self.kind == DbKind::Sqlite && s.eq_ignore_ascii_case("main")) => false,
+            _ => {
+                self.kind == DbKind::Sqlite
+                    && matches!(
+                        lt.to_ascii_lowercase().as_str(),
+                        "sqlite_master"
+                            | "sqlite_schema"
+                            | "sqlite_temp_master"
+                            | "sqlite_temp_schema"
+                    )
+            }
+        };
         let Some(cat) = self.catalog else {
             // Before the schema is read nothing is known. Metadata tables
             // hold no row data of the user's tables.
@@ -1970,14 +2058,22 @@ impl<'a> Analyzer<'a> {
             if t.columns.is_empty() {
                 return Ok(unknown_rel(self, lt));
             }
+            let view = t.kind == TableKind::View;
             for c in &t.columns {
-                let mode = self.cfg.mode_for(t.schema.as_deref(), &t.name, &c.name);
+                let mode = if view {
+                    // Only a trusted view gets here: masked by column name.
+                    self.cfg
+                        .mode_for_trusted(t.schema.as_deref(), &t.name, &c.name)
+                } else {
+                    self.cfg.mode_for(t.schema.as_deref(), &t.name, &c.name)
+                };
                 let taint = Taint {
                     masked: mode.is_some(),
                     unknown: false,
                     direct: mode,
-                    base: true,
-                    src,
+                    // A view column is whatever the view computes: no join key.
+                    base: !view,
+                    src: if view { 0 } else { src },
                 };
                 match cols.iter_mut().find(|(x, _)| x.name == c.name) {
                     Some((x, n)) => {
@@ -2231,17 +2327,13 @@ impl Walker<'_, '_> {
     }
 
     fn function(&mut self, f: &sqlparser::ast::Function) -> bool {
-        let name = f
-            .name
-            .0
-            .last()
-            .map(part_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if name == "count" {
+        let (name, full, built_in_scope) = self.an.function_name(&f.name);
+        if built_in_scope && name == "count" {
             return self.count(f);
         }
-        if !is_pure(&name) && !self.an.cfg.trusted_functions.contains(&name) {
+        if !(built_in_scope && is_pure(self.an.kind, &name))
+            && !self.an.cfg.trusted_functions.contains(&full)
+        {
             self.functions = Taint::unknown();
             self.an.touched = true;
         }
