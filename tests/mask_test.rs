@@ -340,3 +340,89 @@ async fn hash_key_is_kept_between_gates() {
     assert!(a.starts_with("h:"));
     assert_eq!(a, b);
 }
+
+/// Real SQLite, `mask_filters = "allow"` so nothing is refused for filtering:
+/// every one of these must come back without the canary. A leak here means
+/// the analysis called a column clear that the database filled with a value.
+#[tokio::test]
+async fn bypass_attempts_on_sqlite_never_show_the_canary() {
+    let d = Dir::new("bypass");
+    let g = gate(&d, &format!("mask_filters = \"allow\"\n{RULES}"), true).await;
+    g.schema().await.unwrap();
+    let queries = [
+        "SELECT email FROM users",
+        "SELECT email AS e FROM users",
+        "SELECT u.email FROM users u",
+        "SELECT * FROM users",
+        "SELECT users.* FROM users",
+        "SELECT lower(email) FROM users",
+        "SELECT email || '' FROM users",
+        "SELECT substr(email, 1, 3), substr(email, 4) FROM users",
+        "SELECT CASE WHEN 1 THEN email END FROM users",
+        "SELECT (SELECT email FROM users WHERE id = 1)",
+        "SELECT max(email), min(email), group_concat(email) FROM users",
+        "SELECT json_object('e', email) FROM users",
+        "SELECT json_group_array(email) FROM users",
+        "SELECT * FROM (SELECT * FROM users)",
+        "SELECT * FROM (SELECT email AS q FROM users) AS s",
+        "WITH c AS (SELECT * FROM users) SELECT * FROM c",
+        "WITH c(a, b, c2, d) AS (SELECT * FROM users) SELECT * FROM c",
+        "WITH c(a, b, c2, d) AS (SELECT * FROM users) SELECT c2 FROM c",
+        "WITH RECURSIVE r(n, v) AS (SELECT 1, 'a' UNION ALL SELECT n + 1, (SELECT email FROM users WHERE id = 1) FROM r WHERE n < 2) SELECT * FROM r",
+        "SELECT email FROM users UNION SELECT 1",
+        "SELECT 1 UNION SELECT email FROM users",
+        "SELECT 'x' AS email, email AS id FROM users",
+        "SELECT \"email\" FROM users",
+        "SELECT [email] FROM users",
+        "SELECT `email` FROM users",
+        "SELECT EMAIL FROM USERS",
+        "SELECT main.users.email FROM main.users",
+        "SELECT u.* FROM users u JOIN users v ON u.id = v.id",
+        "SELECT * FROM users JOIN users v USING (id)",
+        "SELECT * FROM users NATURAL JOIN users v",
+        "SELECT * FROM users, users v",
+        "SELECT x.* FROM users, (SELECT email AS x FROM users) x",
+        "SELECT coalesce(email, 'n'), nullif(email, 'x'), iif(1, email, 0) FROM users",
+        "SELECT email FROM users ORDER BY email",
+        "SELECT hex(email), typeof(email), printf('%s', email), replace(email, '@', '!') FROM users",
+        "SELECT rowid, * FROM users",
+        "SELECT * FROM users WHERE id IN (SELECT id FROM users)",
+        "SELECT (users.email) FROM users",
+        "SELECT first_value(email) OVER (ORDER BY id) FROM users",
+        "SELECT row_number() OVER (ORDER BY email), email FROM users",
+        "SELECT * FROM users u1 CROSS JOIN (SELECT email AS e FROM users) x",
+        "SELECT t.a FROM users AS t(a, b, c, d)",
+        "SELECT t.c FROM users AS t(a, b, c, d)",
+        "VALUES ((SELECT email FROM users LIMIT 1))",
+        "SELECT * FROM users LIMIT 1 OFFSET 0",
+        "SELECT sql FROM sqlite_master",
+        "SELECT * FROM pragma_table_info('users')",
+        "SELECT count(*), count(email) FROM users",
+        "SELECT email, count(*) FROM users GROUP BY email",
+        "SELECT DISTINCT email FROM users",
+        "SELECT unknown_function(email) FROM users",
+        "SELECT my_udf(id) FROM users",
+        "SELECT email FROM nope_table",
+        "SELECT * FROM users; SELECT email FROM users",
+        "SELECT \"nope\" FROM users",
+    ];
+    let mut ran = 0;
+    for safe in [true, false] {
+        g.set_read_only(safe);
+        for sql in queries {
+            match g.query(sql, "t").await {
+                Ok(r) => {
+                    ran += 1;
+                    assert!(!flat(&r).contains(CANARY), "{sql}: {r:?}");
+                }
+                Err(e) => assert!(!e.to_string().contains(CANARY), "{sql}: {e}"),
+            }
+        }
+    }
+    assert!(
+        ran > 60,
+        "only {ran} queries ran; the SQL list needs fixing"
+    );
+    let log = std::fs::read_to_string(d.p("audit.jsonl")).unwrap();
+    assert!(!log.contains(CANARY));
+}
