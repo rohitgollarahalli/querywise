@@ -104,6 +104,14 @@ impl App {
             None
         };
         let mut db = Gate::new(db, audit);
+        match config.resolved_masks() {
+            Ok(masks) => db.set_masks(masks),
+            // `load_checked` already refuses a bad mask config; this covers a
+            // config built some other way.
+            Err(e) => db.lock(format!(
+                "Cannot use the mask rules: {e}. QueryWise runs no queries until they are fixed."
+            )),
+        }
         if let Some(message) = refuse_queries {
             db.lock(message);
         }
@@ -181,6 +189,16 @@ impl App {
         self.db.is_read_only()
     }
 
+    /// True when `[[mask]]` rules are in force.
+    pub fn masks_active(&self) -> bool {
+        self.db.masks_active()
+    }
+
+    /// True while the person at the keyboard has switched masks off (Ctrl+U).
+    pub fn masks_off(&self) -> bool {
+        self.db.masks_off()
+    }
+
     pub fn set_safe_mode(&mut self, on: bool) {
         self.db.set_read_only(on);
     }
@@ -209,6 +227,9 @@ impl App {
     }
 
     pub async fn run(&mut self) -> Result<()> {
+        // Only the interactive screen may show masked values, and only on
+        // request (Ctrl+U). `-e` never calls this.
+        self.db.allow_unmask();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
@@ -256,6 +277,27 @@ impl App {
                         }
                     ),
                 });
+                return Ok(false);
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                if !self.db.masks_active() {
+                    self.info("No [[mask]] rules are configured.".to_string());
+                    return Ok(false);
+                }
+                let off = !self.db.masks_off();
+                match self.db.set_masks_off(off, "tui") {
+                    Ok(()) => {
+                        self.status = format!("Masks {}", if off { "OFF" } else { "ON" });
+                        let note = if off {
+                            "Masks OFF: you see real values. They are still hidden from the AI \
+                             and from error text. Press Ctrl+U to turn them back on."
+                        } else {
+                            "Masks ON."
+                        };
+                        self.info(note.to_string());
+                    }
+                    Err(e) => self.error(format!("Masks unchanged: {e}")),
+                }
                 return Ok(false);
             }
             (KeyCode::Tab, _) => {
@@ -1308,5 +1350,10 @@ mod auto_fix_tests {
         assert!(!should_auto_fix(&timeout));
         assert!(should_auto_fix(&anyhow::anyhow!("syntax error")));
         assert!(!should_auto_fix(&QueryError::Busy.into()));
+        // A refusal for using a masked column never ran, and the AI must not
+        // be asked to rewrite it around the rule.
+        assert!(!should_auto_fix(
+            &QueryError::MaskedColumn("blocked: masked".into()).into()
+        ));
     }
 }
