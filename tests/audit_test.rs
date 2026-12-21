@@ -700,13 +700,18 @@ fn follow_survives_rotation_and_deletion_and_never_prints_half_a_line() {
     // Rotation: the old file is moved away, a new one takes the path. What
     // was written to the old one last is still delivered, then the new file
     // is read from its start.
-    append("{\"n\":4}\n");
-    std::fs::rename(&path, dir.path("audit.jsonl.1")).unwrap();
-    std::fs::write(&path, "{\"n\":5,\"pad\":\"xxxxxxxxxx\"}\n").unwrap();
-    assert_eq!(
-        f.poll().unwrap(),
-        ["{\"n\":4}", "{\"n\":5,\"pad\":\"xxxxxxxxxx\"}"]
-    );
+    // Rename rotation needs a file identity (device and inode), which only
+    // Unix has on stable Rust; on Windows this case is a documented limit.
+    #[cfg(unix)]
+    {
+        append("{\"n\":4}\n");
+        std::fs::rename(&path, dir.path("audit.jsonl.1")).unwrap();
+        std::fs::write(&path, "{\"n\":5,\"pad\":\"xxxxxxxxxx\"}\n").unwrap();
+        assert_eq!(
+            f.poll().unwrap(),
+            ["{\"n\":4}", "{\"n\":5,\"pad\":\"xxxxxxxxxx\"}"]
+        );
+    }
 
     // Truncation in place (copytruncate style): read again from the start.
     std::fs::write(&path, "{\"n\":6}\n").unwrap();

@@ -217,7 +217,7 @@ querywise audit tail --path /other/audit.jsonl
 2026-12-20T10:00:00.123Z  cli  blocked  -  DELETE FROM t
 ```
 
-`--follow` reopens the file from its start when it is rotated (a different file at the path, or a shorter one), waits if it is deleted until it comes back, and prints a line only once it is complete. Errors name the file.
+`--follow` reopens the file from its start when it is rotated (a different file at the path, or a shorter one), waits if it is deleted until it comes back, and prints a line only once it is complete. Errors name the file. On Windows a rename-style rotation (the old file moved away while a new file of the same name appears) is not detected, because Rust has no stable way to read a file's identity there; truncation and deletion are.
 
 ## How it works
 

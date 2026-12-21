@@ -413,6 +413,10 @@ fn with_path(path: &Path, e: std::io::Error) -> std::io::Error {
 /// left of the old file and then starting the new one from its beginning; if
 /// the file is deleted it waits for it to come back. It only returns whole
 /// lines: a partly written line is held back until its newline arrives.
+///
+/// A different file at the path is detected by device and inode, which only
+/// Unix exposes on stable Rust. On Windows rotation is seen only when the file
+/// gets shorter or is deleted; a rename-style rotation is not detected.
 pub struct Follower {
     path: PathBuf,
     file: Option<(File, Option<(u64, u64)>)>,
