@@ -495,6 +495,8 @@ type Out = Vec<Item>;
 struct Col {
     name: String,
     taint: Taint,
+    /// Not returned by `*` (a hidden column of a SQLite virtual table).
+    hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -886,13 +888,16 @@ impl<'a> Analyzer<'a> {
         Ok(found.unwrap_or_else(Taint::unknown))
     }
 
-    /// `name` is one of SQLite's names for the row id.
+    /// `name` is a name this database has for a column no schema lists:
+    /// SQLite's row id (`rowid`, `_rowid_`, `oid`), MySQL's `_rowid` (the
+    /// single integer PRIMARY KEY or UNIQUE NOT NULL column).
     fn is_rowid_name(&self, name: &str) -> bool {
-        self.kind == DbKind::Sqlite
-            && matches!(
-                name.to_ascii_lowercase().as_str(),
-                "rowid" | "_rowid_" | "oid"
-            )
+        let l = name.to_ascii_lowercase();
+        match self.kind {
+            DbKind::Sqlite => matches!(l.as_str(), "rowid" | "_rowid_" | "oid"),
+            DbKind::MySql => l == "_rowid",
+            DbKind::Postgres => false,
+        }
     }
 
     fn same(&self, a: &str, b: &str, relation: bool) -> Same {
@@ -1684,7 +1689,7 @@ impl<'a> Analyzer<'a> {
         }
         for r in rels {
             if r.opq.is_none() && r.some.is_empty() {
-                for c in &r.cols {
+                for c in r.cols.iter().filter(|c| !c.hidden) {
                     self.note(c.taint);
                     out.push(Item::Col(OutCol {
                         name: c.name.clone(),
@@ -2168,6 +2173,7 @@ impl<'a> Analyzer<'a> {
         let mut cols: Vec<(Col, usize)> = Vec::new();
         let mut any_view = false;
         let mut key_taint = Taint::default();
+        let mut all_taint = Taint::default();
         self.next_src += 1;
         let src = self.next_src;
         for t in &cands {
@@ -2187,16 +2193,18 @@ impl<'a> Analyzer<'a> {
                     self.cfg
                         .mode_for_trusted(t.schema.as_deref(), &t.name, &c.name)
                 } else {
-                    self.cfg.mode_for(t.schema.as_deref(), &t.name, &c.name)
+                    self.cfg.column_mode(t, c)
                 };
                 let taint = Taint {
                     masked: mode.is_some(),
                     unknown: false,
                     direct: mode,
-                    // A view column is whatever the view computes: no join key.
-                    base: !view,
-                    src: if view { 0 } else { src },
+                    // A view column is whatever the view computes, and so is
+                    // a generated column: no join key.
+                    base: !view && !c.generated,
+                    src: if view || c.generated { 0 } else { src },
                 };
+                all_taint = all_taint.union(taint);
                 if c.is_primary_key {
                     key_taint = key_taint.union(taint);
                 }
@@ -2209,6 +2217,7 @@ impl<'a> Analyzer<'a> {
                         Col {
                             name: c.name.clone(),
                             taint,
+                            hidden: c.hidden,
                         },
                         1,
                     )),
@@ -2226,11 +2235,16 @@ impl<'a> Analyzer<'a> {
             cols,
             opq: None,
             trusted: false,
-            rowid: (self.kind == DbKind::Sqlite
-                && some.is_empty()
-                && cands.len() == 1
-                && !any_view)
-                .then_some(key_taint),
+            rowid: (some.is_empty() && cands.len() == 1 && !any_view)
+                .then_some(match self.kind {
+                    DbKind::Sqlite => Some(key_taint),
+                    // `_rowid` is the single integer PRIMARY KEY column, or
+                    // a UNIQUE NOT NULL one, and the schema does not say
+                    // which: any column of the table.
+                    DbKind::MySql => Some(all_taint),
+                    DbKind::Postgres => None,
+                })
+                .flatten(),
             some,
         })
     }
@@ -2384,6 +2398,7 @@ fn relation_of(name: String, out: &Out) -> Relation {
         match i {
             Item::Col(c) => cols.push(Col {
                 name: c.name.clone(),
+                hidden: false,
                 taint: Taint {
                     // A derived column is a copy of a base column only if it
                     // was a plain copy there.

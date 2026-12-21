@@ -45,6 +45,14 @@ pub struct ColumnInfo {
     /// A `[[mask]]` rule covers this column. Set when the schema is loaded.
     #[serde(default)]
     pub masked: bool,
+    /// A generated (computed) column: its values come from other columns of
+    /// the row.
+    #[serde(default)]
+    pub generated: bool,
+    /// A column `SELECT *` does not return (a hidden column of a SQLite
+    /// virtual table). It can still be read by name.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl SchemaInfo {
@@ -222,6 +230,8 @@ mod tests {
             is_nullable: true,
             is_primary_key: false,
             masked: false,
+            generated: false,
+            hidden: false,
         }
     }
 

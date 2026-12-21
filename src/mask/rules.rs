@@ -170,6 +170,29 @@ impl MaskConfig {
         out
     }
 
+    /// The mode for one column of a table of the loaded schema.
+    ///
+    /// A rule that names the column decides. Beyond that, a generated
+    /// column of a table that has any masked column is redacted: its value
+    /// is computed from other columns of the row, possibly a masked one
+    /// (`g TEXT AS (email)`), and its expression is not analysed.
+    pub fn column_mode(
+        &self,
+        table: &crate::db::TableInfo,
+        column: &crate::db::ColumnInfo,
+    ) -> Option<MaskMode> {
+        let schema = table.schema.as_deref();
+        let by_rule = self.mode_for(schema, &table.name, &column.name);
+        if by_rule.is_some() || !column.generated {
+            return by_rule;
+        }
+        table
+            .columns
+            .iter()
+            .any(|c| self.mode_for(schema, &table.name, &c.name).is_some())
+            .then_some(MaskMode::Redact)
+    }
+
     /// The mode for a column of a relation the user marked trusted: the
     /// rules that name the relation, and every rule that names a column like
     /// this one in any table. A trusted view is trusted not to compute

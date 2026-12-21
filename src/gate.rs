@@ -323,11 +323,13 @@ impl Gate {
             return;
         }
         for t in &mut schema.tables {
-            for c in &mut t.columns {
-                c.masked = self
-                    .masks
-                    .mode_for(t.schema.as_deref(), &t.name, &c.name)
-                    .is_some();
+            let masked: Vec<bool> = t
+                .columns
+                .iter()
+                .map(|c| self.masks.column_mode(t, c).is_some())
+                .collect();
+            for (c, m) in t.columns.iter_mut().zip(masked) {
+                c.masked = m;
             }
         }
     }

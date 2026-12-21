@@ -1197,3 +1197,92 @@ async fn rowid_is_resolved_like_a_column_in_every_scope() {
         assert!(!flat(&r).contains("***"), "{sql}: {r:?}");
     }
 }
+
+/// Delta review d7: a generated column is a column of its table. It must be
+/// in the schema (or a name further out is taken for it), and on a table
+/// with a masked column it is masked: it may be computed from that column.
+#[tokio::test]
+async fn generated_columns_are_listed_and_masked_with_their_table() {
+    let d = Dir::new("d7-gen");
+    let rules = "[[mask]]\ntable = \"gen\"\ncolumns = [\"email\"]\n";
+    let g = gate(&d, rules, false).await;
+    g.set_read_only(false);
+    for sql in [
+        "CREATE TABLE gen (id INTEGER PRIMARY KEY, email TEXT, \
+         g TEXT GENERATED ALWAYS AS (email) VIRTUAL, gs TEXT AS (upper(email)) STORED)",
+        "INSERT INTO gen (id, email) VALUES (1, 'gen@secret.io'), (2, 'gen2@secret.io')",
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, g TEXT)",
+        "INSERT INTO o VALUES (1, 'x')",
+        "CREATE TABLE plain (id INTEGER PRIMARY KEY, a TEXT, up TEXT AS (upper(a)) STORED)",
+        "INSERT INTO plain (id, a) VALUES (1, 'clear')",
+    ] {
+        g.query(sql, "setup").await.unwrap();
+    }
+    g.set_read_only(true);
+    let schema = g.schema().await.unwrap();
+    let gen = schema.tables.iter().find(|t| t.name == "gen").unwrap();
+    let names: Vec<&str> = gen.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "email", "g", "gs"]);
+    let masked: Vec<&str> = gen
+        .columns
+        .iter()
+        .filter(|c| c.masked)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(masked, ["email", "g", "gs"]);
+    assert!(g.mask_warnings().is_empty(), "{:?}", g.mask_warnings());
+    for sql in [
+        "SELECT id, email, g, gs FROM gen",
+        "SELECT * FROM gen",
+        "SELECT (SELECT g FROM gen LIMIT 1 OFFSET 0) AS v FROM o",
+        "SELECT (SELECT g FROM gen LIMIT 1 OFFSET 1) AS v FROM (SELECT 1 AS g)",
+        "SELECT (SELECT gs FROM gen LIMIT 1) AS v FROM (SELECT 1 AS gs) t",
+        "SELECT gen.g FROM gen",
+        "SELECT x.g FROM (SELECT * FROM gen) x",
+    ] {
+        let r = g
+            .query(sql, "t")
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let text = flat(&r).to_lowercase();
+        assert!(!text.contains("secret.io"), "{sql}: {r:?}");
+    }
+    for sql in [
+        "SELECT o.id FROM o WHERE (SELECT g FROM gen WHERE id = 1) LIKE 'gen@%'",
+        "SELECT o.id FROM o WHERE (SELECT g FROM gen WHERE id = 1) LIKE 'zzz%'",
+        "SELECT id FROM gen WHERE gs LIKE 'GEN@%'",
+        "SELECT id FROM gen ORDER BY g",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    // A table without a masked column: its generated column is readable.
+    let r = g.query("SELECT a, up FROM plain", "t").await.unwrap();
+    assert_eq!(r.rows[0], ["clear", "CLEAR"], "{r:?}");
+    let r = g.query("SELECT * FROM plain", "t").await.unwrap();
+    assert_eq!(r.rows[0], ["1", "clear", "CLEAR"], "{r:?}");
+    // A rule can name a generated column, with its own mode.
+    let d2 = Dir::new("d7-gen-rule");
+    let g2 = gate(
+        &d2,
+        "[[mask]]\ntable = \"plain\"\ncolumns = [\"up\"]\n",
+        false,
+    )
+    .await;
+    g2.set_read_only(false);
+    g2.query(
+        "CREATE TABLE plain (id INTEGER PRIMARY KEY, a TEXT, up TEXT AS (upper(a)) STORED)",
+        "setup",
+    )
+    .await
+    .unwrap();
+    g2.query("INSERT INTO plain (id, a) VALUES (1, 'clear')", "setup")
+        .await
+        .unwrap();
+    g2.set_read_only(true);
+    g2.schema().await.unwrap();
+    assert!(g2.mask_warnings().is_empty(), "{:?}", g2.mask_warnings());
+    let r = g2.query("SELECT a, up FROM plain", "t").await.unwrap();
+    // `a` is clear by rule, but its table has a masked column and `a` is
+    // not generated: only `up` is masked.
+    assert_eq!(r.rows[0], ["clear", "***"], "{r:?}");
+}

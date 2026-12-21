@@ -13,6 +13,8 @@ fn col(name: &str) -> ColumnInfo {
         is_nullable: true,
         is_primary_key: false,
         masked: false,
+        generated: false,
+        hidden: false,
     }
 }
 
@@ -1837,4 +1839,113 @@ fn rowid_is_as_masked_as_the_primary_key() {
     )
     .refusal()
     .is_some());
+}
+
+/// d7, I1: MySQL's `_rowid` names the single integer PRIMARY KEY (or UNIQUE
+/// NOT NULL) column of a table. Like SQLite's rowid it is a column no schema
+/// lists, so it is one more reading on every table and never settles a name.
+#[test]
+fn mysql_rowid_is_an_implicit_column() {
+    let cat = catalog("mysql");
+    let cfg = config("[[mask]]\ntable='users'\ncolumns=['id']\n");
+    let p = |sql: &str| plan(sql, DbKind::MySql, Some(&cat), &cfg);
+    for sql in [
+        "SELECT (SELECT _rowid FROM users LIMIT 1) AS r FROM (SELECT 1 AS _rowid) x",
+        "SELECT (SELECT _rowid FROM users LIMIT 1 OFFSET 3) AS r FROM (SELECT 1 AS `_rowid`) x",
+        "WITH x(_rowid) AS (SELECT 1) SELECT (SELECT _rowid FROM users LIMIT 1) AS r FROM x",
+        "SELECT (SELECT _ROWID FROM users LIMIT 1) AS r FROM (SELECT 1 AS _rowid) x",
+        "SELECT _rowid AS r FROM users",
+        "SELECT u._rowid AS r FROM users u",
+    ] {
+        let plan = p(sql);
+        assert!(plan.touched(), "{sql}");
+        let mut r = result(&["r"]);
+        apply(&plan, &cfg, Some(&key()), &mut r);
+        assert_eq!(r.rows[0][0], "***", "{sql}");
+    }
+    for sql in [
+        "SELECT name FROM users WHERE _rowid = 5",
+        "SELECT 1 FROM (SELECT 1 AS _rowid) x WHERE (SELECT _rowid FROM users WHERE name = 'bob') = 202",
+        "SELECT 1 FROM (SELECT 1 AS _rowid) x WHERE EXISTS (SELECT 1 FROM users WHERE name = 'bob' AND _rowid > 200)",
+        "EXPLAIN FORMAT=JSON SELECT 1 FROM (SELECT 1 AS _rowid) x WHERE (SELECT _rowid FROM users WHERE name = 'bob') = 202",
+    ] {
+        assert!(p(sql).refusal().is_some(), "{sql}");
+    }
+    // A table with no masked column: its `_rowid` is clear.
+    assert!(p("SELECT title FROM orgs WHERE _rowid = 5")
+        .refusal()
+        .is_none());
+    // Not a name of SQLite's or PostgreSQL's.
+    let cat = catalog("postgresql");
+    assert!(plan(
+        "SELECT title FROM orgs WHERE _rowid = 5",
+        DbKind::Postgres,
+        Some(&cat),
+        &cfg
+    )
+    .refusal()
+    .is_some());
+}
+
+/// d7, C1(b): on a table with a masked column, a generated column is masked.
+#[test]
+fn generated_columns_of_a_table_with_a_masked_column_are_masked() {
+    for db in ["postgresql", "mysql", "sqlite"] {
+        let mut cat = catalog(db);
+        for t in &mut cat.tables {
+            if t.name == "users" || t.name == "orgs" {
+                let mut c = col("gen");
+                c.generated = true;
+                t.columns.push(c);
+            }
+        }
+        let cfg = config("");
+        let go = |sql: &str, h: &[&str]| {
+            let p = plan(sql, kind_of(db), Some(&cat), &cfg);
+            let mut r = result(h);
+            apply(&p, &cfg, Some(&key()), &mut r);
+            (
+                r.rows[0]
+                    .iter()
+                    .map(|c| if c.starts_with("secret") { '-' } else { 'R' })
+                    .collect::<String>(),
+                p,
+            )
+        };
+        assert_eq!(
+            go("SELECT id, gen FROM users", &["id", "gen"]).0,
+            "-R",
+            "{db}"
+        );
+        assert_eq!(
+            go("SELECT id, gen FROM orgs", &["id", "gen"]).0,
+            "--",
+            "{db}"
+        );
+        assert_eq!(
+            go(
+                "SELECT (SELECT gen FROM users LIMIT 1) AS v FROM (SELECT 1 AS gen) x",
+                &["v"]
+            )
+            .0,
+            "R",
+            "{db}"
+        );
+        assert!(go("SELECT id FROM users WHERE gen = 'x'", &["id"])
+            .1
+            .refusal()
+            .is_some());
+        assert!(go("SELECT id FROM orgs WHERE gen = 'x'", &["id"])
+            .1
+            .refusal()
+            .is_none());
+        // Never a join key: it is computed.
+        assert!(go(
+            "SELECT u.id FROM users u JOIN users v ON u.gen = v.gen",
+            &["id"]
+        )
+        .1
+        .refusal()
+        .is_some());
+    }
 }

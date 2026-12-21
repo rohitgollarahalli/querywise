@@ -312,6 +312,8 @@ async fn all_columns(db: &Database) -> Columns {
                     is_nullable: r[3] == "0",
                     is_primary_key: r[4].parse::<i64>().unwrap_or(0) > 0,
                     masked: false,
+                    generated: matches!(r[5].as_str(), "2" | "3"),
+                    hidden: r[5] == "1",
                 },
             )
         } else {
@@ -323,6 +325,8 @@ async fn all_columns(db: &Database) -> Columns {
                     is_nullable: r[4] == "YES",
                     is_primary_key: r[5] == "YES",
                     masked: false,
+                    generated: r[6] == "YES",
+                    hidden: false,
                 },
             )
         };
@@ -429,7 +433,8 @@ WHERE table_schema::text = $1 AND table_name::text = $2 \
 
 const POSTGRES_COLUMNS: &str = "\
 SELECT c.column_name::text, c.data_type::text, c.is_nullable::text, \
-  CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END \
+  CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN c.is_generated::text = 'ALWAYS' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns c \
 LEFT JOIN (SELECT DISTINCT kcu.table_schema AS s, kcu.table_name AS t, kcu.column_name AS c \
   FROM information_schema.table_constraints tc \
@@ -445,10 +450,18 @@ WHERE c.table_schema::text = $1 AND c.table_name::text = $2 \
 ORDER BY c.ordinal_position";
 
 /// Every column of every listed table in one read. Row layout:
-/// schema, table, column, type, nullable (YES/NO), primary key (YES/NO).
+/// schema, table, column, type, nullable (YES/NO), primary key (YES/NO),
+/// generated (YES/NO).
+///
+/// The masking analysis takes a table to have exactly the columns listed
+/// here, so nothing a query can name may be left out. `information_schema.
+/// columns` lists generated columns on both servers and MySQL's INVISIBLE
+/// columns; PostgreSQL's system columns (`ctid`, `xmin`, ...) are not listed
+/// and hold no user data.
 const POSTGRES_ALL_COLUMNS: &str = "\
 SELECT c.table_schema::text, c.table_name::text, c.column_name::text, c.data_type::text, \
-  c.is_nullable::text, CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END \
+  c.is_nullable::text, CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN c.is_generated::text = 'ALWAYS' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns c \
 LEFT JOIN (SELECT DISTINCT kcu.table_schema AS s, kcu.table_name AS t, kcu.column_name AS c \
   FROM information_schema.table_constraints tc \
@@ -470,17 +483,22 @@ ORDER BY array_position(current_schemas(false)::text[], c.table_schema::text), \
 const MYSQL_ALL_COLUMNS: &str = "\
 SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
   CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
-  CASE WHEN column_key = 'PRI' THEN 'YES' ELSE 'NO' END \
+  CASE WHEN column_key = 'PRI' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END \
 FROM information_schema.columns \
 WHERE table_schema = DATABASE() \
 ORDER BY table_name, ordinal_position";
 
-/// SQLite: table-valued `pragma_table_info` joined to the table list, so one
+/// SQLite: table-valued `pragma_table_xinfo` joined to the table list, so one
 /// statement (and one snapshot) covers every table. Layout: table, column,
-/// type, notnull, pk position.
+/// type, notnull, pk position, hidden.
+///
+/// `table_xinfo`, not `table_info`: the latter leaves out generated columns
+/// (`hidden` 2 virtual, 3 stored) and the hidden columns of virtual tables
+/// (1), all of which a query can name.
 const SQLITE_ALL_COLUMNS: &str = "\
-SELECT m.name, p.name, p.type, p.\"notnull\", p.pk \
-FROM sqlite_master m, pragma_table_info(m.name) p \
+SELECT m.name, p.name, p.type, p.\"notnull\", p.pk, p.hidden \
+FROM sqlite_master m, pragma_table_xinfo(m.name) p \
 WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
 ORDER BY m.name, p.cid";
 
@@ -491,7 +509,8 @@ WHERE table_schema = ? AND table_name = ? \
 
 const MYSQL_COLUMNS: &str = "\
 SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
-  CAST(column_key AS CHAR) \
+  CAST(column_key AS CHAR), \
+  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END \
 FROM information_schema.columns \
 WHERE table_schema = ? AND table_name = ? \
 ORDER BY ordinal_position";
@@ -500,7 +519,7 @@ const SQLITE_EXISTS: &str = "\
 SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE";
 
 const SQLITE_COLUMNS: &str = "\
-SELECT name, type, \"notnull\", pk FROM pragma_table_info(?1) ORDER BY cid";
+SELECT name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid";
 
 /// Describes one table or view. `schema` of `None` means the current one
 /// (Postgres: the first schema on the `search_path` that has the table;
@@ -568,6 +587,8 @@ pub async fn describe_table(
                     is_nullable: r[2] == "0",
                     is_primary_key: r[3].parse::<i64>().unwrap_or(0) > 0,
                     masked: false,
+                    generated: matches!(r[4].as_str(), "2" | "3"),
+                    hidden: r[4] == "1",
                 })
                 .collect();
             Ok(TableDetail {
@@ -595,6 +616,8 @@ fn detail(
             is_nullable: r[2] == "YES",
             is_primary_key: is_pk(r),
             masked: false,
+            generated: r[4] == "YES",
+            hidden: false,
         })
         .collect();
     TableDetail {
@@ -772,6 +795,8 @@ mod tests {
             is_nullable: true,
             is_primary_key: false,
             masked: false,
+            generated: false,
+            hidden: false,
         }
     }
 
