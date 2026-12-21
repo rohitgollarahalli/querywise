@@ -304,20 +304,7 @@ impl App {
                     self.info("No [[mask]] rules are configured.".to_string());
                     return Ok(false);
                 }
-                let off = !self.db.masks_off();
-                match self.db.set_masks_off(off, "tui") {
-                    Ok(()) => {
-                        self.status = format!("Masks {}", if off { "OFF" } else { "ON" });
-                        let note = if off {
-                            "Masks OFF: you see real values. They are still hidden from the AI \
-                             and from error text. Press Ctrl+U to turn them back on."
-                        } else {
-                            "Masks ON."
-                        };
-                        self.info(note.to_string());
-                    }
-                    Err(e) => self.error(format!("Masks unchanged: {e}")),
-                }
+                self.toggle_masks();
                 return Ok(false);
             }
             (KeyCode::Tab, _) => {
@@ -868,9 +855,50 @@ impl App {
         }
     }
 
+    /// Ctrl+U: shows real values to the person at the keyboard, or hides
+    /// them again.
+    fn toggle_masks(&mut self) {
+        let off = !self.db.masks_off();
+        match self.db.set_masks_off(off, "tui") {
+            Ok(()) => {
+                // What is on screen was fetched under the other setting:
+                // real values must not stay once masks are back on (nor be
+                // exported later), and masked rows under "MASK OFF" would
+                // mislead. Run the query again to see it.
+                self.result_columns.clear();
+                self.result_rows.clear();
+                self.result_info.clear();
+                self.result_scroll = 0;
+                self.result_truncated_cells = 0;
+                self.result_bytes_truncated = false;
+                self.status = format!("Masks {}", if off { "OFF" } else { "ON" });
+                let note = if off {
+                    "Masks OFF: you see real values. They are still hidden from the AI \
+                     and from error text, and CSV export is off. The result was cleared: run \
+                     the query again. Press Ctrl+U to turn masks back on."
+                } else {
+                    "Masks ON. The result was cleared: run the query again."
+                };
+                self.info(note.to_string());
+            }
+            Err(e) => self.error(format!("Masks unchanged: {e}")),
+        }
+    }
+
     fn export_csv(&mut self) -> Result<()> {
         if self.result_columns.is_empty() {
             self.status = "Nothing to export".to_string();
+            return Ok(());
+        }
+        // Showing real values is for the screen only: they are never written
+        // to a file.
+        if self.db.masks_off() {
+            self.status = "Export refused while masks are off".to_string();
+            self.error(
+                "Export refused: masks are off, so the result holds real values. Press Ctrl+U \
+                 to turn masks on, run the query again, then export."
+                    .to_string(),
+            );
             return Ok(());
         }
 
@@ -1302,6 +1330,57 @@ mod tests {
         app.query_input = ":unbookmark all rows".to_string();
         app.submit_query().await.unwrap();
         assert_eq!(app.bookmarks.count(), 0);
+    }
+
+    /// An app on a database with one masked column and one row.
+    async fn masked_app() -> App {
+        let mut app = test_app().await;
+        app.set_safe_mode(false);
+        app.db
+            .query("INSERT INTO t (id, name) VALUES (1, 'secret-name')", "test")
+            .await
+            .unwrap();
+        app.set_safe_mode(true);
+        let cfg: AppConfig =
+            toml::from_str("[[mask]]\ntable = \"t\"\ncolumns = [\"name\"]\n").unwrap();
+        app.db.set_masks(cfg.resolved_masks().unwrap());
+        app.db.allow_unmask();
+        app.db.schema().await.unwrap();
+        app
+    }
+
+    fn shown(app: &App) -> String {
+        format!("{:?}{:?}", app.result_columns, app.result_rows)
+    }
+
+    #[tokio::test]
+    async fn rows_fetched_while_masks_were_off_do_not_outlive_the_switch() {
+        let mut app = masked_app().await;
+        let ctrl_u = |app: &mut App| app.toggle_masks();
+        app.query_input = "SELECT id, name FROM t".to_string();
+        app.submit_query().await.unwrap();
+        assert!(shown(&app).contains("***") && !shown(&app).contains("secret-name"));
+        // Masks off: the masked rows on screen go, the next query is clear.
+        ctrl_u(&mut app);
+        assert!(app.masks_off());
+        assert!(app.result_rows.is_empty() && app.result_columns.is_empty());
+        app.query_input = "SELECT id, name FROM t".to_string();
+        app.submit_query().await.unwrap();
+        assert!(shown(&app).contains("secret-name"), "{}", shown(&app));
+        // Export is refused while real values are on screen: nothing is
+        // written.
+        let before = app.chat_messages.len();
+        app.export_csv().unwrap();
+        assert!(app.status.contains("refused"), "{}", app.status);
+        assert!(!app.chat_messages[before..]
+            .iter()
+            .any(|m| m.content.contains("Exported to")));
+        // Masks back on: the clear rows are gone from the screen.
+        ctrl_u(&mut app);
+        assert!(!app.masks_off());
+        assert!(!shown(&app).contains("secret-name"), "{}", shown(&app));
+        assert!(app.result_rows.is_empty() && app.result_columns.is_empty());
+        assert!(app.result_info.is_empty());
     }
 
     #[tokio::test]
