@@ -10,6 +10,11 @@
 //!   `x_stat`, `x_node`, `x_parent`, `x_rowid`). If the virtual table has a
 //!   masked column, by rule or by the rule above, every column of every
 //!   shadow table of it is masked.
+//! - An FTS table whose definition does not name a content table must keep
+//!   its own text, which lives in the shadow table `<name>_content`. If that
+//!   table is missing the definition is not to be trusted (a comment or an
+//!   abbreviated option such as `conten=` hid `content=`) and the table is
+//!   masked whole, unless the definition positively says `content=''`.
 //! - A virtual table of a module we do not know (`fts5vocab` reads the
 //!   terms of another table; an extension can read anything), one whose
 //!   definition cannot be read, and a shadow table with no known owner are
@@ -27,8 +32,46 @@ const KNOWN_MODULES: [&str; 5] = ["fts3", "fts4", "fts5", "rtree", "rtree_i32"];
 pub(crate) struct VirtualDef {
     /// Lower case.
     pub module: String,
-    /// The `content=` table, if the option is there and not empty.
+    /// The `content=` table, if the option is there once, spelled out, and
+    /// not empty.
     pub content: Option<String>,
+    /// The definition positively says `content=''` (once, spelled out, and
+    /// no other option that could be read as `content`): a contentless
+    /// table, which keeps no text.
+    pub contentless: bool,
+}
+
+/// `sql` as characters, with comments (`-- ..` to the end of the line,
+/// `/* .. */`) replaced by one space. SQLite keeps them in `sqlite_master`
+/// but does not read them. Quoted runs are left alone.
+fn strip_comments(sql: &str) -> Vec<char> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if matches!(c, '\'' | '"' | '`' | '[') {
+            let j = skip_quoted(&chars, i);
+            out.extend(&chars[i..j]);
+            i = j;
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            out.push(' ');
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Splits SQL text into top-level pieces: quoted runs (`'..'`, `".."`,
@@ -76,7 +119,7 @@ fn unquote(s: &str) -> String {
 /// Reads the module and the `content=` option out of a `CREATE VIRTUAL
 /// TABLE` statement. `None` when the text is not understood.
 pub(crate) fn parse_virtual(sql: &str) -> Option<VirtualDef> {
-    let chars: Vec<char> = sql.chars().collect();
+    let chars = strip_comments(sql);
     // The first bare word `USING`, outside quotes.
     let mut i = 0;
     let mut word = String::new();
@@ -119,6 +162,7 @@ pub(crate) fn parse_virtual(sql: &str) -> Option<VirtualDef> {
         i += 1;
     }
     let mut content = None;
+    let mut contentless = false;
     if i < chars.len() {
         if chars[i] != '(' {
             return None;
@@ -155,17 +199,41 @@ pub(crate) fn parse_virtual(sql: &str) -> Option<VirtualDef> {
             return None;
         }
         args.push(arg);
-        for a in args {
+        // FTS5 reads any prefix of an option name as that option (`conten=`,
+        // `c=`), so every key that is a prefix of `content` counts. Only one
+        // option, spelled out, is trusted; anything else says nothing.
+        let mut seen = Vec::new();
+        for a in &args {
             if let Some((k, v)) = a.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("content") {
-                    let v = unquote(v);
-                    // `content=''` is a contentless table: nothing to read.
-                    content = (!v.is_empty()).then_some(v);
+                let k = k.trim().to_ascii_lowercase();
+                if !k.is_empty() && "content".starts_with(k.as_str()) {
+                    seen.push((k, unquote(v)));
                 }
             }
         }
+        if let [(k, v)] = seen.as_slice() {
+            if k == "content" {
+                // `content=''` is a contentless table: nothing to read.
+                contentless = v.is_empty();
+                content = (!v.is_empty()).then(|| v.clone());
+            }
+        }
     }
-    Some(VirtualDef { module, content })
+    Some(VirtualDef {
+        module,
+        content,
+        contentless,
+    })
+}
+
+/// The ordinary table `<name>_content`, a shadow table of the virtual table
+/// `name`, is there: the virtual table keeps its own text.
+fn has_content_shadow(schema: &SchemaInfo, name: &str) -> bool {
+    let want = format!("{name}_content");
+    schema.tables.iter().any(|t| {
+        t.name.eq_ignore_ascii_case(&want)
+            && matches!(&t.special, TableSpecial::Shadow { owner: Some(o) } if o.eq_ignore_ascii_case(name))
+    })
 }
 
 /// For every table of `schema` (same order): whether all of its columns
@@ -199,7 +267,21 @@ pub(crate) fn mask_whole(cfg: &MaskConfig, schema: &SchemaInfo) -> Vec<bool> {
         whole[i] = match def {
             None => true,
             Some(d) if !KNOWN_MODULES.contains(&d.module.as_str()) => true,
-            Some(VirtualDef { content: None, .. }) => false,
+            // Nothing says where the rows are: the shadow tables do. A full
+            // text table that keeps its own text has a `<name>_content`
+            // table; one without is external-content or contentless. Unless
+            // the definition is positively contentless, its text is read
+            // from somewhere we could not name (a comment or an abbreviated
+            // option hid `content=`): masked whole.
+            Some(VirtualDef {
+                content: None,
+                contentless,
+                module,
+            }) => {
+                matches!(module.as_str(), "fts3" | "fts4" | "fts5")
+                    && !contentless
+                    && !has_content_shadow(schema, &t.name)
+            }
             Some(VirtualDef {
                 content: Some(target),
                 ..
@@ -241,7 +323,8 @@ mod tests {
             p("CREATE VIRTUAL TABLE ft USING fts5(name, email, content='users', content_rowid='id')"),
             Some(VirtualDef {
                 module: "fts5".into(),
-                content: Some("users".into())
+                content: Some("users".into()),
+                contentless: false,
             })
         );
         for (sql, content) in [
@@ -249,6 +332,15 @@ mod tests {
             ("create virtual table if not exists main.t using FTS5 (a, CONTENT = users)", Some("users")),
             ("CREATE VIRTUAL TABLE t USING fts5(a, content=[u s], tokenize='porter')", Some("u s")),
             ("CREATE VIRTUAL TABLE t USING fts5(a, content='')", None),
+            ("CREATE VIRTUAL TABLE t USING fts5(a,\n -- external content table\n content='users')", Some("users")),
+            ("CREATE VIRTUAL TABLE t USING fts5(a, /* x, content='no' */ content='users')", Some("users")),
+            ("CREATE VIRTUAL TABLE t /* was: using rtree(a,b,c) */ USING fts5(a, content='users')", Some("users")),
+            ("CREATE VIRTUAL TABLE t -- using rtree(a)\n USING fts5(a, content='users')", Some("users")),
+            ("CREATE VIRTUAL TABLE t USING fts5(a, '-- not a comment', content='users')", Some("users")),
+            // abbreviated or repeated options say nothing
+            ("CREATE VIRTUAL TABLE t USING fts5(a, conten='users')", None),
+            ("CREATE VIRTUAL TABLE t USING fts5(a, c=users)", None),
+            ("CREATE VIRTUAL TABLE t USING fts5(a, content='users', c='other')", None),
             ("CREATE VIRTUAL TABLE t USING fts5(a, content_rowid='id')", None),
             ("CREATE VIRTUAL TABLE \"using\" USING fts5(a, content='it''s')", Some("it's")),
             ("CREATE VIRTUAL TABLE t USING fts5(a, tokenize = 'unicode61 separators ''(,'' ', content=u)", Some("u")),
@@ -270,6 +362,21 @@ mod tests {
             "fts5vocab"
         );
         assert_eq!(p("CREATE VIRTUAL TABLE v USING mod").unwrap().module, "mod");
+        let contentless = |s| p(s).unwrap().contentless;
+        assert!(contentless(
+            "CREATE VIRTUAL TABLE t USING fts5(a, content='')"
+        ));
+        assert!(contentless(
+            "CREATE VIRTUAL TABLE t USING fts4(a, content=\"\")"
+        ));
+        assert!(!contentless("CREATE VIRTUAL TABLE t USING fts5(a)"));
+        assert!(!contentless("CREATE VIRTUAL TABLE t USING fts5(a, c='')"));
+        assert!(!contentless(
+            "CREATE VIRTUAL TABLE t USING fts5(a, content='', conten='u')"
+        ));
+        assert!(!contentless(
+            "CREATE VIRTUAL TABLE t USING fts5(a, content='u')"
+        ));
         for bad in [
             "CREATE TABLE t (a)",
             "CREATE VIRTUAL TABLE t USING",

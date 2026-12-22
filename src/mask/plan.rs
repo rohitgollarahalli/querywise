@@ -413,6 +413,10 @@ struct Taint {
     /// Which table reference in the query a `base` column was read from
     /// (0: none). Two columns of the same reference are the same row.
     src: u32,
+    /// Read from a column of an FTS3/FTS4 table that has a masked column.
+    /// There `col MATCH 'secret:abc*'` searches `secret` whatever `col` is,
+    /// so MATCH on such a column is refused.
+    fts: bool,
 }
 
 impl Taint {
@@ -433,6 +437,7 @@ impl Taint {
             direct: None,
             base: false,
             src: 0,
+            fts: self.fts | o.fts,
         }
     }
     /// The same column found twice (two schemas, a USING join): still a plain
@@ -448,6 +453,7 @@ impl Taint {
             },
             base: self.base && o.base,
             src: if self.src == o.src { self.src } else { 0 },
+            fts: self.fts | o.fts,
         }
     }
     /// A reading that may not be the one the database takes (`maybe`) next
@@ -2191,6 +2197,9 @@ impl<'a> Analyzer<'a> {
         self.next_src += 1;
         let src = self.next_src;
         for t in &cands {
+            let fts34 = matches!(&t.special, TableSpecial::Virtual { sql: Some(sql) }
+                if super::special::parse_virtual(sql)
+                    .is_some_and(|d| matches!(d.module.as_str(), "fts3" | "fts4")));
             if t.kind == TableKind::View
                 && !self.cfg.is_trusted_relation(t.schema.as_deref(), &t.name)
             {
@@ -2226,6 +2235,7 @@ impl<'a> Analyzer<'a> {
                     mode
                 };
                 let taint = Taint {
+                    fts: fts34 && any_masked(t),
                     masked: mode.is_some(),
                     unknown: false,
                     direct: mode,
@@ -2658,6 +2668,31 @@ impl Visitor for Walker<'_, '_> {
                     .unwrap_or_else(Taint::unknown);
                 let t = self.an.note(t);
                 self.add(t);
+            }
+            // FTS3/4: the column on the left of MATCH is only the default
+            // column, a `col:` prefix in the query string overrides it. A
+            // MATCH on any column of such a table with a masked column can
+            // search that column: treated as a read of a masked column.
+            Expr::BinaryOp {
+                left,
+                op: sqlparser::ast::BinaryOperator::Match,
+                right,
+            } => {
+                for side in [left, right] {
+                    match self.an.expr(side) {
+                        Ok(t) if t.fts => {
+                            self.add(Taint {
+                                masked: true,
+                                ..Taint::default()
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            self.err = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
             }
             Expr::MatchAgainst { columns, .. } => {
                 for c in columns {

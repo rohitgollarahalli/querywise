@@ -1308,7 +1308,7 @@ async fn gate_on(dir: &Dir, setup: &[&str], rules: &str) -> Gate {
     g
 }
 
-const VIRTUAL_SETUP: [&str; 14] = [
+const VIRTUAL_SETUP: [&str; 30] = [
     "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
     "INSERT INTO users VALUES (101, 'alice', 'alice@secret.io'), (202, 'bob', 'bob@secret.io')",
     "CREATE VIRTUAL TABLE ft USING fts5(name, email, content='users', content_rowid='id')",
@@ -1323,6 +1323,24 @@ const VIRTUAL_SETUP: [&str; 14] = [
     "INSERT INTO rt VALUES (1, 0, 1, 'rt@secret.io')",
     "CREATE VIRTUAL TABLE clean USING fts5(title)",
     "INSERT INTO clean VALUES ('open text')",
+    // d9, C1: `content=` that the CREATE text hides from a plain reading
+    "CREATE VIRTUAL TABLE ftc USING fts5(name, email,\n  -- external content table\n  content='users', content_rowid='id')",
+    "INSERT INTO ftc(ftc) VALUES ('rebuild')",
+    "CREATE VIRTUAL TABLE ftc2 USING fts5(name, email, /* ext */ content='users', content_rowid='id')",
+    "INSERT INTO ftc2(ftc2) VALUES ('rebuild')",
+    "CREATE VIRTUAL TABLE ftc3 /* was: using rtree(a,b,c) */ USING fts5(name, email, content='users', content_rowid='id')",
+    "INSERT INTO ftc3(ftc3) VALUES ('rebuild')",
+    "CREATE VIRTUAL TABLE fta USING fts5(name, email, conten='users', content_rowid='id')",
+    "INSERT INTO fta(fta) VALUES ('rebuild')",
+    "CREATE VIRTUAL TABLE fta2 USING fts5(name, email, c=users, content_r=id)",
+    "INSERT INTO fta2(fta2) VALUES ('rebuild')",
+    // external content over a table no rule names, and contentless: clear
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY, note TEXT)",
+    "INSERT INTO notes VALUES (1, 'plain note')",
+    "CREATE VIRTUAL TABLE okc USING fts5(note,\n  -- external content table\n  content='notes', content_rowid='id')",
+    "INSERT INTO okc(okc) VALUES ('rebuild')",
+    "CREATE VIRTUAL TABLE fcl USING fts5(note, content='')",
+    "CREATE VIRTUAL TABLE f4c USING fts4(name, email, content=\"users\")",
 ];
 
 const VIRTUAL_RULES: &str = "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n\
@@ -1431,6 +1449,20 @@ async fn virtual_tables_and_their_shadow_tables_inherit_the_masks() {
         // the shadow tables of the external-content table
         "SELECT * FROM ft_data",
         "SELECT * FROM ft_idx",
+        // d9, C1: a comment or an abbreviated option hides `content=`
+        "SELECT * FROM ftc",
+        "SELECT email FROM ftc",
+        "SELECT * FROM ftc2",
+        "SELECT * FROM ftc3",
+        "SELECT * FROM fta",
+        "SELECT * FROM fta2",
+        "SELECT * FROM ftc_idx",
+        "SELECT * FROM ftc_data",
+        "SELECT * FROM ftc2_idx",
+        "SELECT * FROM ftc3_idx",
+        "SELECT * FROM fta_idx",
+        "SELECT * FROM fta2_data",
+        "SELECT * FROM f4c",
     ] {
         no_secret(&g, sql).await;
     }
@@ -1440,11 +1472,30 @@ async fn virtual_tables_and_their_shadow_tables_inherit_the_masks() {
         "SELECT name FROM ft WHERE email LIKE 'a%'",
         "SELECT id FROM ft2_content WHERE c1 LIKE 'ft2b%'",
         "SELECT rowid FROM rt_rowid WHERE a0 LIKE 'rt@%'",
+        "SELECT email FROM ftc WHERE ftc MATCH 'email:alice*'",
+        "SELECT email FROM ftc2 WHERE ftc2 MATCH 'email:alice*'",
+        "SELECT email FROM ftc3 WHERE ftc3 MATCH 'email:alice*'",
+        "SELECT email FROM fta WHERE fta MATCH 'email:alice*'",
+        "SELECT email FROM fta2 WHERE fta2 MATCH 'email:alice*'",
+        "SELECT email FROM ftc WHERE email LIKE 'a%'",
     ] {
         assert_refused(&g, sql).await;
     }
     let schema = g.schema().await.unwrap();
     for (table, all) in [
+        ("ftc", true),
+        ("ftc2", true),
+        ("ftc3", true),
+        ("fta", true),
+        ("fta2", true),
+        ("ftc_idx", true),
+        ("ftc_data", true),
+        ("ftc2_idx", true),
+        ("ftc3_idx", true),
+        ("fta_idx", true),
+        ("fta2_data", true),
+        ("okc", false),
+        ("fcl", false),
         ("ft", true),
         ("ft2_content", true),
         ("ft2_data", true),
@@ -1466,6 +1517,37 @@ async fn virtual_tables_and_their_shadow_tables_inherit_the_masks() {
     // The shadow table of a clean virtual table is readable.
     let r = g.query("SELECT c0 FROM clean_content", "t").await.unwrap();
     assert_eq!(r.rows[0][0], "open text", "{r:?}");
+    // External content over a table no rule names stays clear, with a
+    // comment in its definition too.
+    let r = g.query("SELECT note FROM okc", "t").await.unwrap();
+    assert_eq!(r.rows[0][0], "plain note", "{r:?}");
+}
+
+/// d9, C2: on FTS3/4 the column left of MATCH is only the default column, a
+/// `col:` prefix in the query searches any other. With a masked column in the
+/// table, MATCH on any column of it is refused.
+#[tokio::test]
+async fn fts4_match_on_any_column_is_refused_when_a_column_is_masked() {
+    let d = Dir::new("d9-fts4-match");
+    let g = gate_on(&d, &VIRTUAL_SETUP, VIRTUAL_RULES).await;
+    for sql in [
+        "SELECT body FROM f4 WHERE body MATCH 'secret:f4b*'",
+        "SELECT body FROM f4 WHERE body MATCH 'secret:zzz*'",
+        "SELECT count(*) FROM f4 WHERE body = 'other' AND body MATCH 'secret:f4b*'",
+        "SELECT body FROM f4 t WHERE t.body MATCH 'secret:f4b*'",
+        "SELECT body FROM f4 WHERE f4 MATCH 'secret:f4b*'",
+        "SELECT body FROM f4 WHERE f4.f4 MATCH 'body:x'",
+        "SELECT body FROM f4 WHERE body MATCH 'x' OR 1",
+        "SELECT body FROM f4 JOIN x ON f4.body MATCH 'secret:f4b*'",
+    ] {
+        assert_refused(&g, sql).await;
+    }
+    // FTS5 is not affected: its column filter is intersected with the column.
+    let r = g
+        .query("SELECT body FROM ft2 WHERE body MATCH 'hello'", "t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows.len(), 1, "{r:?}");
 }
 
 /// d8: a virtual table whose content table cannot be found, or whose module
