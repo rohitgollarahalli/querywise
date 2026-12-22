@@ -22,7 +22,7 @@ This guide will get you from zero to your first merged PR.
 The short path. Everything below this section is detail you can read when you need it.
 
 1. **Pick an issue.** Start with a [`good first issue`](https://github.com/rohitgollarahalli/querywise/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22). Most of them name the files to change and the test that shows it's done. Skip anything labeled `maintainer-led`: the design for those isn't settled yet.
-2. **Say you're on it.** Comment on the issue. The maintainer will assign it to you so two people don't do the same work. If you get stuck or run out of time, say so in the issue. That's fine.
+2. **Say you're on it.** Comment on the issue. The maintainer will assign it to you so two people don't do the same work. Please take one issue at a time (see [Etiquette](#etiquette)). If you get stuck or run out of time, say so in the issue. That's fine.
 3. **Get a working setup.** Either:
    - click **Code → Codespaces → Create codespace** on GitHub. You get Rust, clippy, rustfmt and Docker in the browser, with nothing to install; or
    - install Rust 1.88 or later with [rustup](https://rustup.rs/), then `git clone` your fork and `cargo build`.
@@ -48,6 +48,17 @@ The best place to start is the [Issues](https://github.com/rohitgollarahalli/que
 - Fixing typos or broken links
 - Improving documentation
 - Adding or improving tests
+
+### Etiquette
+
+- **One issue at a time.** Have one assigned issue at a time. Ask for the next once your PR for it is merged, or drop it with a comment so it can be reassigned. If two issues are linked, ask in the issue and we can assign both.
+- **Move on from starters.** `good first issue` is a good way to learn the codebase. After one or two, try a `help wanted` issue and leave the starters for newcomers.
+- **Search first.** Someone may have already reported it or be working on it.
+- **Talk before big changes.** New features, dependencies and design changes start as an issue.
+- **React instead of "+1".** A 👍 says the same thing without pinging everyone.
+- **Be patient.** A polite nudge after a week is fine. Please don't ping daily or send DMs.
+- **Stay with your PR.** If a PR goes quiet for two weeks, we may close it so someone else can take the issue. Ask and we'll reopen it when you're back.
+- **Using AI tools?** Read [AI_POLICY.md](AI_POLICY.md) first.
 
 ## Development setup
 
@@ -265,14 +276,7 @@ Keep the subject line under 72 characters. Use the body for details if needed.
 
 ## AI-assisted contributions
 
-AI tools are fine to use. The rules are the same as for any code you submit:
-
-- You must understand every line and be able to explain it in review.
-- Run the tests yourself. Do not rely on the tool saying they pass.
-- If AI wrote a substantial part of the change, say so in the PR description.
-- Never submit generated code you have not read and reviewed.
-
-Maintainers may close low-effort generated PRs without a long discussion.
+AI tools are fine to use, with a person in charge of every PR and comment. Read [AI_POLICY.md](AI_POLICY.md) before you start.
 
 ## Getting help
 
