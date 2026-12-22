@@ -1,23 +1,28 @@
 ## What changed
 
-<!-- A short summary of the change. -->
+<!-- One or two sentences: what does this PR change? -->
+
+Fixes #<issue number>
 
 ## Why
 
-<!-- The problem this solves. -->
+<!-- What problem does this solve? Skip if the issue already says it. -->
 
 ## How I tested it
 
-<!-- Commands you ran, and the new or changed tests. -->
+<!-- Commands you ran, and what you checked by hand.
+For a bug fix: how you saw the bug before, and how you confirmed it's gone.
+We can't review without this, so please fill it in. -->
 
-- [ ] `cargo fmt --check`
-- [ ] `cargo clippy --all-targets -- -D warnings`
-- [ ] `cargo test`
+## Checklist
 
-## Linked issue
+- [ ] I read every line of my change and can explain it
+- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` all pass, and I didn't edit existing tests just to make them pass
+- [ ] I read the code around my change and checked I didn't break anything nearby
+- [ ] I added or updated tests (a bug fix starts with a test that fails without the fix; docs-only changes can skip this)
+- [ ] If users will notice the change, I updated the README
 
-Fixes #
+## Security
 
-## AI assistance
-
-<!-- If AI tools wrote a substantial part of this, say so. You must understand and be able to explain every line. -->
+- [ ] My change doesn't touch safe mode / read-only checks, column masking, SQL building, the MCP server, API keys or network calls
+- [ ] If it does: it fails closed, a test covers that, no keys or passwords are logged, and any new dependency is explained ([Security](https://github.com/rohitgollarahalli/querywise/blob/main/CONTRIBUTING.md#security))

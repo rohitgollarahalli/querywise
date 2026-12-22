@@ -49,6 +49,17 @@ The best place to start is the [Issues](https://github.com/rohitgollarahalli/que
 - Improving documentation
 - Adding or improving tests
 
+### Etiquette
+
+- **One issue at a time.** Have one assigned issue at a time. Ask for the next once your PR for it is merged, or drop it with a comment so it can be reassigned. If two issues are linked, ask in the issue and we can assign both.
+- **Move on from starters.** `good first issue` is a good way to learn the codebase. After one or two, try a `help wanted` issue and leave the starters for newcomers.
+- **Search first.** Someone may have already reported it or be working on it.
+- **Talk before big changes.** New features, dependencies and design changes start as an issue.
+- **React instead of "+1".** A 👍 says the same thing without pinging everyone.
+- **Be patient.** A polite nudge after a week is fine. Please don't ping daily or send DMs.
+- **Stay with your PR.** If a PR goes quiet for two weeks, we may close it so someone else can take the issue. Ask and we'll reopen it when you're back.
+- **Using AI tools?** Read [AI_POLICY.md](AI_POLICY.md) first.
+
 ## Development setup
 
 ### Prerequisites
@@ -265,14 +276,7 @@ Keep the subject line under 72 characters. Use the body for details if needed.
 
 ## AI-assisted contributions
 
-AI tools are fine to use. The rules are the same as for any code you submit:
-
-- You must understand every line and be able to explain it in review.
-- Run the tests yourself. Do not rely on the tool saying they pass.
-- If AI wrote a substantial part of the change, say so in the PR description.
-- Never submit generated code you have not read and reviewed.
-
-Maintainers may close low-effort generated PRs without a long discussion.
+AI tools are fine to use, with a person in charge of every PR and comment. Read [AI_POLICY.md](AI_POLICY.md) before you start.
 
 ## Getting help
 
