@@ -49,6 +49,20 @@ enum Command {
         #[command(subcommand)]
         action: AuditCommand,
     },
+    /// Serve this database to AI agents over MCP (stdio). Always read-only.
+    Mcp(McpArgs),
+}
+
+#[derive(clap::Args)]
+struct McpArgs {
+    /// Path to SQLite database file
+    #[arg(short, long, conflicts_with = "url")]
+    file: Option<String>,
+
+    /// Database connection URL. Better: set QUERYWISE_URL, so the password
+    /// stays out of the process list.
+    #[arg(short, long, alias = "dsn")]
+    url: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -118,6 +132,42 @@ async fn main() -> Result<()> {
     }) = cli.command
     {
         return audit_tail(lines, follow, path);
+    }
+
+    if let Some(Command::Mcp(args)) = &cli.command {
+        let top_level = [
+            ("--url", cli.url.is_some()),
+            ("--file", cli.file.is_some()),
+            ("--execute", cli.execute.is_some()),
+            ("--allow-writes", cli.allow_writes),
+            ("--ai-provider", cli.ai_provider.is_some()),
+            ("--model", cli.model.is_some()),
+        ];
+        if let Some((flag, _)) = top_level.iter().find(|(_, set)| *set) {
+            return Err(anyhow::anyhow!(
+                "{flag} was given before `mcp`: options for the MCP server go after `mcp` \
+                 (only --file and --url). The MCP server is always read-only, so \
+                 --allow-writes and -e do not apply"
+            ));
+        }
+        let conn_url = if let Some(file) = &args.file {
+            format!("sqlite:{}", file)
+        } else if let Some(url) = &args.url {
+            url.clone()
+        } else {
+            match std::env::var("QUERYWISE_URL") {
+                Ok(u) if !u.trim().is_empty() => u,
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "Provide --file, --url or the QUERYWISE_URL environment variable\n\n\
+                         Examples:\n  \
+                         querywise mcp --file ./data.db\n  \
+                         QUERYWISE_URL=postgres://user:pass@localhost/mydb querywise mcp"
+                    ))
+                }
+            }
+        };
+        return querywise::mcp::run(conn_url).await;
     }
 
     let conn_url = if let Some(file) = &cli.file {

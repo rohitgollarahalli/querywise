@@ -112,13 +112,17 @@ QW_TEST_MYSQL_URL=mysql://user:pass@localhost/test \
 
 ```
 src/
-├── main.rs              # CLI entrypoint (clap): -u, -f, -e, --allow-writes, --ai-provider, --model
+├── main.rs              # CLI entrypoint (clap): -u, -f, -e, --allow-writes, --ai-provider, --model; `audit tail`, `mcp`
 ├── lib.rs               # Library crate; main.rs is a thin wrapper, tests use it too
 ├── app.rs               # Event loop, input handling, query orchestration
 ├── policy.rs            # Safe mode, layer 1: parse SQL, allow one read statement
 ├── config/
 │   ├── mod.rs           # TOML config (~/.config/querywise/config.toml), row cap, timeout
 │   └── connections.rs   # Saved connection strings (not used by the app yet)
+├── mcp/
+│   ├── mod.rs           # `querywise mcp`: startup checks, builds the Gate, serves over stdio
+│   ├── server.rs        # The three tools (rmcp); every call goes through the Gate
+│   └── reply.rs         # Size-bounded JSON replies, error codes, secret redaction
 ├── ai/
 │   ├── agent.rs         # generate_sql(), fix_query(), explain_query()
 │   └── provider.rs      # HTTP clients for Anthropic, OpenAI, Ollama, with timeouts

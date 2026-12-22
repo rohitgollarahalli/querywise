@@ -39,6 +39,8 @@ pub struct Gate {
     /// The person at the keyboard may switch masks off (the TUI only).
     unmask_allowed: bool,
     masks_off: AtomicBool,
+    /// Read-only mode cannot be switched off any more (see `pin_read_only`).
+    pinned: bool,
 }
 
 impl Gate {
@@ -57,6 +59,7 @@ impl Gate {
             mask_key: OnceLock::new(),
             unmask_allowed: false,
             masks_off: AtomicBool::new(false),
+            pinned: false,
         }
     }
 
@@ -173,8 +176,20 @@ impl Gate {
         self.db.is_read_only()
     }
 
+    /// Turns read-only mode on or off. A no-op when switching it off after
+    /// `pin_read_only`.
     pub fn set_read_only(&self, on: bool) {
+        if self.pinned && !on {
+            return;
+        }
         self.db.set_read_only(on);
+    }
+
+    /// Turns read-only mode on for good: later `set_read_only(false)` calls
+    /// do nothing. For programs (the MCP server) that must never write.
+    pub fn pin_read_only(&mut self) {
+        self.pinned = true;
+        self.db.set_read_only(true);
     }
 
     #[cfg(test)]
@@ -194,6 +209,11 @@ impl Gate {
     /// decision ran or error, `row_count` = tables found. The catalog
     /// statements themselves are not logged one by one.
     pub async fn schema(&self) -> Result<SchemaInfo> {
+        self.schema_as("schema").await
+    }
+
+    /// `schema()` with `who` written in the audit record instead of "schema".
+    pub async fn schema_as(&self, who: &str) -> Result<SchemaInfo> {
         self.check_unlocked()?;
         let mut writer = match &self.audit {
             Some(log) => Some(log.open()?),
@@ -211,7 +231,7 @@ impl Gate {
             }
         }
         if let Some(w) = writer.as_mut() {
-            let mut rec = AuditRecord::new("schema", None, "(schema read: tables and columns)");
+            let mut rec = AuditRecord::new(who, None, "(schema read: tables and columns)");
             rec.duration_ms = start.elapsed().as_millis() as u64;
             match &outcome {
                 Ok(s) => rec.row_count = Some(s.tables.len()),
@@ -341,6 +361,22 @@ impl Gate {
                 c.masked = m;
             }
         }
+    }
+
+    /// Writes one "blocked" line for a statement refused before it reached
+    /// `query` (for example one too long to analyse). Does nothing when
+    /// auditing is off. An error means the line could not be written.
+    pub fn audit_refusal(&self, sql: &str, who: &str, reason: &str) -> Result<(), AuditError> {
+        if let Some(log) = &self.audit {
+            let mut w = log.open().map_err(|e| match e {
+                AuditError::Unavailable { path, source } => {
+                    AuditError::RefusalNotLogged { path, source }
+                }
+                other => other,
+            })?;
+            w.write_refusal(&AuditRecord::new(who, None, sql).with_reason("blocked", reason))?;
+        }
+        Ok(())
     }
 
     /// While read-only mode is on, why `sql` would be refused (None if it is

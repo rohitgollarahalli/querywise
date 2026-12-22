@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 /// Every key config.toml may hold at the top level: the fields of
 /// [`AppConfig`]. Any other key stops all queries (see `load_file`).
-pub const KEYS: [&str; 15] = [
+pub const KEYS: [&str; 16] = [
     "anthropic_api_key",
     "openai_api_key",
     "ollama_url",
@@ -21,6 +21,7 @@ pub const KEYS: [&str; 15] = [
     "mask_filters",
     "mask_trusted_relations",
     "mask_trusted_functions",
+    "mcp",
 ];
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -63,6 +64,28 @@ pub struct AppConfig {
     /// Extra functions that only transform their arguments.
     #[serde(default)]
     pub mask_trusted_functions: Vec<String>,
+    /// Settings for `querywise mcp` only (the TUI and `-e` ignore them).
+    #[serde(default)]
+    pub mcp: McpConfig,
+}
+
+/// The `[mcp]` table: limits for the MCP server, lower than the TUI's
+/// because the reader is an AI agent with a context budget. They live here
+/// and not in flags: an MCP client's config file is often writable by the
+/// agent, this file is not. There is deliberately no key that makes the
+/// server write; an unknown key stops all queries.
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    /// Most rows one query returns. Missing or 0 means 200.
+    pub max_rows: Option<usize>,
+    /// Most bytes of text one cell keeps. Missing or 0 means 8192.
+    pub max_cell_bytes: Option<usize>,
+    /// Most bytes of cell text one result keeps, and the most bytes in any
+    /// tool reply. Missing or 0 means 131072.
+    pub max_result_bytes: Option<usize>,
+    /// Write the audit log. Missing means true (unlike the TUI).
+    pub audit: Option<bool>,
 }
 
 /// What `AppConfig::load_checked` found.
@@ -210,6 +233,33 @@ impl AppConfig {
             Some(n) if n > 0 => n,
             _ => crate::db::DEFAULT_MAX_RESULT_BYTES,
         }
+    }
+
+    pub fn resolved_mcp_max_rows(&self) -> usize {
+        match self.mcp.max_rows {
+            Some(n) if n > 0 => n,
+            _ => crate::mcp::DEFAULT_MCP_MAX_ROWS,
+        }
+    }
+
+    pub fn resolved_mcp_max_cell_bytes(&self) -> usize {
+        match self.mcp.max_cell_bytes {
+            Some(n) if n > 0 => n,
+            _ => crate::mcp::DEFAULT_MCP_MAX_CELL_BYTES,
+        }
+    }
+
+    pub fn resolved_mcp_max_result_bytes(&self) -> usize {
+        match self.mcp.max_result_bytes {
+            Some(n) if n > 0 => n,
+            _ => crate::mcp::DEFAULT_MCP_MAX_RESULT_BYTES,
+        }
+    }
+
+    /// Whether the MCP server writes the audit log. On unless `[mcp] audit =
+    /// false`.
+    pub fn resolved_mcp_audit(&self) -> bool {
+        self.mcp.audit.unwrap_or(true)
     }
 
     /// The validated masking policy; no rules means masking is off.
@@ -430,6 +480,12 @@ mod tests {
             mask_filters: Some(crate::mask::MaskFilters::Refuse),
             mask_trusted_relations: vec!["v".into()],
             mask_trusted_functions: vec!["f".into()],
+            mcp: McpConfig {
+                max_rows: Some(5),
+                max_cell_bytes: Some(6),
+                max_result_bytes: Some(7),
+                audit: Some(true),
+            },
         };
         let text = toml::to_string(&full).unwrap();
         let table: toml::Table = toml::from_str(&text).unwrap();
@@ -442,6 +498,57 @@ mod tests {
         let c = AppConfig::load_file(&p).unwrap();
         assert_eq!(c.max_result_bytes, Some(4));
         assert!(c.resolved_masks().unwrap().is_active());
+    }
+
+    #[test]
+    fn mcp_table_parses_and_defaults_are_tight() {
+        let c = AppConfig::default();
+        assert_eq!(c.resolved_mcp_max_rows(), 200);
+        assert_eq!(c.resolved_mcp_max_cell_bytes(), 8192);
+        assert_eq!(c.resolved_mcp_max_result_bytes(), 131_072);
+        assert!(c.resolved_mcp_audit());
+        let c: AppConfig = toml::from_str(
+            "[mcp]\nmax_rows = 0\nmax_cell_bytes = 0\nmax_result_bytes = 0\naudit = false\n",
+        )
+        .unwrap();
+        assert_eq!(c.resolved_mcp_max_rows(), 200);
+        assert_eq!(c.resolved_mcp_max_cell_bytes(), 8192);
+        assert_eq!(c.resolved_mcp_max_result_bytes(), 131_072);
+        assert!(!c.resolved_mcp_audit());
+        let c: AppConfig =
+            toml::from_str("[mcp]\nmax_rows = 7\nmax_cell_bytes = 9\nmax_result_bytes = 4096\n")
+                .unwrap();
+        assert_eq!(c.resolved_mcp_max_rows(), 7);
+        assert_eq!(c.resolved_mcp_max_cell_bytes(), 9);
+        assert_eq!(c.resolved_mcp_max_result_bytes(), 4096);
+        assert!(c.resolved_mcp_audit());
+        // The top-level caps are independent of the [mcp] ones.
+        assert_eq!(c.resolved_max_rows(), 1000);
+    }
+
+    #[test]
+    fn a_bad_mcp_table_stops_all_queries() {
+        let p = scratch("mcpbad");
+        std::fs::write(&p, "[mcp]\nmax_rows = 5\naudit = true\n").unwrap();
+        assert!(AppConfig::load_file(&p).is_ok());
+        for bad in [
+            "[mcp]\nmax_row = 5\n",
+            "[mpc]\nmax_rows = 5\n",
+            "[mcp]\nread_only = false\n",
+            "[mcp]\nallow_writes = true\n",
+            "mcp = 5\n",
+            "[mcp]\nmax_rows = -1\n",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let e = AppConfig::load_file(&p).unwrap_err();
+            assert!(e.contains("runs no queries"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn keys_has_sixteen_entries() {
+        assert_eq!(KEYS.len(), 16);
+        assert!(KEYS.contains(&"mcp"));
     }
 
     #[test]

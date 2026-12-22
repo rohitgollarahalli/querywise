@@ -808,3 +808,59 @@ fn format_line_strips_bidi_and_other_format_characters() {
     }
     assert!(out.contains("gnirts") && out.contains("x y"), "{out}");
 }
+
+#[tokio::test]
+async fn schema_as_writes_the_given_who_and_schema_keeps_its_own() {
+    let dir = Scratch::new("schemaas");
+    let log = dir.path("audit.jsonl");
+    let gate = seeded(&dir, Some(&log)).await;
+    gate.schema_as("mcp").await.unwrap();
+    gate.schema().await.unwrap();
+    let r = all_records(&log);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[0].who, "mcp");
+    assert_eq!(r[1].who, "schema");
+}
+
+#[tokio::test]
+async fn a_pinned_gate_stays_read_only_and_still_audits_the_refusal() {
+    let dir = Scratch::new("pinned");
+    let log = dir.path("audit.jsonl");
+    let mut gate = seeded(&dir, Some(&log)).await;
+    gate.pin_read_only();
+    gate.set_read_only(false);
+    assert!(gate.is_read_only());
+    assert!(gate.query("DELETE FROM t", "mcp").await.is_err());
+    let r = all_records(&log);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].decision, "blocked");
+    assert_eq!(r[0].who, "mcp");
+    // Without the pin the same call does turn read-only off.
+    let dir2 = Scratch::new("unpinned");
+    let g2 = seeded(&dir2, None).await;
+    g2.set_read_only(false);
+    assert!(!g2.is_read_only());
+}
+
+#[tokio::test]
+async fn audit_refusal_writes_one_blocked_line_and_errors_on_an_unwritable_log() {
+    let dir = Scratch::new("auditrefusal");
+    let log = dir.path("audit.jsonl");
+    let gate = seeded(&dir, Some(&log)).await;
+    gate.audit_refusal("SELECT 1", "mcp", "statement too long")
+        .unwrap();
+    let r = all_records(&log);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].decision, "blocked");
+    assert_eq!(r[0].who, "mcp");
+    assert_eq!(r[0].reason.as_deref(), Some("statement too long"));
+
+    let dir2 = Scratch::new("auditrefusal2");
+    std::fs::write(dir2.path("file"), "x").unwrap();
+    let bad = seeded(&dir2, Some(&dir2.path("file").join("a.jsonl"))).await;
+    assert!(bad.audit_refusal("SELECT 1", "mcp", "x").is_err());
+    // Audit off: nothing to write, no error.
+    let dir3 = Scratch::new("auditrefusal3");
+    let off = seeded(&dir3, None).await;
+    off.audit_refusal("SELECT 1", "mcp", "x").unwrap();
+}

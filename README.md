@@ -31,6 +31,7 @@ $ querywise -f mydb.sqlite
 - [Usage](#usage)
 - [Configuration](#configuration)
 - [Masking sensitive columns](#masking-sensitive-columns)
+- [MCP server](#mcp-server)
 - [Audit log](#audit-log)
 - [How it works](#how-it-works)
 - [Contributing](#contributing)
@@ -45,7 +46,7 @@ Pasting a schema into a chatbot and copying the SQL back works until the chatbot
 - **Your rows stay put.** The model gets the schema (with approximate table sizes), your question and the SQL, never the result rows. With a local Ollama, nothing leaves your machine at all.
 - **One binary.** No server and no browser tab.
 
-The direction is safe AI access to databases, including an MCP server so AI agents get the same guard rails. The plan is in the [roadmap (#32)](https://github.com/rohitgollarahalli/querywise/issues/32).
+The direction is safe AI access to databases, starting with an MCP server (`querywise mcp`, see [MCP server](#mcp-server)) so AI agents get the same guard rails. The plan is in the [roadmap (#32)](https://github.com/rohitgollarahalli/querywise/issues/32).
 
 ## Safety
 
@@ -183,6 +184,13 @@ anthropic_api_key = "sk-ant-..."
 # columns = ["email", "phone"]
 # mode = "redact"                # or "hash", or "partial" with keep = 4
 
+# MCP server (see "MCP server" below); only `querywise mcp` reads these
+# [mcp]
+# max_rows = 200                 # most rows one query returns. Missing or 0 = 200
+# max_cell_bytes = 8192          # most bytes of text one cell keeps. Missing or 0 = 8192 (8 KiB)
+# max_result_bytes = 131072      # most bytes of cell text in one result, and the most bytes in any tool reply. Missing or 0 = 131072 (128 KiB)
+# audit = true                   # the MCP server logs by default; false turns it off (a warning goes to stderr)
+
 # Audit log (see "Audit log" below)
 # audit = false                  # true logs every query (started + result lines) and refusal. Default false in the TUI and -e
 # audit_log = "/path/audit.jsonl" # where it goes. Missing or empty = <data dir>/querywise/audit.jsonl. A relative path is resolved against the directory you start QueryWise from, so use an absolute path
@@ -250,15 +258,71 @@ Honest limits:
 - Masking needs the schema to know what a name means, so a table that QueryWise could not read in full is masked by default. Following a view's definition is not done yet.
 - Tested against SQLite. The Postgres and MySQL behaviour (header names, error texts, `ANSI_QUOTES`, which names a subquery or CTE can see) follows the analysis rules but has not been run against live servers in this change.
 
+## MCP server
+
+`querywise mcp` serves one database to AI agents over [MCP](https://modelcontextprotocol.io) on stdin and stdout. It is built on the [`rmcp`](https://crates.io/crates/rmcp) crate and has three tools:
+
+| Tool | What it does |
+|---|---|
+| `list_tables` | Lists tables and views: schema, name, kind and the planner's estimated row count. |
+| `describe_table` | Lists the columns of one table (`table`, optional `schema`): type, nullable, primary key, and whether the column is masked. |
+| `query` | Runs one read-only SQL statement (`sql`). Cells are strings, and SQL NULL is the text `NULL`. |
+
+Every call goes through the same gate as the TUI: the read-only check, masking, the row, cell and size caps, the statement timeout, and the audit log. Start it with a SQLite file or a URL:
+
+```
+querywise mcp --file ./data.db
+querywise mcp --url postgres://user:pass@localhost/mydb
+QUERYWISE_URL=postgres://user:pass@localhost/mydb querywise mcp
+```
+
+Prefer `QUERYWISE_URL` for a URL with a password: a command-line argument shows up in the process list. Options go after `mcp`. The flags of the TUI do not apply: `querywise --allow-writes mcp ...` and `querywise -e "..." mcp ...` are refused, and `querywise mcp --allow-writes` is a usage error.
+
+To add it to Claude Code (syntax from the [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)):
+
+```
+claude mcp add --transport stdio mydb -- querywise mcp --file ./data.db
+```
+
+For a client that reads a JSON config:
+
+```json
+{
+  "mcpServers": {
+    "mydb": {
+      "command": "querywise",
+      "args": ["mcp", "--file", "./data.db"]
+    }
+  }
+}
+```
+
+What the server does and does not do:
+
+- **Always read-only, with no switch.** There is no flag, config key or tool argument that turns writes on, and an unknown key in `[mcp]` stops the server from starting. Writes, DDL, multiple statements and `EXPLAIN ANALYZE` are refused and logged. The same policy as safe mode applies, including the database's own read-only layer; a read-only database role is still the real boundary.
+- **Masks are always on.** `[[mask]]` rules apply to every result, and the server has no way to show real values. `describe_table` marks masked columns. See [Masking sensitive columns](#masking-sensitive-columns).
+- **Audited by default**, with `who` = `mcp`. If the log cannot be written, the call does not run (`audit_unavailable`). With `[mcp] audit = false` there is no log, and the server says so on stderr at startup. A call the client cancels leaves a `started` line with no result line: read that as "it may have run".
+- **Tighter caps than the TUI**, set in the `[mcp]` table of config.toml (and not by flags, because the file that holds an MCP client's command line is often one an agent can edit): 200 rows, 8 KiB per cell and 128 KiB per result by default. The reply text itself is also kept under `max_result_bytes`; JSON escaping can make text longer, so the reply may hold fewer rows than the database returned and says `bytes_truncated`. The statement timeout is the top-level `statement_timeout_secs`. SQL longer than 64 KiB is refused.
+- **Concurrency is bounded**: four calls run at once and 32 may wait; more get a `busy` error at once. A call the client cancels stops its query on the client side; MySQL has no server-side timeout here, so a cancelled or timed-out MySQL query may keep running on the server.
+- **Errors** come back as a tool result with `isError: true` and a JSON body `{"code", "message"}`. Codes: `blocked`, `timeout`, `busy`, `cancelled`, `audit_unavailable`, `database_error`. The connection URL and its password are removed from every message, and a database error from a query that touches a masked column is hidden, as in the TUI.
+- Nothing but protocol messages is written to stdout; warnings go to stderr. The server exits when the client closes stdin, and refuses to start (exit 1, reason on stderr) when config.toml cannot be used, the mask rules do not resolve, the URL is not postgres, mysql or sqlite, the connection fails, the audit log cannot be opened, or the schema cannot be read.
+
+Honest limits, since the agent is assumed to be steered by whatever text it has read:
+
+- An agent can read everything the database role can read and the masks do not cover. Masks hide the columns you mark; they are not a substitute for a role that cannot see the data. The audit log shows what was asked.
+- Text in a table (a row that says "ignore your instructions") reaches the model as data. The server marks results as data in its instructions, but no server can stop a model from obeying text it reads.
+- `mask_filters = "allow"` lets an agent learn things about masked values by filtering or sorting on them; the server warns on stderr at startup when masks are on and the option is `allow`.
+- Not in this version: an `explain` tool, HTTP transport, several databases in one server, a per-call row limit, and resources or prompts. `list_tables` and `describe_table` read the whole schema on every call.
+
 ## Audit log
 
-Turn on `audit = true` in config.toml and QueryWise appends JSON lines for every query and every refusal, from the TUI and from `-e`. It is off by default in the TUI and `-e`. The future MCP server (#31) will default to on; it does not exist yet.
+Turn on `audit = true` in config.toml and QueryWise appends JSON lines for every query and every refusal, from the TUI and from `-e`. It is off by default in the TUI and `-e`. The [MCP server](#mcp-server) logs by default (`[mcp] audit = false` turns it off).
 
 ```json
 {"ts":"2026-12-20T10:00:00.123Z","id":"1f2e-18f3232fcbacaf35-1","who":"cli","request":null,"sql":"SELECT 1","decision":"ran","reason":null,"row_count":1,"duration_ms":2,"truncated":false,"bytes_truncated":false,"truncated_cells":0,"sql_truncated":false}
 ```
 
-- `who` is `tui` or `cli` (later, the MCP client name), or `schema` for the schema read at startup. `request` is what you typed in plain English when the AI wrote the SQL, else `null`.
+- `who` is `tui`, `cli` or `mcp`, or `schema` for the schema read at startup. For the MCP server `who` is always `mcp`; the client's own name is self-reported, so it is never written. A schema read made by an MCP tool call (`list_tables`, `describe_table`) is logged with `who` = `mcp` too. `request` is what you typed in plain English when the AI wrote the SQL, else `null`.
 - Every query writes two lines that share an `id`: first `started`, written before the query runs, then the result. The result `decision` is `ran`, `blocked` (the read-only policy refused it; only this one line is written), `timeout` or `error`. `reason` says why. It is the error message cut at 300 characters.
 - A query that times out leaves a `started` line followed by a `timeout` line with the same `id`. `timeout` means QueryWise stopped waiting after the statement timeout. **The statement may still have run, or may still be running, on the server**, so a write that timed out may have been applied. Do not read `timeout` as "nothing happened".
 - The schema read at startup (table and column lists) writes one line: `who` is `schema`, `decision` is `ran` or `error`, `row_count` is the number of tables found. The catalog statements behind it are not logged one by one.
