@@ -39,6 +39,21 @@ impl ToolFail {
             return Self::new("blocked", redact(&e.to_string(), secrets));
         }
         if let Some(q) = e.downcast_ref::<QueryError>() {
+            if let QueryError::Timeout { after } = q {
+                // Not the TUI's text: this server cannot write, so "a write
+                // may still be applied" would only mislead an agent.
+                let t = if after.subsec_nanos() == 0 {
+                    format!("{} s", after.as_secs())
+                } else {
+                    format!("{} ms", after.as_millis())
+                };
+                return Self::new(
+                    "timeout",
+                    format!(
+                        "query timed out after {t} and the call was given up on; this server is read-only, so nothing was changed. Try a narrower query (a WHERE clause or a LIMIT)"
+                    ),
+                );
+            }
             let code = match q {
                 QueryError::MaskedColumn(_) => "blocked",
                 QueryError::Timeout { .. } => "timeout",
@@ -171,7 +186,15 @@ pub fn encode_rows(result: &QueryResult, max_bytes: usize) -> String {
         rows.push_str(&piece);
         count += 1;
     }
-    envelope(&rows, count, cut)
+    let mut text = envelope(&rows, count, cut);
+    if cut && count == 0 && !result.rows.is_empty() {
+        // One row alone is over the budget: say how to fix the query.
+        text.pop();
+        text.push_str(
+            ",\"hint\":\"a single row is larger than the reply limit; select fewer or shorter columns, for example substr(col, 1, 200)\"}",
+        );
+    }
+    text
 }
 
 /// Builds a JSON array of at most `budget` bytes from `items`, returning the

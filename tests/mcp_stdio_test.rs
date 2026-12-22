@@ -733,6 +733,14 @@ fn parallel_calls_all_get_their_own_reply() {
         }
     }
     assert!(busy > 0);
+    // Every busy refusal is audited, with the SQL.
+    let log = dir.audit();
+    let busy_lines = log.iter().filter(|r| r["decision"] == "busy").count();
+    assert_eq!(busy_lines, busy, "{log:?}");
+    assert!(log
+        .iter()
+        .filter(|r| r["decision"] == "busy")
+        .all(|r| r["sql"] == slow && r["who"] == "mcp"));
     let (err, v) = c.tool(300, "query", json!({"sql":"SELECT 1"}));
     assert!(!err, "{v}");
     c.finish();
@@ -776,11 +784,12 @@ fn a_slow_query_times_out_and_a_cancel_frees_the_server() {
         .collect();
     assert_eq!(started.len(), 1, "{log:?}");
     let id = &started[0]["id"];
-    assert!(
-        !log.iter()
-            .any(|r| &r["id"] == id && r["decision"] != "started"),
-        "a cancelled call must leave a started line with no result: {log:?}"
-    );
+    let closing: Vec<&Value> = log
+        .iter()
+        .filter(|r| &r["id"] == id && r["decision"] != "started")
+        .collect();
+    assert_eq!(closing.len(), 1, "{log:?}");
+    assert_eq!(closing[0]["decision"], "cancelled", "{log:?}");
     c.finish();
 }
 
@@ -814,4 +823,120 @@ fn no_source_under_mcp_has_a_second_path_or_prints() {
             }
         }
     }
+}
+
+#[test]
+fn refusals_before_the_run_are_audited() {
+    let dir = Dir::new("refusals");
+    let db = seed(&dir);
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    c.call(2, "no_such_tool", json!({"sql": "SELECT secret_marker_1"}));
+    c.call(3, "query", json!({}));
+    c.call(4, "query", json!({"sql": 5}));
+    c.call(5, "describe_table", json!({"table": 7}));
+    for id in 2..=5 {
+        let r = c.reply(id);
+        let refused = !r["error"].is_null() || r["result"]["isError"] == true;
+        assert!(refused, "{r}");
+    }
+    let log = dir.audit();
+    let invalid: Vec<&Value> = log.iter().filter(|r| r["decision"] == "invalid").collect();
+    assert_eq!(invalid.len(), 4, "{log:?}");
+    assert!(invalid.iter().all(|r| r["who"] == "mcp"));
+    let reasons: Vec<String> = invalid
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r.starts_with("no_such_tool")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|r| r.starts_with("describe_table")),
+        "{reasons:?}"
+    );
+    assert!(
+        invalid
+            .iter()
+            .any(|r| r["sql"].as_str().unwrap().contains("secret_marker_1")),
+        "{log:?}"
+    );
+    c.finish();
+}
+
+#[test]
+fn small_fixes_timeout_text_main_schema_wide_row_and_cap_limits() {
+    let dir = Dir::new("minor");
+    let db = seed(&dir);
+    dir.config("statement_timeout_secs = 1\n[mcp]\nmax_result_bytes = 2048\n");
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    // describe_table accepts "main" on SQLite.
+    let (err, v) = c.tool(2, "describe_table", json!({"table": "t", "schema": "main"}));
+    assert!(!err, "{v}");
+    assert_eq!(v["columns"].as_array().unwrap().len(), 2);
+    // A row wider than the reply budget gets a hint.
+    let (err, v) = c.tool(
+        3,
+        "query",
+        json!({"sql": "SELECT printf('%5000s', 'x') AS a"}),
+    );
+    assert!(!err, "{v}");
+    assert_eq!(v["row_count"], 0);
+    assert!(v["hint"].as_str().unwrap().contains("fewer"), "{v}");
+    // The timeout text does not talk about writes.
+    let slow =
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT count(*) FROM c";
+    let (err, v) = c.tool(4, "query", json!({"sql": slow}));
+    assert!(err);
+    assert_eq!(v["code"], "timeout");
+    let m = v["message"].as_str().unwrap();
+    assert!(!m.contains("write may"), "{m}");
+    assert!(m.contains("read-only"), "{m}");
+    c.finish();
+
+    // Caps above the maximum stop the server.
+    for bad in [
+        "max_rows = 10001",
+        "max_cell_bytes = 2000000",
+        "max_result_bytes = 9000000000000000000",
+    ] {
+        dir.config(&format!("[mcp]\n{bad}\n"));
+        let o = run(&dir, &["mcp", "--file", &db]);
+        assert_eq!(o.status.code(), Some(1), "{bad}");
+        assert!(o.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("highest allowed"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_call_cancelled_while_waiting_for_a_slot_is_audited() {
+    let dir = Dir::new("waitcancel");
+    let db = seed(&dir);
+    dir.config("statement_timeout_secs = 25\n");
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    let slow =
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT count(*) FROM c";
+    for i in 0..4u64 {
+        c.call(10 + i, "query", json!({"sql": slow}));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    c.call(20, "query", json!({"sql": "SELECT 'waiting_marker'"}));
+    std::thread::sleep(Duration::from_millis(300));
+    c.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":20,"reason":"test"}}));
+    std::thread::sleep(Duration::from_millis(500));
+    let log = dir.audit();
+    let ours: Vec<&Value> = log
+        .iter()
+        .filter(|r| r["sql"] == "SELECT 'waiting_marker'")
+        .collect();
+    assert_eq!(ours.len(), 1, "{log:?}");
+    assert_eq!(ours[0]["decision"], "cancelled");
+    assert!(ours[0]["reason"].as_str().unwrap().contains("waiting"));
+    c.finish();
 }

@@ -29,6 +29,12 @@ pub const DEFAULT_MCP_MAX_CELL_BYTES: usize = 8 * 1024;
 /// Most bytes of cell text one result keeps, and of any tool reply.
 pub const DEFAULT_MCP_MAX_RESULT_BYTES: usize = 128 * 1024;
 
+/// Highest values `[mcp]` accepts. A config above them is refused at start,
+/// so a typo cannot turn the caps off.
+pub const MAX_MCP_MAX_ROWS: usize = 10_000;
+pub const MAX_MCP_MAX_CELL_BYTES: usize = 1024 * 1024;
+pub const MAX_MCP_MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+
 /// The tools, in the order `tools/list` returns them.
 pub const TOOL_NAMES: [&str; 3] = ["describe_table", "list_tables", "query"];
 
@@ -72,6 +78,10 @@ async fn build(conn_url: &str, secrets: Vec<String>) -> Result<QwServer> {
         return Err(anyhow::anyhow!("{m}"));
     }
     let config = loaded.config;
+    config
+        .mcp
+        .check_limits()
+        .map_err(|m| anyhow::anyhow!("{m}"))?;
     let masks = config.resolved_masks().map_err(|e| {
         anyhow::anyhow!(
             "Cannot use the mask rules: {e}. QueryWise runs no queries until they are fixed."

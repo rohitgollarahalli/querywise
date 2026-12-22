@@ -88,6 +88,35 @@ pub struct McpConfig {
     pub audit: Option<bool>,
 }
 
+impl McpConfig {
+    /// Refuses a cap above its maximum, with the key and the limit named.
+    pub fn check_limits(&self) -> Result<(), String> {
+        let checks = [
+            ("max_rows", self.max_rows, crate::mcp::MAX_MCP_MAX_ROWS),
+            (
+                "max_cell_bytes",
+                self.max_cell_bytes,
+                crate::mcp::MAX_MCP_MAX_CELL_BYTES,
+            ),
+            (
+                "max_result_bytes",
+                self.max_result_bytes,
+                crate::mcp::MAX_MCP_MAX_RESULT_BYTES,
+            ),
+        ];
+        for (key, value, max) in checks {
+            if let Some(v) = value {
+                if v > max {
+                    return Err(format!(
+                        "[mcp] {key} = {v} is above the highest allowed value, {max}. QueryWise runs no queries until it is lowered."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What `AppConfig::load_checked` found.
 pub struct LoadedConfig {
     pub config: AppConfig,
@@ -524,6 +553,27 @@ mod tests {
         assert!(c.resolved_mcp_audit());
         // The top-level caps are independent of the [mcp] ones.
         assert_eq!(c.resolved_max_rows(), 1000);
+    }
+
+    #[test]
+    fn mcp_caps_above_the_maximum_are_refused() {
+        let ok: AppConfig = toml::from_str(
+            "[mcp]\nmax_rows = 10000\nmax_cell_bytes = 1048576\nmax_result_bytes = 8388608\n",
+        )
+        .unwrap();
+        assert!(ok.mcp.check_limits().is_ok());
+        for bad in [
+            "max_rows = 10001",
+            "max_cell_bytes = 1048577",
+            "max_result_bytes = 9000000000000000000",
+        ] {
+            let c: AppConfig = toml::from_str(&format!("[mcp]\n{bad}\n")).unwrap();
+            let e = c.mcp.check_limits().unwrap_err();
+            assert!(
+                e.contains(bad.split(' ').next().unwrap()) && e.contains("highest"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqlitePoolOptions, SqliteRow};
 use sqlx::{AnyPool, Column, Executor, IntoArguments, Row, SqlitePool, TypeInfo, ValueRef};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Default cap on rows returned by one query.
@@ -67,14 +68,46 @@ struct ReadOnlyGuard<DB: sqlx::Database> {
     conn: Option<PoolConnection<DB>>,
     armed: bool,
     close_on_drop: bool,
+    /// SQLite only: the raw handle, to interrupt a statement that is still
+    /// running when the run is dropped.
+    interrupt: Option<SqliteInterrupt>,
+    /// Counts connections whose interrupted statement has not yet stopped.
+    draining: Arc<AtomicUsize>,
+}
+
+/// The raw SQLite connection handle, used for nothing but
+/// `sqlite3_interrupt`, which SQLite documents as safe to call from any
+/// thread while the connection is open. It is only used while the guard
+/// still owns the pooled connection, which keeps the handle open.
+struct SqliteInterrupt(std::ptr::NonNull<libsqlite3_sys::sqlite3>);
+
+// SAFETY: see the type's documentation; the pointer is never dereferenced
+// by this code, only passed to the thread-safe `sqlite3_interrupt`.
+unsafe impl Send for SqliteInterrupt {}
+
+impl SqliteInterrupt {
+    fn fire(&self) {
+        // SAFETY: the connection is open (the guard owns it) and
+        // `sqlite3_interrupt` may be called from any thread.
+        unsafe { libsqlite3_sys::sqlite3_interrupt(self.0.as_ptr()) }
+    }
+}
+
+/// The raw handle of `conn` when it is a SQLite connection.
+async fn sqlite_interrupt_of<C: std::any::Any>(conn: &mut C) -> Option<SqliteInterrupt> {
+    let sqlite = (conn as &mut dyn std::any::Any).downcast_mut::<sqlx::SqliteConnection>()?;
+    let mut handle = sqlite.lock_handle().await.ok()?;
+    std::ptr::NonNull::new(handle.as_raw_handle().as_ptr()).map(SqliteInterrupt)
 }
 
 impl<DB: sqlx::Database> ReadOnlyGuard<DB> {
-    fn new(conn: PoolConnection<DB>, close_on_drop: bool) -> Self {
+    fn new(conn: PoolConnection<DB>, close_on_drop: bool, draining: Arc<AtomicUsize>) -> Self {
         Self {
             conn: Some(conn),
             armed: true,
             close_on_drop,
+            interrupt: None,
+            draining,
         }
     }
     fn conn(&mut self) -> &mut DB::Connection {
@@ -87,11 +120,43 @@ impl<DB: sqlx::Database> ReadOnlyGuard<DB> {
 
 impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
     fn drop(&mut self) {
-        if let Some(mut c) = self.conn.take() {
-            if self.armed && self.close_on_drop {
-                c.close_on_drop();
-            }
+        let Some(mut c) = self.conn.take() else {
+            return;
+        };
+        if !self.armed {
+            return;
         }
+        if self.close_on_drop {
+            c.close_on_drop();
+        }
+        // A SQLite statement does not stop when the future that awaits it is
+        // dropped: it keeps stepping on sqlx's worker thread. Interrupt it,
+        // and keep the connection (on a thread of its own, since a drop
+        // cannot wait) until the worker is idle again, so `wait_drained` can
+        // tell when the work has really ended.
+        let Some(interrupt) = self.interrupt.take() else {
+            return;
+        };
+        interrupt.fire();
+        let draining = self.draining.clone();
+        draining.fetch_add(1, Ordering::SeqCst);
+        let rt = tokio::runtime::Handle::try_current().ok();
+        std::thread::spawn(move || {
+            if let Some(rt) = rt {
+                rt.block_on(async {
+                    // Waits for the worker to finish the interrupted step.
+                    if let Some(sqlite) =
+                        (&mut *c as &mut dyn std::any::Any).downcast_mut::<sqlx::SqliteConnection>()
+                    {
+                        let _ = sqlite.lock_handle().await;
+                    }
+                    drop(c);
+                });
+            } else {
+                drop(c);
+            }
+            draining.fetch_sub(1, Ordering::SeqCst);
+        });
     }
 }
 
@@ -298,6 +363,8 @@ pub struct Database {
     timeout_ms: AtomicU64,
     max_cell_bytes: AtomicUsize,
     max_result_bytes: AtomicUsize,
+    /// Interrupted SQLite statements whose worker has not yet gone idle.
+    draining: Arc<AtomicUsize>,
 }
 
 impl Database {
@@ -347,6 +414,7 @@ impl Database {
             timeout_ms: AtomicU64::new(millis_saturating(DEFAULT_STATEMENT_TIMEOUT)),
             max_cell_bytes: AtomicUsize::new(DEFAULT_MAX_CELL_BYTES),
             max_result_bytes: AtomicUsize::new(DEFAULT_MAX_RESULT_BYTES),
+            draining: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -368,6 +436,16 @@ impl Database {
             .store(max_cell_bytes.max(1), Ordering::SeqCst);
         self.max_result_bytes
             .store(max_result_bytes.max(1), Ordering::SeqCst);
+    }
+
+    /// Waits (at most 10 s) until every SQLite statement that was timed out
+    /// or dropped has really stopped. After a timeout or a cancel the call
+    /// returns at once; this is for callers that count real work.
+    pub async fn wait_drained(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.draining.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -472,7 +550,8 @@ impl Database {
             sqlx::Error::PoolTimedOut => anyhow::Error::from(QueryError::Busy),
             other => other.into(),
         })?;
-        let mut guard = ReadOnlyGuard::new(conn, !self.in_memory);
+        let mut guard = ReadOnlyGuard::new(conn, !self.in_memory, self.draining.clone());
+        guard.interrupt = sqlite_interrupt_of(guard.conn()).await;
         // If the timeout fires, the inner future is dropped and the guard
         // stays armed, so the connection is closed instead of pooled.
         let fetched = tokio::time::timeout(
