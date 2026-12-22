@@ -202,3 +202,28 @@ async fn comment_and_case_tricks_cannot_hide_a_write_in_read_only_mode() {
     }
     assert_eq!(count(&db).await, "2");
 }
+
+#[tokio::test]
+async fn transaction_control_is_refused_in_read_only_mode() {
+    // Issue #58. Sources are in `blocks_transaction_control` in src/policy.rs.
+    let tmp = TempDb::new("txn");
+    let db = seeded(&tmp).await;
+    db.set_read_only(true);
+
+    for sql in [
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "BEGIN IMMEDIATE",
+        "SAVEPOINT s",
+        "RELEASE s",
+    ] {
+        let err = db.execute_query(sql).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<querywise::policy::PolicyError>()
+                .is_some(),
+            "{sql}: {err:#}"
+        );
+    }
+    assert_eq!(count(&db).await, "2");
+}

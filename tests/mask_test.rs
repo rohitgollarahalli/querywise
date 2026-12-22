@@ -1608,3 +1608,51 @@ async fn virtual_tables_that_cannot_be_classified_are_masked_whole() {
         .unwrap();
     assert_eq!(r.rows[0][0], "ft2", "{r:?}");
 }
+
+/// Round 10, I1: only the shadow tables SQLite itself reports count as the
+/// text of an FTS table. An ordinary table called `<fts>_content` does not.
+#[tokio::test]
+async fn a_table_named_like_a_shadow_table_does_not_unmask_an_fts_table() {
+    let d = Dir::new("r10-fake-shadow");
+    let setup = [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+        "INSERT INTO users VALUES (101, 'alice', 'alice@secret.io'), (202, 'bob', 'bob@secret.io')",
+        "CREATE VIRTUAL TABLE fa USING fts5(name, email, conten='users', content_rowid='id')",
+        "INSERT INTO fa(fa) VALUES ('rebuild')",
+        "CREATE TABLE fa_content (x)",
+        "CREATE VIRTUAL TABLE fb USING fts5(name, email,\n -- c\n content='users', content_rowid='id')",
+        "INSERT INTO fb(fb) VALUES ('rebuild')",
+        "CREATE TABLE fb_content (x)",
+        "CREATE VIRTUAL TABLE fz USING fts5(name, email, conten='users', content_rowid='id')",
+        "INSERT INTO fz(fz) VALUES ('rebuild')",
+        "CREATE VIRTUAL TABLE cf USING fts5(title)",
+        "INSERT INTO cf VALUES ('open text')",
+        "CREATE VIRTUAL TABLE cf4 USING fts4(title)",
+        "INSERT INTO cf4 VALUES ('open text')",
+    ];
+    let rules = "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n";
+    let g = gate_on(&d, &setup, rules).await;
+    for sql in [
+        "SELECT * FROM fa",
+        "SELECT * FROM fb",
+        "SELECT * FROM fz",
+        "SELECT email FROM fa WHERE fa MATCH 'email:bob*'",
+    ] {
+        no_secret(&g, sql).await;
+        if let Ok(r) = g.query(sql, "t").await {
+            assert!(
+                !format!("{:?}", r.rows).contains("bob")
+                    && !format!("{:?}", r.rows).contains("alice"),
+                "{sql}: {r:?}"
+            );
+        }
+    }
+    // Own-text FTS tables with no masked column stay clear.
+    for sql in [
+        "SELECT title FROM cf WHERE cf MATCH 'open'",
+        "SELECT title FROM cf4 WHERE cf4 MATCH 'open'",
+    ] {
+        let r = g.query(sql, "t").await.unwrap();
+        assert_eq!(r.rows[0][0], "open text", "{sql}: {r:?}");
+    }
+}

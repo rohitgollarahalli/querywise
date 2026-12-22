@@ -39,6 +39,10 @@ pub(crate) struct VirtualDef {
     /// no other option that could be read as `content`): a contentless
     /// table, which keeps no text.
     pub contentless: bool,
+    /// An option that FTS5 could read as `content` is there but not once
+    /// and spelled out (`conten=`, `c=`, or two of them): where the text
+    /// comes from is not known.
+    pub content_unclear: bool,
 }
 
 /// `sql` as characters, with comments (`-- ..` to the end of the line,
@@ -163,6 +167,7 @@ pub(crate) fn parse_virtual(sql: &str) -> Option<VirtualDef> {
     }
     let mut content = None;
     let mut contentless = false;
+    let mut content_unclear = false;
     if i < chars.len() {
         if chars[i] != '(' {
             return None;
@@ -211,6 +216,8 @@ pub(crate) fn parse_virtual(sql: &str) -> Option<VirtualDef> {
                 }
             }
         }
+        content_unclear =
+            !seen.is_empty() && !matches!(seen.as_slice(), [(k, _)] if k == "content");
         if let [(k, v)] = seen.as_slice() {
             if k == "content" {
                 // `content=''` is a contentless table: nothing to read.
@@ -223,11 +230,13 @@ pub(crate) fn parse_virtual(sql: &str) -> Option<VirtualDef> {
         module,
         content,
         contentless,
+        content_unclear,
     })
 }
 
-/// The ordinary table `<name>_content`, a shadow table of the virtual table
-/// `name`, is there: the virtual table keeps its own text.
+/// A table `<name>_content` is there, shadow table of the virtual table
+/// `name`: the virtual table keeps its own text (only a hint: a user table
+/// can have that name, see `content_unclear`).
 fn has_content_shadow(schema: &SchemaInfo, name: &str) -> bool {
     let want = format!("{name}_content");
     schema.tables.iter().any(|t| {
@@ -267,20 +276,24 @@ pub(crate) fn mask_whole(cfg: &MaskConfig, schema: &SchemaInfo) -> Vec<bool> {
         whole[i] = match def {
             None => true,
             Some(d) if !KNOWN_MODULES.contains(&d.module.as_str()) => true,
-            // Nothing says where the rows are: the shadow tables do. A full
-            // text table that keeps its own text has a `<name>_content`
-            // table; one without is external-content or contentless. Unless
-            // the definition is positively contentless, its text is read
-            // from somewhere we could not name (a comment or an abbreviated
-            // option hid `content=`): masked whole.
+            // Nothing says where the rows are. A full text table that keeps
+            // its own text has a `<name>_content` table; one without is
+            // external-content or contentless. Unless the definition is
+            // positively contentless, its text is read from somewhere we
+            // could not name: masked whole. The name `<name>_content` proves
+            // nothing (SQLite's own table list reports any such name as a
+            // shadow table, and a user can create one), so a definition
+            // with an option that could be an abbreviated `content=` is
+            // masked whole whatever tables exist.
             Some(VirtualDef {
                 content: None,
                 contentless,
+                content_unclear,
                 module,
             }) => {
                 matches!(module.as_str(), "fts3" | "fts4" | "fts5")
                     && !contentless
-                    && !has_content_shadow(schema, &t.name)
+                    && (content_unclear || !has_content_shadow(schema, &t.name))
             }
             Some(VirtualDef {
                 content: Some(target),
@@ -325,6 +338,7 @@ mod tests {
                 module: "fts5".into(),
                 content: Some("users".into()),
                 contentless: false,
+                content_unclear: false,
             })
         );
         for (sql, content) in [
@@ -362,6 +376,19 @@ mod tests {
             "fts5vocab"
         );
         assert_eq!(p("CREATE VIRTUAL TABLE v USING mod").unwrap().module, "mod");
+        let unclear = |s| p(s).unwrap().content_unclear;
+        assert!(unclear("CREATE VIRTUAL TABLE t USING fts5(a, conten='u')"));
+        assert!(unclear("CREATE VIRTUAL TABLE t USING fts5(a, c=u)"));
+        assert!(unclear(
+            "CREATE VIRTUAL TABLE t USING fts5(a, content='u', c='v')"
+        ));
+        assert!(!unclear(
+            "CREATE VIRTUAL TABLE t USING fts5(a, content='u')"
+        ));
+        assert!(!unclear(
+            "CREATE VIRTUAL TABLE t USING fts5(a, content_rowid='id')"
+        ));
+        assert!(!unclear("CREATE VIRTUAL TABLE t USING fts5(a, b)"));
         let contentless = |s| p(s).unwrap().contentless;
         assert!(contentless(
             "CREATE VIRTUAL TABLE t USING fts5(a, content='')"

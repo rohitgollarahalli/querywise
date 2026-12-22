@@ -1,12 +1,15 @@
 use anyhow::Result;
 use chrono::Local;
 use crossterm::{
+    cursor::Show,
     event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::prelude::*;
+use std::future::Future;
 use std::io;
+use std::path::Path;
 
 use crate::ai::{AiAgent, AiProvider};
 use crate::audit::AuditLog;
@@ -253,27 +256,32 @@ impl App {
         // Only the interactive screen may show masked values, and only on
         // request (Ctrl+U). `-e` never calls this.
         self.db.allow_unmask();
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
+        // Restore before the default hook prints, so the panic message is
+        // readable.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            hook(info);
+        }));
 
+        enable_raw_mode()?;
+        run_then(self.event_loop(), restore_terminal).await
+    }
+
+    async fn event_loop(&mut self) -> Result<()> {
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         loop {
             terminal.draw(|f| ui::render(f, self))?;
 
             if event::poll(std::time::Duration::from_millis(100))? {
                 if let Event::Key(key) = event::read()? {
                     if self.handle_key(key.code, key.modifiers).await? {
-                        break;
+                        return Ok(());
                     }
                 }
             }
         }
-
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        Ok(())
     }
 
     async fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
@@ -397,7 +405,8 @@ impl App {
                     }
                 }
                 (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
-                    self.export_csv()?;
+                    let dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+                    self.export_csv(&dir);
                 }
                 _ => {}
             },
@@ -869,10 +878,10 @@ impl App {
         }
     }
 
-    fn export_csv(&mut self) -> Result<()> {
+    fn export_csv(&mut self, dir: &Path) {
         if self.result_columns.is_empty() {
             self.status = "Nothing to export".to_string();
-            return Ok(());
+            return;
         }
         // Showing real values is for the screen only: they are never written
         // to a file.
@@ -883,23 +892,19 @@ impl App {
                  to turn masks on, run the query again, then export."
                     .to_string(),
             );
-            return Ok(());
+            return;
         }
 
         let filename = format!(
             "querywise_export_{}.csv",
             Local::now().format("%Y%m%d_%H%M%S")
         );
-        let path = dirs::home_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join(&filename);
+        let path = dir.join(&filename);
 
-        let mut wtr = csv::Writer::from_path(&path)?;
-        wtr.write_record(&self.result_columns)?;
-        for row in &self.result_rows {
-            wtr.write_record(row)?;
+        if let Err(e) = write_csv(&path, &self.result_columns, &self.result_rows) {
+            self.error(format!("Export to {} failed: {}", path.display(), e));
+            return;
         }
-        wtr.flush()?;
 
         self.status = export_status(
             self.result_rows.len(),
@@ -911,7 +916,6 @@ impl App {
             role: "info".to_string(),
             content: format!("Exported to {}", path.display()),
         });
-        Ok(())
     }
 
     fn looks_like_sql(&self, input: &str) -> bool {
@@ -973,6 +977,31 @@ fn command_arg<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+fn write_csv(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<()> {
+    let mut wtr = csv::Writer::from_path(path)?;
+    wtr.write_record(columns)?;
+    for row in rows {
+        wtr.write_record(row)?;
+    }
+    wtr.flush()?;
+    Ok(())
+}
+
+/// Leaves raw mode and the alternate screen. Errors are ignored: this runs on
+/// the way out, including from the panic hook.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+}
+
+/// Awaits `body`, runs `cleanup` whether it failed or not, then returns its
+/// result.
+async fn run_then<T>(body: impl Future<Output = Result<T>>, cleanup: impl FnOnce()) -> Result<T> {
+    let result = body.await;
+    cleanup();
+    result
+}
+
 /// `url` with the password replaced by `***`. The userinfo ends at the last
 /// `@` before the path, so a password with a raw `@` or `:` is still hidden.
 fn redact_url(url: &str) -> String {
@@ -1029,6 +1058,24 @@ mod tests {
         );
         assert!(export_status(3, "a.csv", 1, false).contains("1 cell was shortened"));
         assert!(export_status(3, "a.csv", 0, true).contains("max_result_bytes"));
+    }
+
+    #[tokio::test]
+    async fn run_then_cleans_up_and_returns_the_error() {
+        let mut cleaned = false;
+        let result: Result<()> = run_then(async { Err(anyhow::anyhow!("draw failed")) }, || {
+            cleaned = true
+        })
+        .await;
+        assert!(cleaned);
+        assert_eq!(result.unwrap_err().to_string(), "draw failed");
+
+        let mut cleaned = false;
+        assert_eq!(
+            run_then(async { Ok(7) }, || cleaned = true).await.unwrap(),
+            7
+        );
+        assert!(cleaned);
     }
 
     #[test]
@@ -1403,8 +1450,13 @@ mod tests {
         // Export is refused while real values are on screen: nothing is
         // written.
         let before = app.chat_messages.len();
-        app.export_csv().unwrap();
+        let dir = std::env::temp_dir().join(format!("qw-29-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.export_csv(&dir);
         assert!(app.status.contains("refused"), "{}", app.status);
+        let written = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(written, 0, "a file was exported while masks were off");
         assert!(!app.chat_messages[before..]
             .iter()
             .any(|m| m.content.contains("Exported to")));
@@ -1414,6 +1466,18 @@ mod tests {
         assert!(!shown(&app).contains("secret-name"), "{}", shown(&app));
         assert!(app.result_rows.is_empty() && app.result_columns.is_empty());
         assert!(app.result_info.is_empty());
+    }
+
+    #[tokio::test]
+    async fn export_to_unwritable_dir_reports_an_error() {
+        let mut app = test_app().await;
+        app.result_columns = vec!["id".to_string()];
+        app.result_rows = vec![vec!["1".to_string()]];
+        let missing = std::env::temp_dir().join(format!("qw-53-missing-{}", std::process::id()));
+        app.export_csv(&missing);
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert!(last.content.starts_with("Export to "), "{}", last.content);
     }
 
     #[tokio::test]
