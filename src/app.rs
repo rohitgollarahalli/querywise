@@ -853,7 +853,7 @@ impl App {
     fn toggle_masks(&mut self) {
         let off = !self.db.masks_off();
         match self.db.set_masks_off(off, "tui") {
-            Ok(()) => {
+            Ok(audit_warning) => {
                 // What is on screen was fetched under the other setting:
                 // real values must not stay once masks are back on (nor be
                 // exported later), and masked rows under "MASK OFF" would
@@ -873,6 +873,10 @@ impl App {
                     "Masks ON. The result was cleared: run the query again."
                 };
                 self.info(note.to_string());
+                if let Some(w) = audit_warning {
+                    self.status = "Masks ON (audit failed)".to_string();
+                    self.error(format!("Masks are ON, but {w}"));
+                }
             }
             Err(e) => self.error(format!("Masks unchanged: {e}")),
         }

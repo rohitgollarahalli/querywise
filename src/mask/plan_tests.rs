@@ -655,6 +655,47 @@ fn filter_every_flagged_form_is_refused() {
     }
 }
 
+/// SQLite reads `(2)`, `+2` and `2 COLLATE nocase` as position 2, so each
+/// must be held to the same rule as a bare `2`, in every dialect.
+#[test]
+fn wrapped_positions_are_refused() {
+    for (db, kind) in [
+        ("sqlite", DbKind::Sqlite),
+        ("postgresql", DbKind::Postgres),
+        ("mysql", DbKind::MySql),
+    ] {
+        let cfg = config("");
+        let cat = catalog(db);
+        for sql in [
+            "SELECT id, email FROM users ORDER BY 2",
+            "SELECT id, email FROM users ORDER BY (2)",
+            "SELECT id, email FROM users ORDER BY ((2)) DESC",
+            "SELECT id, email FROM users ORDER BY +2",
+            "SELECT id, email FROM users ORDER BY -2",
+            "SELECT id, email FROM users ORDER BY 2 COLLATE nocase",
+            "SELECT id, email FROM users ORDER BY (2) COLLATE nocase",
+            "SELECT id, email FROM users GROUP BY 2",
+            "SELECT id, email FROM users GROUP BY (2)",
+            "SELECT id, email FROM users GROUP BY +2",
+        ] {
+            assert!(
+                plan(sql, kind, Some(&cat), &cfg).refusal().is_some(),
+                "{db}: should be refused: {sql}"
+            );
+        }
+        // Position 1 is a clear column.
+        for sql in [
+            "SELECT id, email FROM users ORDER BY (1)",
+            "SELECT id, email FROM users ORDER BY +1",
+        ] {
+            assert!(
+                plan(sql, kind, Some(&cat), &cfg).refusal().is_none(),
+                "{db}: should pass: {sql}"
+            );
+        }
+    }
+}
+
 #[test]
 fn filter_allowed_forms_pass() {
     for sql in [

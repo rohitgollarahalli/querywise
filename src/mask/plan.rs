@@ -1367,6 +1367,22 @@ impl<'a> Analyzer<'a> {
     }
 
     fn positional(&mut self, e: &Expr) -> Option<Taint> {
+        // SQLite reads `(2)`, `+2` and `2 COLLATE nocase` as position 2 too
+        // (checked against real SQLite), so look through all of them. The
+        // other dialects treat them as constants; reading them as a position
+        // only makes us stricter.
+        let mut e = e;
+        loop {
+            e = match e {
+                Expr::Nested(i) => i,
+                Expr::UnaryOp {
+                    op: sqlparser::ast::UnaryOperator::Plus | sqlparser::ast::UnaryOperator::Minus,
+                    expr,
+                } => expr,
+                Expr::Collate { expr, .. } => expr,
+                _ => break,
+            };
+        }
         let Expr::Value(v) = e else { return None };
         let Value::Number(n, _) = &v.value else {
             return None;

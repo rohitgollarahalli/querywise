@@ -100,27 +100,42 @@ impl Gate {
     }
 
     /// Shows masked values to the person at the keyboard (or hides them
-    /// again). Refused unless `allow_unmask` was called, and the change is
-    /// audited first: if the log cannot be written, masks stay on.
-    pub fn set_masks_off(&self, off: bool, who: &str) -> Result<()> {
+    /// again). Refused unless `allow_unmask` was called. Turning masks off is
+    /// audited first: if the log cannot be written, masks stay on. Turning
+    /// them back on always succeeds: the switch is made first, and if the
+    /// note cannot be written the reason comes back as `Ok(Some(..))`.
+    pub fn set_masks_off(&self, off: bool, who: &str) -> Result<Option<String>> {
         if !self.unmask_allowed {
             return Err(anyhow::anyhow!(
                 "masks can only be switched off from the interactive screen"
             ));
         }
         if !self.masks.is_active() {
-            return Ok(());
+            return Ok(None);
         }
+        if !off {
+            self.masks_off.store(false, Ordering::SeqCst);
+        }
+        let mut warning = None;
         if let Some(log) = &self.audit {
             let text = if off {
                 "(masks turned off)"
             } else {
                 "(masks turned on)"
             };
-            log.open()?.write(&AuditRecord::new(who, None, text))?;
+            let written = log
+                .open()
+                .and_then(|mut w| w.write(&AuditRecord::new(who, None, text)));
+            match written {
+                Ok(_) => {}
+                Err(e) if off => return Err(e.into()),
+                Err(e) => warning = Some(format!("the audit log could not be written: {e}")),
+            }
         }
-        self.masks_off.store(off, Ordering::SeqCst);
-        Ok(())
+        if off {
+            self.masks_off.store(true, Ordering::SeqCst);
+        }
+        Ok(warning)
     }
 
     fn mask_key(&self) -> Option<&MaskKey> {

@@ -247,6 +247,31 @@ async fn unmask_exists_only_after_the_interactive_opt_in() {
     assert!(log.contains("masks turned on"), "{log}");
 }
 
+/// Turning masks off needs the audit note; turning them back on must work
+/// even when the log cannot be written.
+#[tokio::test]
+async fn masks_back_on_even_if_the_audit_log_is_unwritable() {
+    let d = Dir::new("unmask-audit");
+    let mut g = gate(&d, RULES, true).await;
+    g.schema().await.unwrap();
+    g.allow_unmask();
+    g.set_masks_off(true, "tui").unwrap();
+    assert!(g.masks_off());
+    // Break the log: make its path a directory.
+    let p = d.p("audit.jsonl");
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    assert!(g.set_masks_off(false, "tui").is_ok());
+    assert!(!g.masks_off(), "masks must be back on");
+    let r = g.query("SELECT email FROM users", "t").await;
+    if let Ok(r) = r {
+        assert_eq!(r.rows[0][0], "***");
+    }
+    // Off again is refused, and stays on.
+    assert!(g.set_masks_off(true, "tui").is_err());
+    assert!(!g.masks_off());
+}
+
 #[tokio::test]
 async fn stale_schema_masks_all() {
     let d = Dir::new("stale");
@@ -596,6 +621,11 @@ async fn i2_row_order_by_a_masked_column_is_refused() {
         "SELECT id FROM users ORDER BY email",
         "SELECT id, email AS e FROM users ORDER BY e",
         "SELECT id, email FROM users ORDER BY 2",
+        "SELECT id, email FROM users ORDER BY (2)",
+        "SELECT id, email FROM users ORDER BY +2",
+        "SELECT id, email FROM users ORDER BY 2 COLLATE nocase",
+        "SELECT id, email FROM users GROUP BY (2)",
+        "SELECT id, email FROM users GROUP BY +2",
     ] {
         assert_refused(&g, sql).await;
     }
