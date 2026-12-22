@@ -677,6 +677,10 @@ fn wrapped_positions_are_refused() {
             "SELECT id, email FROM users GROUP BY 2",
             "SELECT id, email FROM users GROUP BY (2)",
             "SELECT id, email FROM users GROUP BY +2",
+            "SELECT id, email FROM users ORDER BY 0x2",
+            "SELECT id, email FROM users ORDER BY 0x02",
+            "SELECT id, email FROM users ORDER BY (0x2) DESC",
+            "SELECT id, email FROM users GROUP BY 0x2",
         ] {
             assert!(
                 plan(sql, kind, Some(&cat), &cfg).refusal().is_some(),
@@ -687,6 +691,8 @@ fn wrapped_positions_are_refused() {
         for sql in [
             "SELECT id, email FROM users ORDER BY (1)",
             "SELECT id, email FROM users ORDER BY +1",
+            "SELECT id, email FROM users ORDER BY 0x1",
+            "SELECT id, email FROM users ORDER BY 2.0",
         ] {
             assert!(
                 plan(sql, kind, Some(&cat), &cfg).refusal().is_none(),

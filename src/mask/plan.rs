@@ -1384,10 +1384,20 @@ impl<'a> Analyzer<'a> {
             };
         }
         let Expr::Value(v) = e else { return None };
-        let Value::Number(n, _) = &v.value else {
-            return None;
+        // SQLite also reads a hex literal (`0x2`) as a position; sqlparser
+        // parses it as a hex string, the same node as the blob `X'02'`, so
+        // that is refused too (harmless). A decimal with a point or exponent
+        // (`2.0`, `2e0`) is a plain constant in SQLite. Any other number we
+        // can't read is treated as a possible position.
+        let i: usize = match &v.value {
+            Value::HexStringLiteral(h) => usize::from_str_radix(h, 16).unwrap_or(usize::MAX),
+            Value::Number(n, _) => match n.strip_prefix("0x").or_else(|| n.strip_prefix("0X")) {
+                Some(h) => usize::from_str_radix(h, 16).unwrap_or(usize::MAX),
+                None if n.contains(['.', 'e', 'E']) => return None,
+                None => n.parse().unwrap_or(usize::MAX),
+            },
+            _ => return None,
         };
-        let i: usize = n.parse().ok()?;
         let ctx = self.scopes.last()?.alias.as_ref()?;
         Some(match &ctx.pos {
             Some(p) if i >= 1 && i <= p.len() => p[i - 1],
