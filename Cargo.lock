@@ -2247,7 +2247,7 @@ dependencies = [
  "csv",
  "dirs",
  "futures-util",
- "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "hmac",
  "libsqlite3-sys",
  "ratatui 0.30.2",

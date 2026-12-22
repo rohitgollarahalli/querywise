@@ -51,7 +51,7 @@ sqlparser = { version = "=0.64.0", features = ["visitor"] }
 # Keyed hash for `mode = "hash"` masks (already in the tree through sqlx).
 hmac = "0.12"
 sha2 = "0.10"
-getrandom = "0.2"
+getrandom = "0.4"
 # Same version sqlx-sqlite 0.8 uses (its docs say to pin them together): needed
 # for sqlite3_set_authorizer, which sqlx does not expose.
 libsqlite3-sys = "0.30"
