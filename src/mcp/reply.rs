@@ -106,8 +106,10 @@ pub fn secrets_of(url: &str) -> Vec<String> {
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if let Some((userinfo, _)) = authority.rsplit_once('@') {
-        out.push(userinfo.to_string());
+        // A user name alone is not a secret, and hiding it would garble
+        // every message that happens to contain it (user `u` or `postgres`).
         if let Some((_, pass)) = userinfo.split_once(':') {
+            out.push(userinfo.to_string());
             out.push(pass.to_string());
             out.push(percent_decode(pass));
         }
@@ -339,6 +341,14 @@ mod tests {
         let f = ToolFail::from_error(&e.into(), &[]);
         assert_eq!(f.code, "audit_unavailable");
         assert!(!f.message.contains("secret-user") && !f.message.contains("denied"));
+    }
+
+    #[test]
+    fn a_user_without_a_password_is_not_a_secret() {
+        let secrets = secrets_of("postgres://u@localhost/app");
+        assert_eq!(secrets, vec!["postgres://u@localhost/app".to_string()]);
+        let msg = "only SELECT runs: users is read-only";
+        assert_eq!(redact(msg, &secrets), msg);
     }
 
     #[test]
