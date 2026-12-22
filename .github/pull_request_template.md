@@ -2,7 +2,7 @@
 
 <!-- One or two sentences: what does this PR change? -->
 
-Fixes #<issue number>
+Fixes #<issue number> <!-- delete this line if there is no issue, e.g. a typo fix -->
 
 ## Why
 
@@ -19,7 +19,7 @@ We can't review without this, so please fill it in. -->
 - [ ] I read every line of my change and can explain it
 - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` all pass, and I didn't edit existing tests just to make them pass
 - [ ] I read the code around my change and checked I didn't break anything nearby
-- [ ] I added or updated tests (a bug fix starts with a test that fails without the fix; docs-only changes can skip this)
+- [ ] If behaviour changed, I added or updated tests (a bug fix starts with a test that fails without the fix)
 - [ ] If users will notice the change, I updated the README
 
 ## Security
