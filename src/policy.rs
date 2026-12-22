@@ -503,6 +503,54 @@ mod tests {
     }
 
     #[test]
+    fn blocks_transaction_control() {
+        // A COMMIT in the input ended the read-only transaction of the
+        // reference Postgres MCP server:
+        // https://securitylabs.datadoghq.com/articles/mcp-vulnerability-case-study-SQL-injection-in-the-postgresql-mcp-server/
+        // COMMIT, BEGIN and COMMIT; DROP TABLE t are covered above.
+
+        // https://www.postgresql.org/docs/current/sql-end.html
+        blocked("END", Postgres);
+        // https://www.postgresql.org/docs/current/sql-rollback.html
+        blocked("ROLLBACK", Postgres);
+        // https://www.postgresql.org/docs/current/sql-set-transaction.html
+        blocked("SET TRANSACTION READ WRITE", Postgres);
+        blocked(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            Postgres,
+        );
+        blocked("SET LOCAL transaction_read_only = off", Postgres);
+        // https://www.postgresql.org/docs/current/functions-admin.html#FUNCTIONS-ADMIN-SET
+        blocked(
+            "SELECT set_config('transaction_read_only', 'off', false)",
+            Postgres,
+        );
+        blocked(
+            "SELECT pg_catalog.set_config('transaction_read_only', 'off', false)",
+            Postgres,
+        );
+        // https://www.postgresql.org/docs/current/sql-savepoint.html
+        blocked("SAVEPOINT s", Postgres);
+        // https://www.postgresql.org/docs/current/sql-release-savepoint.html
+        blocked("RELEASE s", Postgres);
+
+        // https://dev.mysql.com/doc/refman/8.4/en/commit.html
+        blocked("START TRANSACTION READ WRITE", MySql);
+        blocked("ROLLBACK", MySql);
+        // https://dev.mysql.com/doc/refman/8.4/en/set-transaction.html
+        blocked("SET SESSION TRANSACTION READ WRITE", MySql);
+        blocked("SET TRANSACTION READ WRITE", MySql);
+
+        // https://www.sqlite.org/lang_transaction.html
+        blocked("END", Sqlite);
+        blocked("ROLLBACK", Sqlite);
+        blocked("BEGIN IMMEDIATE", Sqlite);
+        // https://www.sqlite.org/lang_savepoint.html
+        blocked("SAVEPOINT s", Sqlite);
+        blocked("RELEASE s", Sqlite);
+    }
+
+    #[test]
     fn blocks_data_modifying_ctes() {
         for d in [Postgres, Sqlite] {
             blocked("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", d);
