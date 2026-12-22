@@ -50,7 +50,7 @@ arboard = "3"
 sqlparser = { version = "=0.64.0", features = ["visitor"] }
 # Keyed hash for `mode = "hash"` masks (already in the tree through sqlx).
 hmac = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 getrandom = "0.2"
 # Same version sqlx-sqlite 0.8 uses (its docs say to pin them together): needed
 # for sqlite3_set_authorizer, which sqlx does not expose.
