@@ -364,7 +364,11 @@ async fn all_columns(db: &Database) -> Columns {
         _ => return Columns::default(),
     };
     let sqlite = db.db_type == "sqlite";
-    let res = match db.run_catalog(sql, &[]).await {
+    let res = match if db.db_type == "mysql" {
+        run_mysql_columns(db, sql, MYSQL_ALL_COLUMNS_OLD, &[]).await
+    } else {
+        db.run_catalog(sql, &[]).await
+    } {
         Ok(r) => r,
         Err(e) => {
             return Columns {
@@ -568,6 +572,21 @@ FROM information_schema.columns \
 WHERE table_schema = DATABASE() \
 ORDER BY table_name, ordinal_position";
 
+/// The same read for servers whose `information_schema.columns` has no
+/// `generation_expression` (MySQL 5.6, MariaDB before 10.2). Generated
+/// columns are read from `extra` instead, and anything that might be one
+/// counts as one: `generated` only labels the column in the schema text.
+const MYSQL_ALL_COLUMNS_OLD: &str = "\
+SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
+  CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
+  CASE WHEN column_key = 'PRI' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN extra LIKE '%GENERATED%' OR extra LIKE '%VIRTUAL%' \
+    OR extra LIKE '%PERSISTENT%' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
+FROM information_schema.columns \
+WHERE table_schema = DATABASE() \
+ORDER BY table_name, ordinal_position";
+
 /// SQLite: table-valued `pragma_table_xinfo` joined to the table list, so one
 /// statement (and one snapshot) covers every table. Layout: table, column,
 /// type, notnull, pk position, hidden.
@@ -594,6 +613,40 @@ SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), CAST(is_nullable AS C
 FROM information_schema.columns \
 WHERE table_schema = ? AND table_name = ? \
 ORDER BY ordinal_position";
+
+/// See `MYSQL_ALL_COLUMNS_OLD`.
+const MYSQL_COLUMNS_OLD: &str = "\
+SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
+  CAST(column_key AS CHAR), \
+  CASE WHEN extra LIKE '%GENERATED%' OR extra LIKE '%VIRTUAL%' \
+    OR extra LIKE '%PERSISTENT%' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
+FROM information_schema.columns \
+WHERE table_schema = ? AND table_name = ? \
+ORDER BY ordinal_position";
+
+/// True for the error a server without `generation_expression` gives
+/// (MySQL 1054, "Unknown column 'generation_expression' in 'field list'").
+fn lacks_generation_expression(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("generation_expression") && (e.contains("unknown column") || e.contains("1054"))
+}
+
+/// Runs a MySQL column read, and the older form of it if the server does not
+/// have `generation_expression`.
+async fn run_mysql_columns(
+    db: &Database,
+    sql: &str,
+    old: &str,
+    binds: &[String],
+) -> Result<QueryResult> {
+    match db.run_catalog(sql, binds).await {
+        Err(e) if lacks_generation_expression(&format!("{e:#}")) => {
+            db.run_catalog(old, binds).await
+        }
+        other => other,
+    }
+}
 
 const SQLITE_EXISTS: &str = "\
 SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE";
@@ -646,7 +699,7 @@ pub async fn describe_table(
             if db.run_catalog(MYSQL_EXISTS, &binds).await?.rows.is_empty() {
                 return Err(no_such());
             }
-            let cols = db.run_catalog(MYSQL_COLUMNS, &binds).await?;
+            let cols = run_mysql_columns(db, MYSQL_COLUMNS, MYSQL_COLUMNS_OLD, &binds).await?;
             Ok(detail(Some(schema), table, cols, |r| r[3] == "PRI"))
         }
         "sqlite" => {
@@ -822,6 +875,27 @@ mod tests {
         assert_eq!(v.columns[0].name, "note");
     }
 
+    #[test]
+    fn old_mysql_servers_fall_back_without_generation_expression() {
+        assert!(lacks_generation_expression(
+            "error returned from database: 1054 (42S22): Unknown column 'generation_expression' in 'field list'"
+        ));
+        assert!(!lacks_generation_expression("Access denied for user"));
+        assert!(!lacks_generation_expression(
+            "Unknown column 'x' in 'field list'"
+        ));
+        for sql in [MYSQL_ALL_COLUMNS_OLD, MYSQL_COLUMNS_OLD] {
+            assert!(!sql.contains("generation_expression"), "{sql}");
+        }
+        // Same number of columns as the current queries, so the readers work.
+        let n = |s: &str| {
+            s.split("FROM").next().unwrap().matches("CAST(").count()
+                + s.split("FROM").next().unwrap().matches("CASE").count()
+        };
+        assert_eq!(n(MYSQL_ALL_COLUMNS), n(MYSQL_ALL_COLUMNS_OLD));
+        assert_eq!(n(MYSQL_COLUMNS), n(MYSQL_COLUMNS_OLD));
+    }
+
     #[tokio::test]
     async fn no_count_star_is_issued() {
         // Every catalog statement is a constant in this module; none counts
@@ -838,6 +912,8 @@ mod tests {
             SQLITE_ALL_COLUMNS,
             MYSQL_EXISTS,
             MYSQL_COLUMNS,
+            MYSQL_ALL_COLUMNS_OLD,
+            MYSQL_COLUMNS_OLD,
             SQLITE_EXISTS,
             SQLITE_COLUMNS,
         ] {
