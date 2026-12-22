@@ -62,14 +62,22 @@ impl<T: Send + 'static> Task<T> {
         let rt = tokio::runtime::Handle::current();
         let handle = tokio::task::spawn_blocking(move || {
             let out = rt.block_on(async move {
+                // Biased: `make()` is polled first, so a call that was
+                // stopped before it began still writes its "started" line
+                // (its first poll is synchronous up to that point), and the
+                // drop then writes "cancelled". Every call that got a slot
+                // leaves a terminal audit line.
                 tokio::select! {
+                    biased;
                     r = make() => r,
                     _ = &mut stopped => Err(anyhow::anyhow!("the call was stopped")),
                 }
             });
             // An interrupted SQLite statement stops within moments; keep the
             // slot until it has.
-            rt.block_on(gate.wait_drained());
+            // Plain sleeps, not a runtime timer: this may run while the
+            // runtime is shutting down.
+            gate.wait_drained_blocking();
             drop(slot);
             out
         });
@@ -111,6 +119,9 @@ pub struct QwServer {
     waiting: Arc<Semaphore>,
     limits: Limits,
     secrets: Arc<Vec<String>>,
+    /// Turns true when the client closed stdin: calls still running are
+    /// cancelled, since nobody can read their replies.
+    input_closed: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -137,6 +148,25 @@ impl QwServer {
             waiting: Arc::new(Semaphore::new(WAITING)),
             limits,
             secrets: Arc::new(secrets),
+            input_closed: None,
+        }
+    }
+
+    /// Cancels calls (as if the client had cancelled them) once `closed`
+    /// turns true.
+    pub fn with_input_closed(mut self, closed: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.input_closed = Some(closed);
+        self
+    }
+
+    /// Ready once the client has closed its input; never ready when there is
+    /// nothing to watch.
+    async fn input_closed(&self) {
+        match self.input_closed.clone() {
+            Some(mut rx) => {
+                let _ = rx.wait_for(|c| *c).await;
+            }
+            None => std::future::pending().await,
         }
     }
 
@@ -183,6 +213,14 @@ impl QwServer {
         };
         let slot = tokio::select! {
             s = self.running.clone().acquire_owned() => s,
+            _ = self.input_closed() => {
+                if let Some(r) =
+                    self.audit_refused(text, "cancelled", "cancelled while waiting for a slot")
+                {
+                    return r;
+                }
+                return ToolFail::new("cancelled", "the client closed its input").into_result();
+            }
             _ = ctx.ct.cancelled() => {
                 if let Some(r) =
                     self.audit_refused(text, "cancelled", "cancelled while waiting for a slot")
@@ -196,9 +234,14 @@ impl QwServer {
         let Ok(slot) = slot else {
             return ToolFail::new("busy", "the server is shutting down").into_result();
         };
+        // Biased: the body is polled first, so a call that is cancelled just
+        // after it got its slot still starts, writes its "started" line and
+        // is closed as "cancelled", instead of being dropped unseen.
         let outcome = tokio::select! {
+            biased;
             r = body(slot) => r,
             _ = ctx.ct.cancelled() => Err(ToolFail::new("cancelled", "the call was cancelled")),
+            _ = self.input_closed() => Err(ToolFail::new("cancelled", "the client closed its input")),
             _ = tokio::time::sleep(self.limits.timeout + BACKSTOP) => {
                 Err(ToolFail::new("timeout", "the call took too long and was stopped"))
             }
@@ -308,7 +351,10 @@ impl QwServer {
                     );
                     Ok(format!(
                         "{{\"schema\":{},\"name\":{},\"kind\":{},\"columns\":{},\"truncated\":{}}}",
-                        json!(table.schema),
+                        json!(table
+                            .schema
+                            .as_deref()
+                            .or((schema.db_type == "sqlite").then_some("main"))),
                         json!(table.name),
                         json!(table.kind),
                         columns,

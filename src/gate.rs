@@ -374,6 +374,11 @@ impl Gate {
         self.db.wait_drained().await;
     }
 
+    /// `wait_drained` for a plain thread (see `Database::wait_drained_blocking`).
+    pub fn wait_drained_blocking(&self) {
+        self.db.wait_drained_blocking();
+    }
+
     /// Writes one line for a call that never ran, with the decision `decision`
     /// ("busy", "cancelled", "invalid"). `text` is the SQL, or the tool name
     /// and arguments when there is no SQL. Does nothing when auditing is off.

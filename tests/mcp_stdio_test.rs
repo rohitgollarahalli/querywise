@@ -875,6 +875,7 @@ fn small_fixes_timeout_text_main_schema_wide_row_and_cap_limits() {
     // describe_table accepts "main" on SQLite.
     let (err, v) = c.tool(2, "describe_table", json!({"table": "t", "schema": "main"}));
     assert!(!err, "{v}");
+    assert_eq!(v["schema"], "main", "{v}");
     assert_eq!(v["columns"].as_array().unwrap().len(), 2);
     // A row wider than the reply budget gets a hint.
     let (err, v) = c.tool(
@@ -939,4 +940,85 @@ fn a_call_cancelled_while_waiting_for_a_slot_is_audited() {
     assert_eq!(ours[0]["decision"], "cancelled");
     assert!(ours[0]["reason"].as_str().unwrap().contains("waiting"));
     c.finish();
+}
+
+const SLOW: &str =
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT count(*) FROM c";
+
+#[test]
+fn every_cancelled_call_leaves_exactly_one_terminal_audit_line() {
+    let dir = Dir::new("floodcancel");
+    let db = seed(&dir);
+    dir.config("statement_timeout_secs = 25\n");
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    // 4 run, 32 wait: the most the server admits.
+    for i in 0..36u64 {
+        c.call(100 + i, "query", json!({"sql": SLOW}));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    for i in 0..36u64 {
+        c.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":100 + i,"reason":"test"}}));
+    }
+    // The running ones write their line from a worker thread: wait for it.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // (Only the lines of these calls: the start-up schema read is in the log.)
+    let ours = |dir: &Dir| -> Vec<Value> {
+        dir.audit()
+            .into_iter()
+            .filter(|r| r["sql"] == SLOW)
+            .collect()
+    };
+    let mut log = ours(&dir);
+    while Instant::now() < deadline
+        && log.iter().filter(|r| r["decision"] != "started").count() < 36
+    {
+        std::thread::sleep(Duration::from_millis(100));
+        log = ours(&dir);
+    }
+    let terminal = log.iter().filter(|r| r["decision"] != "started").count();
+    assert_eq!(terminal, 36, "{} lines: {log:?}", log.len());
+    assert!(log
+        .iter()
+        .all(|r| r["decision"] == "started" || r["decision"] == "cancelled"));
+    // Every `started` has its closing line, and nothing is closed twice.
+    let mut per_id = std::collections::HashMap::<String, (usize, usize)>::new();
+    for r in &log {
+        let e = per_id.entry(r["id"].to_string()).or_default();
+        if r["decision"] == "started" {
+            e.0 += 1;
+        } else {
+            e.1 += 1;
+        }
+    }
+    assert!(per_id.values().all(|(s, t)| *t == 1 && *s <= 1), "{log:?}");
+    assert_eq!(per_id.len(), 36, "{log:?}");
+    // No slot leaked.
+    let (err, v) = c.tool(900, "query", json!({"sql":"SELECT 1"}));
+    assert!(!err, "{v}");
+    c.finish();
+}
+
+#[test]
+fn stdin_eof_with_running_queries_exits_promptly_and_quietly() {
+    let dir = Dir::new("eofbusy");
+    let db = seed(&dir);
+    dir.config("statement_timeout_secs = 25\n");
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    for i in 0..6u64 {
+        c.call(10 + i, "query", json!({"sql": SLOW}));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let t = Instant::now();
+    let (_, err, code) = c.finish();
+    let took = t.elapsed();
+    assert_eq!(code, 0, "{err}");
+    assert!(took < Duration::from_secs(3), "exit took {took:?}");
+    assert!(err.trim().is_empty(), "stderr: {err}");
+    // Every call that ran has a closing line.
+    let log = dir.audit();
+    let started = log.iter().filter(|r| r["decision"] == "started").count();
+    let closed = log.iter().filter(|r| r["decision"] == "cancelled").count();
+    assert!(started >= 4 && closed >= started, "{log:?}");
 }

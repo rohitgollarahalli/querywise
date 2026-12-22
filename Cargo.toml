@@ -62,6 +62,12 @@ rmcp = { version = "~3.16", default-features = false, features = ["server", "mac
 # check the database-level read-only layer on its own. Not for library users.
 test-db-layer = []
 
+# Calls the database layer directly, which only the `test-db-layer` feature
+# makes public. CI runs it with the feature (job `db-integration`).
+[[test]]
+name = "sqlite_interrupt_test"
+required-features = ["test-db-layer"]
+
 [profile.release]
 opt-level = 3
 lto = true

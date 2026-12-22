@@ -138,8 +138,9 @@ impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
             return;
         };
         interrupt.fire();
-        let draining = self.draining.clone();
-        draining.fetch_add(1, Ordering::SeqCst);
+        // The count goes down when the token drops, also if the thread
+        // panics or cannot be started, so it can never stay up.
+        let token = DrainToken::new(self.draining.clone());
         let rt = tokio::runtime::Handle::try_current().ok();
         std::thread::spawn(move || {
             if let Some(rt) = rt {
@@ -155,8 +156,25 @@ impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
             } else {
                 drop(c);
             }
-            draining.fetch_sub(1, Ordering::SeqCst);
+            drop(token);
         });
+    }
+}
+
+/// One interrupted statement that has not gone idle yet. Counts itself in on
+/// creation and out on drop.
+struct DrainToken(Arc<AtomicUsize>);
+
+impl DrainToken {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for DrainToken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -445,6 +463,16 @@ impl Database {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.draining.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// `wait_drained` for a thread that is not a runtime worker: it sleeps
+    /// with `std::thread::sleep`, so it needs no timer and still works while
+    /// the runtime is shutting down.
+    pub fn wait_drained_blocking(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.draining.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 

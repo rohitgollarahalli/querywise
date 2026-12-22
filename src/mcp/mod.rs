@@ -38,6 +38,35 @@ pub const MAX_MCP_MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 /// The tools, in the order `tools/list` returns them.
 pub const TOOL_NAMES: [&str; 3] = ["describe_table", "list_tables", "query"];
 
+/// Wraps stdin and tells the server when the client has closed it. rmcp
+/// itself lets in-flight calls run for 5 s after EOF (to deliver their
+/// replies), but nobody is left to read them, so the server cancels them at
+/// once instead: each one is stopped and audited as "cancelled".
+struct WatchEof<R> {
+    inner: R,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WatchEof<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let ended = match &r {
+            std::task::Poll::Ready(Ok(())) => buf.filled().len() == before && buf.remaining() > 0,
+            std::task::Poll::Ready(Err(_)) => true,
+            std::task::Poll::Pending => false,
+        };
+        if ended {
+            self.closed.send_replace(true);
+        }
+        r
+    }
+}
+
 /// Starts the server and runs until the client closes stdin. Every error
 /// string has the connection URL and password taken out before it is
 /// returned.
@@ -60,8 +89,15 @@ async fn start(
 ) -> Result<rmcp::service::RunningService<rmcp::RoleServer, QwServer>> {
     let hide = |e: anyhow::Error| anyhow::anyhow!("{}", redact(&format!("{e:#}"), &secrets));
     let server = build(conn_url, secrets.clone()).await.map_err(hide)?;
+    let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let (stdin, stdout) = rmcp::transport::stdio();
+    let stdin = WatchEof {
+        inner: stdin,
+        closed: closed_tx,
+    };
     server
-        .serve(rmcp::transport::stdio())
+        .with_input_closed(closed_rx)
+        .serve((stdin, stdout))
         .await
         .map_err(|e| anyhow::anyhow!("{}", redact(&format!("{e:#}"), &secrets)))
 }
