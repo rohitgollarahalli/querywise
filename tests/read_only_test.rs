@@ -87,6 +87,55 @@ async fn second_statement_cannot_drop_a_table_in_read_only_mode() {
 }
 
 #[tokio::test]
+async fn sqlite_quote_and_comment_rules_cannot_hide_a_second_statement() {
+    // #59: cases where SQLite reads quotes or comments differently from
+    // Postgres. The parser cases in `src/policy.rs` say how SQLite reads each.
+    let tmp = TempDb::new("dialect");
+    let db = seeded(&tmp).await;
+    db.set_read_only(true);
+
+    let mut blocked = vec![
+        // Differential: each comment ends at its own `*/`, then DROP runs.
+        "SELECT 1 /* x */ /* y */; DROP TABLE t".to_string(),
+        // Differential: comments do not nest, so DROP runs.
+        "SELECT 1 /* a /* b */ ; DROP TABLE t; */".to_string(),
+        "SELECT 1 /* /* */ ; DROP TABLE t; /* */".to_string(),
+    ];
+    // Differential: a second statement follows the `;` whatever SQLite makes
+    // of the character.
+    for sep in ['\u{A0}', '\u{2028}', '\u{FEFF}', '\u{0}'] {
+        blocked.push(format!("SELECT 1;{sep}DROP TABLE t"));
+    }
+    for sql in &blocked {
+        let err = db.execute_query(sql).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<querywise::policy::PolicyError>()
+                .is_some(),
+            "{sql:?}: {err:#}"
+        );
+        assert_eq!(count(&db).await, "2", "after {sql:?}");
+    }
+
+    // Differential: `-- ` starts a comment to the end of the line.
+    let r = db
+        .execute_query("SELECT 1 -- x; DROP TABLE t")
+        .await
+        .unwrap();
+    assert_eq!(r.rows, [["1"]]);
+    // Differential: a doubled backtick is an escaped backtick, so SQLite looks
+    // for one column with the whole text as its name.
+    let err = db
+        .execute_query("SELECT `x``; DROP TABLE t; --`")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no such column: x`; DROP TABLE t; --"),
+        "{err:#}"
+    );
+    assert_eq!(count(&db).await, "2");
+}
+
+#[tokio::test]
 async fn writes_are_refused_but_reads_work_in_read_only_mode() {
     let tmp = TempDb::new("writes");
     let db = seeded(&tmp).await;

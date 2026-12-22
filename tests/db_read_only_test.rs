@@ -390,6 +390,74 @@ mod sqlite_layer {
     }
 }
 
+// ---- Quote, escape and comment rules that differ by database (#59) --------
+//
+// The parser cases in `src/policy.rs` say how each server reads each case.
+
+#[tokio::test]
+async fn postgres_quote_and_comment_rules_cannot_hide_a_second_statement() {
+    with_table("QW_TEST_POSTGRES_URL", "dialect", check_dialect_cases).await;
+}
+
+#[tokio::test]
+async fn mysql_quote_and_comment_rules_cannot_hide_a_second_statement() {
+    with_table("QW_TEST_MYSQL_URL", "dialect", check_dialect_cases).await;
+}
+
+async fn check_dialect_cases(db: Database, table: String, is_postgres: bool) {
+    db.set_read_only(true);
+    let drop = format!("DROP TABLE {table}");
+
+    let mut blocked = vec![
+        // Differential: each comment ends at its own `*/`, then DROP runs.
+        format!("SELECT 1 /* x */ /* y */; {drop}"),
+    ];
+    // Differential: a second statement follows the `;` whatever the server
+    // makes of the character.
+    for sep in ['\u{A0}', '\u{2028}', '\u{FEFF}', '\u{0}'] {
+        blocked.push(format!("SELECT 1;{sep}{drop}"));
+    }
+    let allowed = if is_postgres {
+        // Differential: `\` is not an escape in a standard string, and `#`
+        // is the XOR operator, so DROP runs.
+        blocked.push(format!(r"SELECT '\'; {drop}; --'"));
+        blocked.push(format!("SELECT 1 #x; {drop}"));
+        vec![
+            // Differential: an E'' string, where `\'` is an escaped quote.
+            format!(r"SELECT E'a\'; {drop}; --'"),
+            // Differential: a dollar-quoted string.
+            format!("SELECT $$; {drop}; $$"),
+            // Differential: comments nest.
+            format!("SELECT 1 /* a /* b */ ; {drop}; */"),
+        ]
+    } else {
+        // Differential: comments do not nest, so DROP runs.
+        blocked.push(format!("SELECT 1 /* a /* b */ ; {drop}; */"));
+        blocked.push(format!("SELECT 1 /* /* */ ; {drop}; /* */"));
+        vec![
+            // Differential: `#` and `-- ` start a comment to the end of the line.
+            format!("SELECT 1 # ; {drop}"),
+            format!("SELECT 1 -- x; {drop}"),
+            // Differential: `\'` is an escaped quote, so it is one string.
+            format!(r"SELECT '\'; {drop}; --'"),
+        ]
+    };
+
+    for sql in &blocked {
+        let err = db.execute_query(sql).await.unwrap_err();
+        assert!(
+            is_policy_error(&err),
+            "{sql:?}: not a policy error: {err:#}"
+        );
+        assert_eq!(count(&db, &table).await, "2", "after {sql:?}");
+    }
+    for sql in &allowed {
+        let r = db.execute_query(sql).await;
+        assert!(r.is_ok(), "{sql:?}: {:#}", r.unwrap_err());
+        assert_eq!(count(&db, &table).await, "2", "after {sql:?}");
+    }
+}
+
 /// Schema reads on a real server: the table is listed with its columns and
 /// primary key, the row figure is an estimate (never a `COUNT(*)`), and an
 /// unknown or hostile name is refused as a name, not run as SQL.

@@ -1,4 +1,5 @@
 use ratatui::{prelude::*, widgets::*};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Panel};
 use crate::ui::components::sql_highlight::{highlight_sql, highlight_sql_with_prefix};
@@ -218,7 +219,7 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     frame.render_widget(
-        Paragraph::new(app.query_input.as_str())
+        Paragraph::new(app.query_input.text())
             .block(
                 Block::default()
                     .title(input_title)
@@ -230,7 +231,8 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     if active {
-        frame.set_cursor_position((inner[1].x + app.cursor_pos as u16 + 1, inner[1].y + 1));
+        let x = app.query_input.before_cursor().width() as u16;
+        frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + 1));
     }
 }
 
