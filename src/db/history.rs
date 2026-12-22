@@ -49,7 +49,7 @@ impl QueryHistory {
     }
 
     /// Load history from a specific path (also used by tests).
-    fn load_from(path: PathBuf) -> Self {
+    pub(crate) fn load_from(path: PathBuf) -> Self {
         let entries = if path.exists() {
             fs::read_to_string(&path)
                 .ok()

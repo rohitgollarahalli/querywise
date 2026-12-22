@@ -780,6 +780,54 @@ mod tests {
         allowed("SELECT 1 -- note", MySql);
     }
 
+    // Quote, escape and comment rules differ by database (#59). Each case
+    // says how the server reads the text.
+    #[test]
+    fn blocks_second_statement_hidden_by_dialect_quote_and_comment_rules() {
+        for d in [Postgres, MySql, Sqlite] {
+            // Differential: each comment ends at its own `*/`, then DROP runs.
+            blocked("SELECT 1 /* x */ /* y */; DROP TABLE t", d);
+            // Differential: whatever the server makes of the character, a
+            // second statement follows the `;`. The parser cannot read it.
+            for sep in ['\u{A0}', '\u{2028}', '\u{FEFF}', '\u{0}'] {
+                blocked(&format!("SELECT 1;{sep}DROP TABLE t"), d);
+            }
+        }
+        // Differential: with standard_conforming_strings on (the default),
+        // `\` is not an escape, so the string is `\` and DROP runs.
+        blocked(r"SELECT '\'; DROP TABLE t; --'", Postgres);
+        // Differential: `#` is the XOR operator, not a comment.
+        blocked("SELECT 1 #x; DROP TABLE t", Postgres);
+        for d in [MySql, Sqlite] {
+            // Differential: comments do not nest, so the comment ends at the
+            // first `*/` and DROP runs.
+            blocked("SELECT 1 /* a /* b */ ; DROP TABLE t; */", d);
+            blocked("SELECT 1 /* /* */ ; DROP TABLE t; /* */", d);
+        }
+    }
+
+    #[test]
+    fn allows_one_statement_that_only_looks_like_two_in_another_dialect() {
+        // Differential: in an E'' string `\'` is an escaped quote, so it is
+        // one string.
+        allowed(r"SELECT E'a\'; DROP TABLE t; --'", Postgres);
+        // Differential: a dollar-quoted string.
+        allowed("SELECT $$; DROP TABLE t; $$", Postgres);
+        // Differential: comments nest, so the comment ends at the last `*/`.
+        allowed("SELECT 1 /* a /* b */ ; DROP TABLE t; */", Postgres);
+        // Differential: `#` starts a comment to the end of the line.
+        allowed("SELECT 1 # ; DROP TABLE t", MySql);
+        // Differential: `\'` is an escaped quote, so it is one string.
+        allowed(r"SELECT '\'; DROP TABLE t; --'", MySql);
+        for d in [MySql, Sqlite] {
+            // Differential: `-- ` starts a comment to the end of the line.
+            allowed("SELECT 1 -- x; DROP TABLE t", d);
+        }
+        // Differential: a doubled backtick is an escaped backtick, so it is
+        // one identifier.
+        allowed("SELECT `x``; DROP TABLE t; --`", Sqlite);
+    }
+
     fn mixed(s: &str) -> String {
         s.chars()
             .enumerate()
