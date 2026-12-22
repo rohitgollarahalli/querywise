@@ -37,6 +37,10 @@ pub enum QueryError {
     )]
     Timeout { after: Duration },
     /// No connection was free within the pool's acquire timeout.
+    /// The query was refused because it uses a masked column to filter or
+    /// sort (see `mask_filters` in config.toml). It never ran.
+    #[error("{0}")]
+    MaskedColumn(String),
     #[error("the database is still busy (maybe with an earlier query that timed out); try again in a moment")]
     Busy,
 }
@@ -509,6 +513,7 @@ impl Database {
             truncated: collected.rows_cut,
             bytes_truncated: collected.bytes_cut,
             truncated_cells: collected.truncated_cells,
+            masked_columns: Vec::new(),
         })
     }
 
@@ -793,6 +798,9 @@ pub struct QueryResult {
     /// How many cells were shortened by the cell byte cap. Each one ends in a
     /// `… [truncated, N bytes in all]` marker.
     pub truncated_cells: usize,
+    /// Names of the columns whose values were replaced by masking. Set by
+    /// `Gate`; empty when no mask applied.
+    pub masked_columns: Vec<String>,
 }
 
 impl QueryResult {

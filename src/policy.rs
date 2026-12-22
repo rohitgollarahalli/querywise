@@ -223,6 +223,12 @@ pub fn parse(sql: &str, kind: DbKind) -> Result<Vec<Statement>, ParserError> {
     }
 }
 
+/// Whether `name` is a table-valued function allowed in FROM (compared
+/// case-insensitively).
+pub(crate) fn is_allowed_table_function(name: &str) -> bool {
+    ALLOWED_TABLE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str())
+}
+
 /// Checks that `sql` is a single read-only statement.
 pub fn check_read_only(sql: &str, dialect: DbKind) -> Result<(), PolicyError> {
     // sqlparser drops comments, so MySQL's `/*! ... */` (which the server

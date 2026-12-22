@@ -107,6 +107,14 @@ impl App {
             None
         };
         let mut db = Gate::new(db, audit);
+        match config.resolved_masks() {
+            Ok(masks) => db.set_masks(masks),
+            // `load_checked` already refuses a bad mask config; this covers a
+            // config built some other way.
+            Err(e) => db.lock(format!(
+                "Cannot use the mask rules: {e}. QueryWise runs no queries until they are fixed."
+            )),
+        }
         if let Some(message) = refuse_queries {
             db.lock(message);
         }
@@ -135,6 +143,9 @@ impl App {
             Err(e) => return Err(e),
         };
         let table_count = schema.tables.len();
+        // A rule that matches nothing masks nothing: say so where it cannot
+        // be missed (`-e` prints the same lines to stderr).
+        let mask_warnings = db.mask_warnings();
         let mut chat_messages = vec![ChatMessage {
             role: "info".to_string(),
             content: format!(
@@ -147,6 +158,11 @@ impl App {
         for warning in [config_warning, bookmark_warning, schema_error]
             .into_iter()
             .flatten()
+            .chain(
+                mask_warnings
+                    .iter()
+                    .map(|w| format!("Mask rule matches nothing: {w}")),
+            )
         {
             chat_messages.push(ChatMessage {
                 role: "error".to_string(),
@@ -170,11 +186,20 @@ impl App {
             selected_table: 0,
             result_scroll: 0,
             schema_scroll: 0,
-            status: format!(
-                "Connected to {} | {} tables",
-                redact_url(&conn_url),
-                table_count
-            ),
+            status: if mask_warnings.is_empty() {
+                format!(
+                    "Connected to {} | {} tables",
+                    redact_url(&conn_url),
+                    table_count
+                )
+            } else {
+                format!(
+                    "WARNING: {} mask rule{} match nothing (see chat) | {} tables",
+                    mask_warnings.len(),
+                    if mask_warnings.len() == 1 { "" } else { "s" },
+                    table_count
+                )
+            },
             should_quit: false,
             query_history,
             saved_input: String::new(),
@@ -187,11 +212,24 @@ impl App {
         self.db.is_read_only()
     }
 
+    /// True when `[[mask]]` rules are in force.
+    pub fn masks_active(&self) -> bool {
+        self.db.masks_active()
+    }
+
+    /// True while the person at the keyboard has switched masks off (Ctrl+U).
+    pub fn masks_off(&self) -> bool {
+        self.db.masks_off()
+    }
+
     pub fn set_safe_mode(&mut self, on: bool) {
         self.db.set_read_only(on);
     }
 
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
+        for w in self.db.mask_warnings() {
+            eprintln!("warning: mask rule matches nothing: {w}");
+        }
         let result = self.db.query(query, "cli").await?;
         println!("{}", result.columns.join("\t"));
         for row in &result.rows {
@@ -215,6 +253,9 @@ impl App {
     }
 
     pub async fn run(&mut self) -> Result<()> {
+        // Only the interactive screen may show masked values, and only on
+        // request (Ctrl+U). `-e` never calls this.
+        self.db.allow_unmask();
         // Restore before the default hook prints, so the panic message is
         // readable.
         let hook = std::panic::take_hook();
@@ -267,6 +308,14 @@ impl App {
                         }
                     ),
                 });
+                return Ok(false);
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                if !self.db.masks_active() {
+                    self.info("No [[mask]] rules are configured.".to_string());
+                    return Ok(false);
+                }
+                self.toggle_masks();
                 return Ok(false);
             }
             (KeyCode::Tab, _) => {
@@ -799,9 +848,54 @@ impl App {
         }
     }
 
+    /// Ctrl+U: shows real values to the person at the keyboard, or hides
+    /// them again.
+    fn toggle_masks(&mut self) {
+        let off = !self.db.masks_off();
+        match self.db.set_masks_off(off, "tui") {
+            Ok(audit_warning) => {
+                // What is on screen was fetched under the other setting:
+                // real values must not stay once masks are back on (nor be
+                // exported later), and masked rows under "MASK OFF" would
+                // mislead. Run the query again to see it.
+                self.result_columns.clear();
+                self.result_rows.clear();
+                self.result_info.clear();
+                self.result_scroll = 0;
+                self.result_truncated_cells = 0;
+                self.result_bytes_truncated = false;
+                self.status = format!("Masks {}", if off { "OFF" } else { "ON" });
+                let note = if off {
+                    "Masks OFF: you see real values. They are still hidden from the AI \
+                     and from error text, and CSV export is off. The result was cleared: run \
+                     the query again. Press Ctrl+U to turn masks back on."
+                } else {
+                    "Masks ON. The result was cleared: run the query again."
+                };
+                self.info(note.to_string());
+                if let Some(w) = audit_warning {
+                    self.status = "Masks ON (audit failed)".to_string();
+                    self.error(format!("Masks are ON, but {w}"));
+                }
+            }
+            Err(e) => self.error(format!("Masks unchanged: {e}")),
+        }
+    }
+
     fn export_csv(&mut self, dir: &Path) {
         if self.result_columns.is_empty() {
             self.status = "Nothing to export".to_string();
+            return;
+        }
+        // Showing real values is for the screen only: they are never written
+        // to a file.
+        if self.db.masks_off() {
+            self.status = "Export refused while masks are off".to_string();
+            self.error(
+                "Export refused: masks are off, so the result holds real values. Press Ctrl+U \
+                 to turn masks on, run the query again, then export."
+                    .to_string(),
+            );
             return;
         }
 
@@ -1322,6 +1416,62 @@ mod tests {
         assert_eq!(app.bookmarks.count(), 0);
     }
 
+    /// An app on a database with one masked column and one row.
+    async fn masked_app() -> App {
+        let mut app = test_app().await;
+        app.set_safe_mode(false);
+        app.db
+            .query("INSERT INTO t (id, name) VALUES (1, 'secret-name')", "test")
+            .await
+            .unwrap();
+        app.set_safe_mode(true);
+        let cfg: AppConfig =
+            toml::from_str("[[mask]]\ntable = \"t\"\ncolumns = [\"name\"]\n").unwrap();
+        app.db.set_masks(cfg.resolved_masks().unwrap());
+        app.db.allow_unmask();
+        app.db.schema().await.unwrap();
+        app
+    }
+
+    fn shown(app: &App) -> String {
+        format!("{:?}{:?}", app.result_columns, app.result_rows)
+    }
+
+    #[tokio::test]
+    async fn rows_fetched_while_masks_were_off_do_not_outlive_the_switch() {
+        let mut app = masked_app().await;
+        let ctrl_u = |app: &mut App| app.toggle_masks();
+        app.query_input.set_text("SELECT id, name FROM t");
+        app.submit_query().await.unwrap();
+        assert!(shown(&app).contains("***") && !shown(&app).contains("secret-name"));
+        // Masks off: the masked rows on screen go, the next query is clear.
+        ctrl_u(&mut app);
+        assert!(app.masks_off());
+        assert!(app.result_rows.is_empty() && app.result_columns.is_empty());
+        app.query_input.set_text("SELECT id, name FROM t");
+        app.submit_query().await.unwrap();
+        assert!(shown(&app).contains("secret-name"), "{}", shown(&app));
+        // Export is refused while real values are on screen: nothing is
+        // written.
+        let before = app.chat_messages.len();
+        let dir = std::env::temp_dir().join(format!("qw-29-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.export_csv(&dir);
+        assert!(app.status.contains("refused"), "{}", app.status);
+        let written = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(written, 0, "a file was exported while masks were off");
+        assert!(!app.chat_messages[before..]
+            .iter()
+            .any(|m| m.content.contains("Exported to")));
+        // Masks back on: the clear rows are gone from the screen.
+        ctrl_u(&mut app);
+        assert!(!app.masks_off());
+        assert!(!shown(&app).contains("secret-name"), "{}", shown(&app));
+        assert!(app.result_rows.is_empty() && app.result_columns.is_empty());
+        assert!(app.result_info.is_empty());
+    }
+
     #[tokio::test]
     async fn export_to_unwritable_dir_reports_an_error() {
         let mut app = test_app().await;
@@ -1438,5 +1588,10 @@ mod auto_fix_tests {
         assert!(!should_auto_fix(&timeout));
         assert!(should_auto_fix(&anyhow::anyhow!("syntax error")));
         assert!(!should_auto_fix(&QueryError::Busy.into()));
+        // A refusal for using a masked column never ran, and the AI must not
+        // be asked to rewrite it around the rule.
+        assert!(!should_auto_fix(
+            &QueryError::MaskedColumn("blocked: masked".into()).into()
+        ));
     }
 }

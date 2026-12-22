@@ -252,6 +252,7 @@ fn format_line_is_one_short_readable_line() {
         truncated: false,
         bytes_truncated: false,
         truncated_cells: 0,
+        masked_columns: 0,
     };
     let out = audit::format_line(&serde_json::to_string(&rec).unwrap());
     assert!(!out.contains('\n') && !out.contains('\x1b'), "{out:?}");

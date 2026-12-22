@@ -69,12 +69,20 @@ pub struct AuditRecord {
     pub bytes_truncated: bool,
     /// Cells shortened by the cell byte cap.
     pub truncated_cells: usize,
+    /// How many result columns were replaced by masking (a count, never
+    /// names or values). Absent when none were.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub masked_columns: usize,
     /// `sql` was longer than 64 KiB and was cut.
     #[serde(default)]
     pub sql_truncated: bool,
     /// `request` was longer than 64 KiB and was cut.
     #[serde(default)]
     pub request_truncated: bool,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// `text` cut to at most `max` bytes on a character boundary.
@@ -132,6 +140,7 @@ impl AuditRecord {
             truncated: false,
             bytes_truncated: false,
             truncated_cells: 0,
+            masked_columns: 0,
         }
     }
 

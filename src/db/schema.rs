@@ -27,6 +27,25 @@ pub struct TableInfo {
     /// The planner's estimate, never a `COUNT(*)`. `None` when the database
     /// has no estimate (SQLite, views, tables never analyzed).
     pub row_count: Option<i64>,
+    /// SQLite: a virtual table, or a table a virtual table keeps its data
+    /// in. Their rows are reachable under more than one name.
+    #[serde(default)]
+    pub special: TableSpecial,
+}
+
+/// What else a SQLite table is, besides a table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TableSpecial {
+    #[default]
+    None,
+    /// `CREATE VIRTUAL TABLE ... USING module(args)`, with its text as
+    /// stored in `sqlite_master` (`None` if there is none to read).
+    Virtual { sql: Option<String> },
+    /// A shadow table: the storage of the virtual table `owner` (`None`
+    /// when SQLite calls it a shadow table and no virtual table of ours
+    /// has a name it starts with).
+    Shadow { owner: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -42,6 +61,17 @@ pub struct ColumnInfo {
     pub data_type: String,
     pub is_nullable: bool,
     pub is_primary_key: bool,
+    /// A `[[mask]]` rule covers this column. Set when the schema is loaded.
+    #[serde(default)]
+    pub masked: bool,
+    /// A generated (computed) column: its values come from other columns of
+    /// the row.
+    #[serde(default)]
+    pub generated: bool,
+    /// A column `SELECT *` does not return (a hidden column of a SQLite
+    /// virtual table). It can still be read by name.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl SchemaInfo {
@@ -123,6 +153,16 @@ impl SchemaInfo {
                 self.warnings
             ));
         }
+        if self
+            .tables
+            .iter()
+            .any(|t| t.columns.iter().any(|c| c.masked))
+        {
+            ddl.push_str(
+                "-- NOTE: columns marked `-- masked` hold sensitive data. Their values are hidden \
+                 from you, and queries that filter, sort or compute on them are refused.\n",
+            );
+        }
         if !ddl.is_empty() {
             ddl.push('\n');
         }
@@ -144,10 +184,13 @@ impl SchemaInfo {
                 None => ddl.push_str(&format!("-- {what}: {shown}\n")),
             }
             ddl.push_str(&format!("CREATE TABLE {name} (\n"));
-            let cols: Vec<String> = table
-                .columns
+            // A hidden column of a virtual table is no column to list.
+            let shown_cols: Vec<&ColumnInfo> = table.columns.iter().filter(|c| !c.hidden).collect();
+            let last = shown_cols.len().saturating_sub(1);
+            let cols: Vec<String> = shown_cols
                 .iter()
-                .map(|c| {
+                .enumerate()
+                .map(|(i, c)| {
                     let mut parts = format!("  {} {}", self.quote(&c.name), c.data_type);
                     if c.is_primary_key {
                         parts.push_str(" PRIMARY KEY");
@@ -155,10 +198,19 @@ impl SchemaInfo {
                     if !c.is_nullable {
                         parts.push_str(" NOT NULL");
                     }
+                    if i != last {
+                        parts.push(',');
+                    }
+                    if c.generated {
+                        parts.push_str(" -- generated (computed, read only)");
+                    }
+                    if c.masked {
+                        parts.push_str(" -- masked");
+                    }
                     parts
                 })
                 .collect();
-            ddl.push_str(&cols.join(",\n"));
+            ddl.push_str(&cols.join("\n"));
             ddl.push_str("\n);\n\n");
         }
         ddl
@@ -176,6 +228,7 @@ mod tests {
             kind,
             columns: vec![],
             row_count: None,
+            special: TableSpecial::None,
         }
     }
 
@@ -200,6 +253,9 @@ mod tests {
             data_type: "text".into(),
             is_nullable: true,
             is_primary_key: false,
+            masked: false,
+            generated: false,
+            hidden: false,
         }
     }
 
@@ -365,5 +421,40 @@ mod tests {
             ddl.contains("CREATE TABLE \"a\nDROP TABLE x;\r\u{7}b\" ("),
             "{ddl:?}"
         );
+    }
+
+    #[test]
+    fn ddl_marks_masked_columns_and_keeps_the_commas() {
+        let mut email = col("email");
+        email.masked = true;
+        let mut t = t(None, "users", TableKind::Table);
+        t.columns = vec![col("id"), email, col("name")];
+        let ddl = info(vec![t], false).to_ddl();
+        assert!(ddl.contains("\"email\" text, -- masked\n"), "{ddl}");
+        assert!(ddl.contains("\"id\" text,\n"), "{ddl}");
+        assert!(ddl.contains("\"name\" text\n);"), "{ddl}");
+        assert!(ddl.contains("cannot") || ddl.contains("hidden"), "{ddl}");
+        // No masked column, no note and no marks.
+        let mut plain = t_users();
+        plain.columns = vec![col("id")];
+        let ddl = info(vec![plain], false).to_ddl();
+        assert!(!ddl.contains("masked"), "{ddl}");
+    }
+
+    fn t_users() -> TableInfo {
+        t(None, "users", TableKind::Table)
+    }
+
+    #[test]
+    fn ddl_has_no_values() {
+        // The schema type has nowhere to hold a sample value; the DDL is
+        // names and types only.
+        let mut c = col("email");
+        c.masked = true;
+        let mut tbl = t_users();
+        tbl.columns = vec![c];
+        tbl.row_count = Some(5);
+        let ddl = info(vec![tbl], false).to_ddl();
+        assert!(!ddl.contains('@'), "{ddl}");
     }
 }

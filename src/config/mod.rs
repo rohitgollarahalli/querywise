@@ -3,7 +3,28 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Every key config.toml may hold at the top level: the fields of
+/// [`AppConfig`]. Any other key stops all queries (see `load_file`).
+pub const KEYS: [&str; 15] = [
+    "anthropic_api_key",
+    "openai_api_key",
+    "ollama_url",
+    "ollama_model",
+    "default_ai_provider",
+    "max_rows",
+    "statement_timeout_secs",
+    "max_cell_bytes",
+    "max_result_bytes",
+    "audit",
+    "audit_log",
+    "mask",
+    "mask_filters",
+    "mask_trusted_relations",
+    "mask_trusted_functions",
+];
+
 #[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub anthropic_api_key: Option<String>,
     pub openai_api_key: Option<String>,
@@ -28,6 +49,20 @@ pub struct AppConfig {
     /// Where the audit log goes. Missing or empty means
     /// `<data dir>/querywise/audit.jsonl`.
     pub audit_log: Option<String>,
+    /// Columns whose values must never leave the process unmasked. See
+    /// `crate::mask::rules`. Any mistake in a mask key stops all queries.
+    #[serde(default)]
+    pub mask: Vec<crate::mask::rules::RawMaskRule>,
+    /// `refuse` (default) or `allow`: what to do with a query that filters or
+    /// sorts on a masked column.
+    pub mask_filters: Option<crate::mask::MaskFilters>,
+    /// Views and tables outside the catalog that are known to hold nothing
+    /// sensitive (`table` or `schema.table`, globs).
+    #[serde(default)]
+    pub mask_trusted_relations: Vec<String>,
+    /// Extra functions that only transform their arguments.
+    #[serde(default)]
+    pub mask_trusted_functions: Vec<String>,
 }
 
 /// What `AppConfig::load_checked` found.
@@ -106,7 +141,7 @@ impl AppConfig {
     pub fn load_file(path: &std::path::Path) -> Result<Self, String> {
         let fail = |why: String| {
             format!(
-                "Cannot use {}: {}. QueryWise runs no queries while its config cannot be read, because it might turn auditing on. Fix the file or move it away, then start again.",
+                "Cannot use {}: {}. QueryWise runs no queries while its config cannot be read, because it might turn auditing or masking on. Fix the file or move it away, then start again.",
                 path.display(),
                 why
             )
@@ -118,14 +153,27 @@ impl AppConfig {
         };
         let content = String::from_utf8(bytes)
             .map_err(|_| fail("read error: the file is not valid UTF-8".to_string()))?;
-        Self::parse_for_warning(&content).map_err(fail)
+        // A key that does not mean what its author thinks can be a leak (a
+        // misspelt `[[mask]]` is masking switched off), so an unknown key
+        // stops the queries like an unreadable file does. The raw table is
+        // checked first, to name the key.
+        let table: toml::Table =
+            toml::from_str(&content).map_err(|e| fail(Self::position(&content, &e)))?;
+        crate::mask::rules::check_keys(&table, &KEYS).map_err(&fail)?;
+        let config = Self::parse_for_warning(&content).map_err(&fail)?;
+        config.resolved_masks().map_err(&fail)?;
+        Ok(config)
     }
 
     /// Parse config text. The error only says where and what kind of failure
     /// it was: toml's own message can quote the offending line, which may hold
     /// an API key.
     fn parse_for_warning(content: &str) -> Result<Self, String> {
-        toml::from_str(content).map_err(|e| match e.span() {
+        toml::from_str(content).map_err(|e| Self::position(content, &e))
+    }
+
+    fn position(content: &str, e: &toml::de::Error) -> String {
+        match e.span() {
             Some(span) => {
                 let before = &content[..span.start.min(content.len())];
                 let line = before.matches('\n').count() + 1;
@@ -133,7 +181,7 @@ impl AppConfig {
                 format!("invalid TOML or value at line {}, column {}", line, col)
             }
             None => "invalid TOML".to_string(),
-        })
+        }
     }
 
     /// The AI provider to use: the `--ai-provider` flag, else
@@ -162,6 +210,16 @@ impl AppConfig {
             Some(n) if n > 0 => n,
             _ => crate::db::DEFAULT_MAX_RESULT_BYTES,
         }
+    }
+
+    /// The validated masking policy; no rules means masking is off.
+    pub fn resolved_masks(&self) -> Result<crate::mask::MaskConfig, String> {
+        crate::mask::rules::resolve(
+            &self.mask,
+            self.mask_filters,
+            &self.mask_trusted_relations,
+            &self.mask_trusted_functions,
+        )
     }
 
     pub fn resolved_audit(&self) -> bool {
@@ -303,5 +361,92 @@ mod tests {
             config.resolve_provider(Some("openai".to_string())),
             "openai"
         );
+    }
+
+    #[test]
+    fn mask_config_loads_from_file_and_bad_mask_config_refuses_queries() {
+        let p = scratch("mask");
+        std::fs::write(
+            &p,
+            "mask_filters = \"allow\"\n[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n",
+        )
+        .unwrap();
+        let c = AppConfig::load_file(&p).unwrap();
+        let m = c.resolved_masks().unwrap();
+        assert!(m.is_active());
+        assert_eq!(m.filters, crate::mask::MaskFilters::Allow);
+        // Every mistake in a mask key stops the queries: it never falls back
+        // to "no masking".
+        for bad in [
+            "[[masks]]\ntable = \"users\"\ncolumns = [\"email\"]\n",
+            "mask_filter = \"allow\"\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nmode = \"hsah\"\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = []\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nkeep = 3\n",
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nextra = 1\n",
+            "mask = \"users.email\"\n",
+            // A typo without "mask" in it, and any other unknown key.
+            "[[msak]]\ntable = \"users\"\ncolumns = [\"email\"]\n",
+            "max_row = 5\n",
+            "[mask_rules]\nx = 1\n",
+            // Top-level keys written after a [[mask]] table belong to that
+            // table in TOML: an unknown field of the rule.
+            "[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\nmask_filters = \"allow\"\n",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let e = AppConfig::load_file(&p).unwrap_err();
+            assert!(e.contains("runs no queries"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn unknown_key_is_named_and_every_real_key_is_known() {
+        let p = scratch("keys");
+        std::fs::write(&p, "[[msak]]\ntable = \"users\"\ncolumns = [\"email\"]\n").unwrap();
+        let e = AppConfig::load_file(&p).unwrap_err();
+        assert!(e.contains("unknown key `msak`"), "{e}");
+        // Every field of the struct, set, written out and read back: a field
+        // added without its name in KEYS fails here (and this literal stops
+        // compiling until the field is listed).
+        let full = AppConfig {
+            anthropic_api_key: Some("a".into()),
+            openai_api_key: Some("b".into()),
+            ollama_url: Some("c".into()),
+            ollama_model: Some("d".into()),
+            default_ai_provider: Some("ollama".into()),
+            max_rows: Some(1),
+            statement_timeout_secs: Some(2),
+            max_cell_bytes: Some(3),
+            max_result_bytes: Some(4),
+            audit: Some(false),
+            audit_log: Some("/x/a.jsonl".into()),
+            mask: vec![crate::mask::rules::RawMaskRule {
+                schema: None,
+                table: "users".into(),
+                columns: vec!["email".into()],
+                mode: None,
+                keep: None,
+            }],
+            mask_filters: Some(crate::mask::MaskFilters::Refuse),
+            mask_trusted_relations: vec!["v".into()],
+            mask_trusted_functions: vec!["f".into()],
+        };
+        let text = toml::to_string(&full).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        let mut written: Vec<&str> = table.keys().map(String::as_str).collect();
+        let mut known = KEYS.to_vec();
+        written.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(written, known);
+        std::fs::write(&p, text).unwrap();
+        let c = AppConfig::load_file(&p).unwrap();
+        assert_eq!(c.max_result_bytes, Some(4));
+        assert!(c.resolved_masks().unwrap().is_active());
+    }
+
+    #[test]
+    fn no_mask_keys_means_masking_is_off() {
+        let c = AppConfig::default();
+        assert!(!c.resolved_masks().unwrap().is_active());
     }
 }

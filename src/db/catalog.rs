@@ -10,7 +10,7 @@
 //! `information_schema.tables.table_rows`) or absent.
 
 use super::connection::{Database, QueryError, QueryResult};
-use super::schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind};
+use super::schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind, TableSpecial};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -260,11 +260,87 @@ async fn load_schema_with(db: &Database, lim: FallbackLimits) -> Result<SchemaIn
     })
     .await;
     let mut info = assemble(db.db_type.clone(), list, cols, fallback);
+    if db.db_type == "sqlite" {
+        mark_sqlite_special(db, &mut info).await;
+    }
     if let Some(why) = stop {
         // The stop reason is the more useful line than the first read error.
         info.first_error = Some(format!("columns are incomplete: {why}"));
     }
     Ok(info)
+}
+
+/// SQLite virtual tables with their definition.
+const SQLITE_VIRTUAL: &str = "\
+SELECT name, sql FROM sqlite_master \
+WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'";
+
+/// What SQLite itself calls a virtual or shadow table (3.37 and later).
+const SQLITE_TABLE_LIST: &str = "\
+SELECT name, type FROM pragma_table_list \
+WHERE schema = 'main' AND type IN ('virtual', 'shadow')";
+
+/// Marks SQLite's virtual tables and the tables they keep their data in.
+///
+/// A virtual table's rows have more than one name: an FTS table with
+/// `content=` reads another table, and FTS and rtree tables store their rows
+/// in ordinary tables called `<name>_content`, `<name>_data`, `<name>_rowid`
+/// and so on. Masking has to know, or a masked column is readable in clear
+/// under the other name. A table whose name starts with a virtual table's
+/// name and `_` is taken for its shadow table; that also catches a user
+/// table named that way, which then is only masked more than needed.
+///
+/// A read that fails marks nothing from that read; the two reads overlap, so
+/// either one finds the virtual tables.
+async fn mark_sqlite_special(db: &Database, info: &mut SchemaInfo) {
+    let mut virtuals: Vec<(String, Option<String>)> = Vec::new();
+    let mut shadows: Vec<String> = Vec::new();
+    if let Ok(r) = db.run_catalog(SQLITE_VIRTUAL, &[]).await {
+        for row in r.rows {
+            virtuals.push((row[0].clone(), Some(row[1].clone())));
+        }
+    }
+    if let Ok(r) = db.run_catalog(SQLITE_TABLE_LIST, &[]).await {
+        for row in r.rows {
+            match row[1].as_str() {
+                "virtual" => {
+                    if !virtuals
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(&row[0]))
+                    {
+                        virtuals.push((row[0].clone(), None));
+                    }
+                }
+                _ => shadows.push(row[0].clone()),
+            }
+        }
+    }
+    for t in &mut info.tables {
+        if let Some((_, sql)) = virtuals
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&t.name))
+        {
+            t.special = TableSpecial::Virtual { sql: sql.clone() };
+            continue;
+        }
+        // The longest virtual table name this one continues with `_`.
+        let lower = t.name.to_ascii_lowercase();
+        let owner = virtuals
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| {
+                let p = format!("{}_", n.to_ascii_lowercase());
+                lower.starts_with(&p)
+            })
+            .max_by_key(|n| n.len());
+        if let Some(owner) = owner {
+            t.special = TableSpecial::Shadow {
+                owner: Some(owner.clone()),
+            };
+        } else if shadows.iter().any(|n| n.eq_ignore_ascii_case(&t.name)) {
+            t.special = TableSpecial::Shadow { owner: None };
+        }
+    }
 }
 
 /// Tables that need a read of their own: those with no columns (or, at a cut,
@@ -288,7 +364,11 @@ async fn all_columns(db: &Database) -> Columns {
         _ => return Columns::default(),
     };
     let sqlite = db.db_type == "sqlite";
-    let res = match db.run_catalog(sql, &[]).await {
+    let res = match if db.db_type == "mysql" {
+        run_mysql_columns(db, sql, MYSQL_ALL_COLUMNS_OLD, &[]).await
+    } else {
+        db.run_catalog(sql, &[]).await
+    } {
         Ok(r) => r,
         Err(e) => {
             return Columns {
@@ -311,6 +391,9 @@ async fn all_columns(db: &Database) -> Columns {
                     data_type: r[2].clone(),
                     is_nullable: r[3] == "0",
                     is_primary_key: r[4].parse::<i64>().unwrap_or(0) > 0,
+                    masked: false,
+                    generated: matches!(r[5].as_str(), "2" | "3"),
+                    hidden: r[5] == "1",
                 },
             )
         } else {
@@ -321,6 +404,10 @@ async fn all_columns(db: &Database) -> Columns {
                     data_type: r[3].clone(),
                     is_nullable: r[4] == "YES",
                     is_primary_key: r[5] == "YES",
+                    masked: false,
+                    generated: r[6] == "YES",
+                    // MySQL: an INVISIBLE column, which `*` leaves out.
+                    hidden: r.get(7).is_some_and(|h| h == "YES"),
                 },
             )
         };
@@ -382,6 +469,7 @@ fn assemble(db_type: String, list: TableList, cols: Columns, mut fallback: Fallb
             kind: entry.kind,
             columns,
             row_count: entry.estimated_rows,
+            special: TableSpecial::None,
         });
     }
     SchemaInfo {
@@ -427,7 +515,8 @@ WHERE table_schema::text = $1 AND table_name::text = $2 \
 
 const POSTGRES_COLUMNS: &str = "\
 SELECT c.column_name::text, c.data_type::text, c.is_nullable::text, \
-  CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END \
+  CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN c.is_generated::text = 'ALWAYS' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns c \
 LEFT JOIN (SELECT DISTINCT kcu.table_schema AS s, kcu.table_name AS t, kcu.column_name AS c \
   FROM information_schema.table_constraints tc \
@@ -443,10 +532,18 @@ WHERE c.table_schema::text = $1 AND c.table_name::text = $2 \
 ORDER BY c.ordinal_position";
 
 /// Every column of every listed table in one read. Row layout:
-/// schema, table, column, type, nullable (YES/NO), primary key (YES/NO).
+/// schema, table, column, type, nullable (YES/NO), primary key (YES/NO),
+/// generated (YES/NO).
+///
+/// The masking analysis takes a table to have exactly the columns listed
+/// here, so nothing a query can name may be left out. `information_schema.
+/// columns` lists generated columns on both servers and MySQL's INVISIBLE
+/// columns; PostgreSQL's system columns (`ctid`, `xmin`, ...) are not listed
+/// and hold no user data.
 const POSTGRES_ALL_COLUMNS: &str = "\
 SELECT c.table_schema::text, c.table_name::text, c.column_name::text, c.data_type::text, \
-  c.is_nullable::text, CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END \
+  c.is_nullable::text, CASE WHEN pk.c IS NULL THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN c.is_generated::text = 'ALWAYS' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns c \
 LEFT JOIN (SELECT DISTINCT kcu.table_schema AS s, kcu.table_name AS t, kcu.column_name AS c \
   FROM information_schema.table_constraints tc \
@@ -468,17 +565,38 @@ ORDER BY array_position(current_schemas(false)::text[], c.table_schema::text), \
 const MYSQL_ALL_COLUMNS: &str = "\
 SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
   CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
-  CASE WHEN column_key = 'PRI' THEN 'YES' ELSE 'NO' END \
+  CASE WHEN column_key = 'PRI' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns \
 WHERE table_schema = DATABASE() \
 ORDER BY table_name, ordinal_position";
 
-/// SQLite: table-valued `pragma_table_info` joined to the table list, so one
+/// The same read for servers whose `information_schema.columns` has no
+/// `generation_expression` (MySQL 5.6, MariaDB before 10.2). Generated
+/// columns are read from `extra` instead, and anything that might be one
+/// counts as one: `generated` only labels the column in the schema text.
+const MYSQL_ALL_COLUMNS_OLD: &str = "\
+SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
+  CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
+  CASE WHEN column_key = 'PRI' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN extra LIKE '%GENERATED%' OR extra LIKE '%VIRTUAL%' \
+    OR extra LIKE '%PERSISTENT%' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
+FROM information_schema.columns \
+WHERE table_schema = DATABASE() \
+ORDER BY table_name, ordinal_position";
+
+/// SQLite: table-valued `pragma_table_xinfo` joined to the table list, so one
 /// statement (and one snapshot) covers every table. Layout: table, column,
-/// type, notnull, pk position.
+/// type, notnull, pk position, hidden.
+///
+/// `table_xinfo`, not `table_info`: the latter leaves out generated columns
+/// (`hidden` 2 virtual, 3 stored) and the hidden columns of virtual tables
+/// (1), all of which a query can name.
 const SQLITE_ALL_COLUMNS: &str = "\
-SELECT m.name, p.name, p.type, p.\"notnull\", p.pk \
-FROM sqlite_master m, pragma_table_info(m.name) p \
+SELECT m.name, p.name, p.type, p.\"notnull\", p.pk, p.hidden \
+FROM sqlite_master m, pragma_table_xinfo(m.name) p \
 WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
 ORDER BY m.name, p.cid";
 
@@ -489,16 +607,52 @@ WHERE table_schema = ? AND table_name = ? \
 
 const MYSQL_COLUMNS: &str = "\
 SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
-  CAST(column_key AS CHAR) \
+  CAST(column_key AS CHAR), \
+  CASE WHEN COALESCE(generation_expression, '') = '' THEN 'NO' ELSE 'YES' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
 FROM information_schema.columns \
 WHERE table_schema = ? AND table_name = ? \
 ORDER BY ordinal_position";
+
+/// See `MYSQL_ALL_COLUMNS_OLD`.
+const MYSQL_COLUMNS_OLD: &str = "\
+SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), CAST(is_nullable AS CHAR), \
+  CAST(column_key AS CHAR), \
+  CASE WHEN extra LIKE '%GENERATED%' OR extra LIKE '%VIRTUAL%' \
+    OR extra LIKE '%PERSISTENT%' THEN 'YES' ELSE 'NO' END, \
+  CASE WHEN extra LIKE '%INVISIBLE%' THEN 'YES' ELSE 'NO' END \
+FROM information_schema.columns \
+WHERE table_schema = ? AND table_name = ? \
+ORDER BY ordinal_position";
+
+/// True for the error a server without `generation_expression` gives
+/// (MySQL 1054, "Unknown column 'generation_expression' in 'field list'").
+fn lacks_generation_expression(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("generation_expression") && (e.contains("unknown column") || e.contains("1054"))
+}
+
+/// Runs a MySQL column read, and the older form of it if the server does not
+/// have `generation_expression`.
+async fn run_mysql_columns(
+    db: &Database,
+    sql: &str,
+    old: &str,
+    binds: &[String],
+) -> Result<QueryResult> {
+    match db.run_catalog(sql, binds).await {
+        Err(e) if lacks_generation_expression(&format!("{e:#}")) => {
+            db.run_catalog(old, binds).await
+        }
+        other => other,
+    }
+}
 
 const SQLITE_EXISTS: &str = "\
 SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE";
 
 const SQLITE_COLUMNS: &str = "\
-SELECT name, type, \"notnull\", pk FROM pragma_table_info(?1) ORDER BY cid";
+SELECT name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid";
 
 /// Describes one table or view. `schema` of `None` means the current one
 /// (Postgres: the first schema on the `search_path` that has the table;
@@ -545,7 +699,7 @@ pub async fn describe_table(
             if db.run_catalog(MYSQL_EXISTS, &binds).await?.rows.is_empty() {
                 return Err(no_such());
             }
-            let cols = db.run_catalog(MYSQL_COLUMNS, &binds).await?;
+            let cols = run_mysql_columns(db, MYSQL_COLUMNS, MYSQL_COLUMNS_OLD, &binds).await?;
             Ok(detail(Some(schema), table, cols, |r| r[3] == "PRI"))
         }
         "sqlite" => {
@@ -565,6 +719,9 @@ pub async fn describe_table(
                     data_type: r[1].clone(),
                     is_nullable: r[2] == "0",
                     is_primary_key: r[3].parse::<i64>().unwrap_or(0) > 0,
+                    masked: false,
+                    generated: matches!(r[4].as_str(), "2" | "3"),
+                    hidden: r[4] == "1",
                 })
                 .collect();
             Ok(TableDetail {
@@ -591,6 +748,9 @@ fn detail(
             data_type: r[1].clone(),
             is_nullable: r[2] == "YES",
             is_primary_key: is_pk(r),
+            masked: false,
+            generated: r[4] == "YES",
+            hidden: r.get(5).is_some_and(|h| h == "YES"),
         })
         .collect();
     TableDetail {
@@ -715,6 +875,27 @@ mod tests {
         assert_eq!(v.columns[0].name, "note");
     }
 
+    #[test]
+    fn old_mysql_servers_fall_back_without_generation_expression() {
+        assert!(lacks_generation_expression(
+            "error returned from database: 1054 (42S22): Unknown column 'generation_expression' in 'field list'"
+        ));
+        assert!(!lacks_generation_expression("Access denied for user"));
+        assert!(!lacks_generation_expression(
+            "Unknown column 'x' in 'field list'"
+        ));
+        for sql in [MYSQL_ALL_COLUMNS_OLD, MYSQL_COLUMNS_OLD] {
+            assert!(!sql.contains("generation_expression"), "{sql}");
+        }
+        // Same number of columns as the current queries, so the readers work.
+        let n = |s: &str| {
+            s.split("FROM").next().unwrap().matches("CAST(").count()
+                + s.split("FROM").next().unwrap().matches("CASE").count()
+        };
+        assert_eq!(n(MYSQL_ALL_COLUMNS), n(MYSQL_ALL_COLUMNS_OLD));
+        assert_eq!(n(MYSQL_COLUMNS), n(MYSQL_COLUMNS_OLD));
+    }
+
     #[tokio::test]
     async fn no_count_star_is_issued() {
         // Every catalog statement is a constant in this module; none counts
@@ -731,6 +912,8 @@ mod tests {
             SQLITE_ALL_COLUMNS,
             MYSQL_EXISTS,
             MYSQL_COLUMNS,
+            MYSQL_ALL_COLUMNS_OLD,
+            MYSQL_COLUMNS_OLD,
             SQLITE_EXISTS,
             SQLITE_COLUMNS,
         ] {
@@ -767,6 +950,9 @@ mod tests {
             data_type: "int".into(),
             is_nullable: true,
             is_primary_key: false,
+            masked: false,
+            generated: false,
+            hidden: false,
         }
     }
 

@@ -555,3 +555,107 @@ async fn catalog_checks(db: Database, table: String, _is_postgres: bool) {
     let cols: Vec<_> = mine.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(cols, ["id", "name"]);
 }
+
+/// Masking takes a table to have exactly the columns the catalog lists, and
+/// treats generated columns specially, so the flags must be right on a real
+/// server: a generated column is listed and marked, on MySQL an INVISIBLE
+/// column is listed and marked hidden.
+async fn generated_column_checks(db: Database, table: String, is_postgres: bool) {
+    use querywise::db::catalog::describe_table;
+    let gen = format!("{table}_g");
+    db.execute_query(&format!("DROP TABLE IF EXISTS {gen}"))
+        .await
+        .unwrap();
+    let create = if is_postgres {
+        format!(
+            "CREATE TABLE {gen} (id INT PRIMARY KEY, name VARCHAR(50), \
+             g TEXT GENERATED ALWAYS AS (upper(name)) STORED)"
+        )
+    } else {
+        format!(
+            "CREATE TABLE {gen} (id INT PRIMARY KEY, name VARCHAR(50), \
+             g VARCHAR(50) GENERATED ALWAYS AS (upper(name)) VIRTUAL, h INT INVISIBLE)"
+        )
+    };
+    db.execute_query(&create).await.unwrap();
+    db.execute_query(&format!(
+        "INSERT INTO {gen} (id, name) VALUES (1, 'a'), (2, 'b')"
+    ))
+    .await
+    .unwrap();
+
+    let d = describe_table(&db, None, &gen).await.unwrap();
+    let schema = db.introspect().await.unwrap();
+    let listed = schema.tables.iter().find(|t| t.name == gen).unwrap();
+    for cols in [&d.columns, &listed.columns] {
+        let flags: Vec<(&str, bool, bool)> = cols
+            .iter()
+            .map(|c| (c.name.as_str(), c.generated, c.hidden))
+            .collect();
+        if is_postgres {
+            assert_eq!(
+                flags,
+                [
+                    ("id", false, false),
+                    ("name", false, false),
+                    ("g", true, false)
+                ]
+            );
+        } else {
+            assert_eq!(
+                flags,
+                [
+                    ("id", false, false),
+                    ("name", false, false),
+                    ("g", true, false),
+                    ("h", false, true)
+                ]
+            );
+        }
+    }
+    // `*` returns the generated column and not the invisible one.
+    let r = db
+        .execute_query(&format!("SELECT * FROM {gen} ORDER BY id"))
+        .await
+        .unwrap();
+    assert_eq!(r.columns, ["id", "name", "g"]);
+    assert_eq!(r.rows[0], ["1", "a", "A"]);
+
+    if !is_postgres {
+        // `_rowid` names the integer primary key.
+        let r = db
+            .execute_query(&format!("SELECT _rowid FROM {gen} ORDER BY id"))
+            .await
+            .unwrap();
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[0][0], "1");
+        // Which `_rowid` a subquery reads when an outer query has a column
+        // of that name. The masking analysis takes both readings, so either
+        // answer is covered; this prints which one the server gives.
+        let r = db
+            .execute_query(&format!(
+                "SELECT (SELECT _rowid FROM {gen} ORDER BY id LIMIT 1) AS r \
+                 FROM (SELECT 999 AS _rowid) x"
+            ))
+            .await
+            .unwrap();
+        println!(
+            "mysql: inner _rowid under an outer column _rowid reads {:?}",
+            r.rows[0][0]
+        );
+        assert!(r.rows[0][0] == "1" || r.rows[0][0] == "999", "{r:?}");
+    }
+    db.execute_query(&format!("DROP TABLE IF EXISTS {gen}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn catalog_flags_generated_columns_on_postgres() {
+    with_table("QW_TEST_POSTGRES_URL", "gen", generated_column_checks).await;
+}
+
+#[tokio::test]
+async fn catalog_flags_generated_and_invisible_columns_on_mysql() {
+    with_table("QW_TEST_MYSQL_URL", "gen", generated_column_checks).await;
+}

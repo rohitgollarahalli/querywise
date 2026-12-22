@@ -90,13 +90,20 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             ])));
             if i == app.selected_table {
-                for col in &t.columns {
+                // Hidden columns of a virtual table are not columns to show.
+                for col in t.columns.iter().filter(|c| !c.hidden) {
                     let tc = if col.is_primary_key {
                         Color::Yellow
                     } else {
                         Color::DarkGray
                     };
-                    let pk = if col.is_primary_key { " PK" } else { "" };
+                    let pk = if col.is_primary_key {
+                        " PK"
+                    } else if col.generated {
+                        " (generated)"
+                    } else {
+                        ""
+                    };
                     items.push(ListItem::new(Line::from(vec![
                         Span::styled("   ", Style::default()),
                         Span::styled(&col.name, Style::default().fg(Color::Gray)),
@@ -347,6 +354,20 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" UNSAFE ", Style::default().fg(Color::Black).bg(Color::Red))
     };
 
+    let mask = if app.masks_off() {
+        Span::styled(
+            " MASK OFF ",
+            Style::default().fg(Color::Black).bg(Color::Yellow),
+        )
+    } else if app.masks_active() {
+        Span::styled(
+            " MASKED ",
+            Style::default().fg(Color::Black).bg(Color::Cyan),
+        )
+    } else {
+        Span::styled("", Style::default())
+    };
+
     let hist = if !app.query_history.is_empty() {
         Span::styled(
             format!(" {} queries ", app.query_history.len()),
@@ -358,6 +379,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     let status = Line::from(vec![
         safe,
+        mask,
         Span::styled(
             format!(" {} ", app.status),
             Style::default().fg(Color::Gray),
@@ -391,6 +413,8 @@ fn render_key_hints(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(" History ", Style::default().fg(Color::DarkGray)),
             Span::styled(" Ctrl+S", Style::default().fg(Color::Cyan).bold()),
             Span::styled(" Safe ", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Ctrl+U", Style::default().fg(Color::Cyan).bold()),
+            Span::styled(" Masks ", Style::default().fg(Color::DarkGray)),
             Span::styled(" Ctrl+L", Style::default().fg(Color::Cyan).bold()),
             Span::styled(" Clear ", Style::default().fg(Color::DarkGray)),
             Span::styled(" Ctrl+Q", Style::default().fg(Color::Cyan).bold()),
