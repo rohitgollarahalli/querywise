@@ -72,12 +72,14 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WatchEof<R> {
 /// returned.
 pub async fn run(conn_url: String) -> Result<()> {
     let secrets = secrets_of(&conn_url);
-    match start(&conn_url, secrets.clone())
+    let ended = start(&conn_url, secrets.clone())
         .await?
         .waiting()
         .await
-        .map(|_| ())
-    {
+        .map(|_| ());
+    // Let in-flight database work finish before the runtime goes away.
+    server::drain_blocking(std::time::Duration::from_secs(10)).await;
+    match ended {
         Ok(()) => Ok(()),
         Err(e) => Err(anyhow::anyhow!("{}", redact(&format!("{e:#}"), &secrets))),
     }

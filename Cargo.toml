@@ -63,7 +63,7 @@ rmcp = { version = "~3.16", default-features = false, features = ["server", "mac
 test-db-layer = []
 
 # Calls the database layer directly, which only the `test-db-layer` feature
-# makes public. CI runs it with the feature in the `test` job (Linux only).
+# makes public. CI runs it with the feature in the `build` job (a matrix of ubuntu, macos and windows); the test is only meaningful on Linux, and the file is empty elsewhere.
 [[test]]
 name = "sqlite_interrupt_test"
 required-features = ["test-db-layer"]

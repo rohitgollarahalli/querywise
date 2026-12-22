@@ -1022,3 +1022,41 @@ fn stdin_eof_with_running_queries_exits_promptly_and_quietly() {
     let closed = log.iter().filter(|r| r["decision"] == "cancelled").count();
     assert!(started >= 4 && closed >= started, "{log:?}");
 }
+
+#[test]
+fn eof_right_after_calls_never_panics_and_audits_every_call() {
+    // No sleep between the calls and the EOF: that is what a one-shot
+    // `printf ... | querywise mcp` does, and it used to make a worker thread
+    // touch tokio's timers while the runtime shut down. Races, so repeat.
+    let dir = Dir::new("eofnow");
+    let db = seed(&dir);
+    dir.config("statement_timeout_secs = 25\n");
+    for round in 0..40 {
+        let _ = std::fs::remove_file(dir.audit_log());
+        let mut c = Client::start(&dir, &db);
+        c.handshake();
+        let _ = std::fs::remove_file(dir.audit_log());
+        c.call(10, "query", json!({"sql": SLOW}));
+        c.call(11, "query", json!({"sql": SLOW}));
+        let (_, err, code) = c.finish();
+        assert_eq!(err, "", "round {round}: stderr");
+        assert_eq!(code, 0, "round {round}");
+        let log = dir.audit();
+        let mut per_id = std::collections::HashMap::<String, (usize, usize)>::new();
+        for r in log.iter().filter(|r| r["sql"] == SLOW) {
+            let e = per_id.entry(r["id"].to_string()).or_default();
+            if r["decision"] == "started" {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        // Each call: at most one start, and exactly one terminal line, once
+        // the server has gone.
+        assert!(
+            per_id.values().all(|(s, t)| *s <= 1 && *t == 1),
+            "round {round}: {log:?}"
+        );
+        assert_eq!(per_id.len(), 2, "round {round}: {log:?}");
+    }
+}

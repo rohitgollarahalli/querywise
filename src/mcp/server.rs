@@ -52,6 +52,31 @@ struct Task<T> {
     _stop: tokio::sync::oneshot::Sender<()>,
 }
 
+/// Blocking calls that have been queued or are running.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Set once the server is leaving: calls that have not begun do not start.
+static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Live;
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Called by `run` after the client's input has closed and the service has
+/// ended: stops new blocking work and waits (at most `limit`) for the work
+/// in flight, so no worker thread is still using the runtime's timers when
+/// the runtime shuts down (tokio panics if one is).
+pub async fn drain_blocking(limit: Duration) {
+    use std::sync::atomic::Ordering::SeqCst;
+    LEAVING.store(true, SeqCst);
+    let end = std::time::Instant::now() + limit;
+    while LIVE.load(SeqCst) > 0 && std::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 impl<T: Send + 'static> Task<T> {
     fn spawn<M, F>(slot: OwnedSemaphorePermit, gate: Arc<Gate>, make: M) -> Self
     where
@@ -60,7 +85,14 @@ impl<T: Send + 'static> Task<T> {
     {
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let rt = tokio::runtime::Handle::current();
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let live = Live;
         let handle = tokio::task::spawn_blocking(move || {
+            let _live = live;
+            if LEAVING.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(slot);
+                return Err(anyhow::anyhow!("the server is shutting down"));
+            }
             let out = rt.block_on(async move {
                 // Biased: `make()` is polled first, so a call that was
                 // stopped before it began still writes its "started" line
@@ -211,7 +243,13 @@ impl QwServer {
             return ToolFail::new("busy", "too many calls are waiting; try again in a moment")
                 .into_result();
         };
-        let slot = tokio::select! {
+        // A free slot is taken at once; only a call that has to queue can be
+        // "cancelled while waiting".
+        let free = self.running.clone().try_acquire_owned().ok();
+        let slot = if let Some(s) = free {
+            Ok(s)
+        } else {
+            tokio::select! {
             s = self.running.clone().acquire_owned() => s,
             _ = self.input_closed() => {
                 if let Some(r) =
@@ -228,6 +266,7 @@ impl QwServer {
                     return r;
                 }
                 return ToolFail::new("cancelled", "the call was cancelled").into_result();
+            }
             }
         };
         drop(queue);
