@@ -8,6 +8,7 @@ pub mod config;
 pub mod db;
 pub mod gate;
 pub mod mask;
+pub mod mcp;
 pub mod policy;
 pub mod query_input;
 pub mod ui;

@@ -39,6 +39,8 @@ pub struct Gate {
     /// The person at the keyboard may switch masks off (the TUI only).
     unmask_allowed: bool,
     masks_off: AtomicBool,
+    /// Read-only mode cannot be switched off any more (see `pin_read_only`).
+    pinned: bool,
 }
 
 impl Gate {
@@ -57,6 +59,7 @@ impl Gate {
             mask_key: OnceLock::new(),
             unmask_allowed: false,
             masks_off: AtomicBool::new(false),
+            pinned: false,
         }
     }
 
@@ -188,8 +191,20 @@ impl Gate {
         self.db.is_read_only()
     }
 
+    /// Turns read-only mode on or off. A no-op when switching it off after
+    /// `pin_read_only`.
     pub fn set_read_only(&self, on: bool) {
+        if self.pinned && !on {
+            return;
+        }
         self.db.set_read_only(on);
+    }
+
+    /// Turns read-only mode on for good: later `set_read_only(false)` calls
+    /// do nothing. For programs (the MCP server) that must never write.
+    pub fn pin_read_only(&mut self) {
+        self.pinned = true;
+        self.db.set_read_only(true);
     }
 
     #[cfg(test)]
@@ -209,12 +224,21 @@ impl Gate {
     /// decision ran or error, `row_count` = tables found. The catalog
     /// statements themselves are not logged one by one.
     pub async fn schema(&self) -> Result<SchemaInfo> {
+        self.schema_as("schema").await
+    }
+
+    /// `schema()` with `who` written in the audit record instead of "schema".
+    pub async fn schema_as(&self, who: &str) -> Result<SchemaInfo> {
         self.check_unlocked()?;
         let mut writer = match &self.audit {
             Some(log) => Some(log.open()?),
             None => None,
         };
         let start = Instant::now();
+        let mut closing = writer.take().map(|w| {
+            let started = AuditRecord::new(who, None, "(schema read: tables and columns)");
+            Closing::new(w, &started)
+        });
         let mut outcome = self.db.introspect().await;
         if let Ok(schema) = outcome.as_mut() {
             self.mark_masked(schema);
@@ -225,14 +249,14 @@ impl Gate {
                 *c = Some(Arc::new(schema.clone()));
             }
         }
-        if let Some(w) = writer.as_mut() {
-            let mut rec = AuditRecord::new("schema", None, "(schema read: tables and columns)");
+        if let Some(w) = closing.as_mut() {
+            let mut rec = AuditRecord::new(who, None, "(schema read: tables and columns)");
             rec.duration_ms = start.elapsed().as_millis() as u64;
             match &outcome {
                 Ok(s) => rec.row_count = Some(s.tables.len()),
                 Err(e) => rec = rec.with_reason(error_decision(e), &e.to_string()),
             }
-            w.write(&rec)?;
+            w.finish(&rec)?;
         }
         outcome
     }
@@ -287,6 +311,7 @@ impl Gate {
         }
         writer.write_started(&started)?;
         let start = Instant::now();
+        let mut closing = Closing::new(writer, &started);
         let outcome = self.db.execute_query(sql).await;
         let outcome = self.finish_masked(outcome, plan.as_ref(), enforce);
         let mut rec = AuditRecord::result_of(&started);
@@ -301,7 +326,7 @@ impl Gate {
             }
             Err(e) => rec = rec.with_reason(error_decision(e), &e.to_string()),
         }
-        writer.write(&rec)?;
+        closing.finish(&rec)?;
         outcome.map(|(r, _)| r)
     }
 
@@ -358,6 +383,55 @@ impl Gate {
         }
     }
 
+    /// Waits until every timed-out or cancelled SQLite statement has really
+    /// stopped (at most 10 s). See `Database::wait_drained`.
+    pub async fn wait_drained(&self) {
+        self.db.wait_drained().await;
+    }
+
+    /// `wait_drained` for a plain thread (see `Database::wait_drained_blocking`).
+    pub fn wait_drained_blocking(&self) {
+        self.db.wait_drained_blocking();
+    }
+
+    /// Writes one line for a call that never ran, with the decision `decision`
+    /// ("busy", "cancelled", "invalid"). `text` is the SQL, or the tool name
+    /// and arguments when there is no SQL. Does nothing when auditing is off.
+    pub fn audit_event(
+        &self,
+        who: &str,
+        text: &str,
+        decision: &str,
+        reason: &str,
+    ) -> Result<(), AuditError> {
+        if let Some(log) = &self.audit {
+            let mut w = log.open().map_err(|e| match e {
+                AuditError::Unavailable { path, source } => {
+                    AuditError::RefusalNotLogged { path, source }
+                }
+                other => other,
+            })?;
+            w.write_refusal(&AuditRecord::new(who, None, text).with_reason(decision, reason))?;
+        }
+        Ok(())
+    }
+
+    /// Writes one "blocked" line for a statement refused before it reached
+    /// `query` (for example one too long to analyse). Does nothing when
+    /// auditing is off. An error means the line could not be written.
+    pub fn audit_refusal(&self, sql: &str, who: &str, reason: &str) -> Result<(), AuditError> {
+        if let Some(log) = &self.audit {
+            let mut w = log.open().map_err(|e| match e {
+                AuditError::Unavailable { path, source } => {
+                    AuditError::RefusalNotLogged { path, source }
+                }
+                other => other,
+            })?;
+            w.write_refusal(&AuditRecord::new(who, None, sql).with_reason("blocked", reason))?;
+        }
+        Ok(())
+    }
+
     /// While read-only mode is on, why `sql` would be refused (None if it is
     /// allowed). A refusal is audited here, since the caller will not run it.
     /// If the record cannot be written that is an error, not a silent skip.
@@ -390,6 +464,49 @@ impl Gate {
             w.write_refusal(&AuditRecord::new(who, request, sql).with_reason("blocked", &reason))?;
         }
         Ok(Some(reason))
+    }
+}
+
+/// Owns the audit writer of a call that is running. If the call's future is
+/// dropped before it finishes (the caller cancelled it), the drop writes the
+/// closing line with decision "cancelled", so a running call never leaves
+/// only a "started" line behind. A failed write here goes to stderr: a drop
+/// has nobody to return it to.
+struct Closing {
+    writer: crate::audit::AuditWriter,
+    /// The record to write if the call is dropped.
+    cancelled: Option<AuditRecord>,
+    since: Instant,
+}
+
+impl Closing {
+    fn new(writer: crate::audit::AuditWriter, started: &AuditRecord) -> Self {
+        let rec = AuditRecord::result_of(started).with_reason(
+            "cancelled",
+            "the caller cancelled the call; a running SQLite statement was interrupted, other databases may finish it",
+        );
+        Self {
+            writer,
+            cancelled: Some(rec),
+            since: Instant::now(),
+        }
+    }
+
+    /// Writes the closing line and disarms the cancel line.
+    fn finish(&mut self, rec: &AuditRecord) -> Result<(), AuditError> {
+        self.cancelled = None;
+        self.writer.write(rec)
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some(mut rec) = self.cancelled.take() {
+            rec.duration_ms = self.since.elapsed().as_millis() as u64;
+            if let Err(e) = self.writer.write(&rec) {
+                eprintln!("audit log error: {e}");
+            }
+        }
     }
 }
 

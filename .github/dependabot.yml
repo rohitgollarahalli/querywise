@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # uuid 1.27+ needs Rust 1.89; our MSRV is 1.88 (rmcp pulls uuid in).
+      - dependency-name: uuid
+        versions: [">=1.27"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

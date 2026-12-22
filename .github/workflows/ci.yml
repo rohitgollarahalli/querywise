@@ -36,6 +36,8 @@ jobs:
         run: cargo build --verbose
       - name: Run tests
         run: cargo test --verbose
+      - name: Run the SQLite interrupt test (needs the test-db-layer feature)
+        run: cargo test --verbose --test sqlite_interrupt_test --features test-db-layer
 
   clippy:
     runs-on: ubuntu-latest
