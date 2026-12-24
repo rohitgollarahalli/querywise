@@ -211,9 +211,9 @@ impl AppConfig {
         // checked first, to name the key.
         let table: toml::Table =
             toml::from_str(&content).map_err(|e| fail(Self::position(&content, &e)))?;
-        crate::mask::rules::check_keys(&table, &KEYS).map_err(&fail)?;
-        let config = Self::parse_for_warning(&content).map_err(&fail)?;
-        config.resolved_masks().map_err(&fail)?;
+        crate::mask::rules::check_keys(&table, &KEYS).map_err(fail)?;
+        let config = Self::parse_for_warning(&content).map_err(fail)?;
+        config.resolved_masks().map_err(fail)?;
         Ok(config)
     }
 
