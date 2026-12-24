@@ -1,0 +1,5 @@
+# Used only by the demo recording (XDG_CONFIG_HOME points here).
+[[mask]]
+table = "users"
+columns = ["email", "ssn"]
+mode = "redact"

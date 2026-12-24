@@ -8,6 +8,7 @@ license = "MIT"
 repository = "https://github.com/rohitgollarahalli/querywise"
 keywords = ["database", "tui", "sql", "ai", "cli"]
 categories = ["command-line-utilities", "database"]
+exclude = ["demo/"]
 
 [dependencies]
 # TUI
