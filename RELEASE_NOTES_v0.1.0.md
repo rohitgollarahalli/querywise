@@ -4,8 +4,7 @@ The first public release of **QueryWise**, an AI-powered terminal database
 client written in Rust. Ask your database a question in plain English, get SQL
 back, and see results. When a query fails, it rewrites and retries.
 
-It also runs as a read-only MCP server (`querywise mcp`), so AI agents get the
-same guard rails.
+It also runs as a read-only MCP server (`querywise mcp`) for AI agents.
 
 ## Highlights
 
@@ -29,9 +28,12 @@ same guard rails.
   (`redact`, `hash` or `partial`) in the TUI, `-e` and CSV export. By default,
   a masked column cannot be used to filter or sort, because that would give
   the value away.
-- **Audit log.** With `audit = true`, every query and refusal is written as a
-  JSON line before it runs. Result values are never written. Read it with
-  `querywise audit tail`.
+- **Audit log.** With `audit = true`, queries and refusals are written as JSON
+  lines. A `started` line is written before the query runs; if it cannot be
+  written, the query does not run. Refusals get one line. Result rows are not
+  written, but the SQL is, and a database error message (cut at 300
+  characters) can quote a value unless the query read masked columns. Treat
+  the file as sensitive. Read it with `querywise audit tail`.
 - **Schema guard.** The schema read runs read-only, under the timeout and row
   cap, with no per-table `COUNT(*)`.
 
@@ -50,7 +52,9 @@ claude mcp add --transport stdio mydb -- querywise mcp --file ./data.db
 ```
 
 Add it to Claude Desktop (or any client that reads a JSON config) with an
-absolute path to the database:
+absolute path to the database. If the client cannot find `querywise` (Claude
+Desktop may not see `~/.cargo/bin` on its PATH), use the full path to the
+binary as `command`:
 
 ```json
 {
@@ -73,13 +77,34 @@ A config.toml with a key QueryWise does not know is now refused, with a
 message that names the key. Older builds ignored such keys. A config file that
 cannot be read or parsed is also an error now.
 
+## Known limits
+
+- Masking is tested against SQLite only. On PostgreSQL and MySQL it follows
+  the same rules but has not been run against live servers. The MCP server's
+  PostgreSQL timeout and cancel handling has not been run against a live
+  server either.
+- The schema read lists tables and views only. Materialized views, foreign
+  tables, attached SQLite databases and temp tables are not listed. Row counts
+  are planner estimates. A very short `statement_timeout_secs` can stop the
+  schema from loading.
+- Timed-out queries are not sent to the AI auto-fix.
+- `hash` and `partial` masking apply only to a plain copy of one masked
+  column; computed values are redacted.
+
 ## Install
 
-Download a prebuilt binary for your platform from the assets below, or build
-from source:
+Download the file for your platform from the assets below:
+
+- `querywise_v0.1.0_x86_64-unknown-linux-gnu.tar.gz` (Linux x86_64)
+- `querywise_v0.1.0_aarch64-apple-darwin.tar.gz` (macOS, Apple silicon)
+- `querywise_v0.1.0_x86_64-apple-darwin.tar.gz` (macOS, Intel)
+- `querywise_v0.1.0_x86_64-pc-windows-msvc.zip` (Windows x86_64)
+
+There is no Linux arm64 build, and the files have no checksums or signatures
+yet. Or install from source (needs Rust 1.88 or newer):
 
 ```bash
-cargo build --release
+cargo install --locked --git https://github.com/rohitgollarahalli/querywise --tag v0.1.0
 ```
 
 See the [README](https://github.com/rohitgollarahalli/querywise#readme) for usage.

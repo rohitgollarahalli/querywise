@@ -291,7 +291,7 @@ For Claude Desktop (`claude_desktop_config.json`) or any client that reads a JSO
   "mcpServers": {
     "mydb": {
       "command": "querywise",
-      "args": ["mcp", "--file", "./data.db"]
+      "args": ["mcp", "--file", "/path/to/data.db"]
     }
   }
 }

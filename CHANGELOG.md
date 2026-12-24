@@ -25,7 +25,7 @@ for AI agents (`querywise mcp`).
 - Safe mode, on by default: one statement at a time, and it must be a read. The SQL is checked with a SQL parser (`sqlparser`), and the database is asked to refuse writes as well (a read-only transaction on PostgreSQL and MySQL, `PRAGMA query_only` on SQLite). `--allow-writes` or `Ctrl+S` turns it off. The function list is best-effort, so use a read-only database role as the real permission boundary.
 - Limits on every query: 1000 rows (`max_rows`), 30 seconds (`statement_timeout_secs`), 64 KiB per cell (`max_cell_bytes`) and 16 MiB per result (`max_result_bytes`). The TUI and `-e` say when a limit cut a result. The timeout makes QueryWise stop waiting; the database may still finish the query.
 - Column masking (#93): `[[mask]]` rules in config.toml hide the values of sensitive columns in the TUI, `-e` and CSV export. Modes are `redact` (default), `hash` and `partial`. Anything QueryWise cannot trace to a column is redacted. By default a masked column cannot be used in `WHERE`, `ORDER BY`, `GROUP BY` and similar clauses, because the result would give the value away; `mask_filters = "allow"` turns those refusals off and results stay masked. The schema sent to the AI marks masked columns. `Ctrl+U` in the TUI shows real values to the person at the keyboard (audited).
-- Audit log (#90): with `audit = true`, every query and refusal from the TUI and `-e` is appended as JSON lines (time, who, request, SQL, decision, row count, duration). A `started` line is written before the query runs; if it cannot be written, the query does not run. Result values are never written, but the SQL text is, so the file is sensitive. It is created with mode 0600 on Unix. `querywise audit tail [-n N] [--follow] [--path P]` prints the last entries.
+- Audit log (#90): with `audit = true`, every query and refusal from the TUI and `-e` is appended as JSON lines (time, who, request, SQL, decision, row count, duration). A `started` line is written before the query runs; if it cannot be written, the query does not run. Result rows are never written, but the SQL text is, and a database error message (cut at 300 characters) can quote a value unless the query read masked columns. So the file is sensitive. It is created with mode 0600 on Unix. `querywise audit tail [-n N] [--follow] [--path P]` prints the last entries.
 - Schema guard (#89): the schema read (tables and columns) runs read-only, under the statement timeout and the row cap, in two reads instead of one per table, and without a per-table `COUNT(*)`. The TUI shows the planner's estimate of rows, or none (SQLite, views).
 - `querywise mcp` (#100, part 1 of #31): a read-only MCP server on stdio, with three tools: `list_tables`, `describe_table` and `query`. Start it with `--file <sqlite file>`, `--url <url>` or the `QUERYWISE_URL` environment variable. There is no way to turn writes on. Calls go through the same checks as the TUI: read-only policy, masking, caps, timeout and audit log. The audit log is on by default for the server, and `who` is always `mcp`. Caps are lower than in the TUI and are set in an `[mcp]` table in config.toml (200 rows, 8 KiB per cell, 128 KiB per result by default). Not in this release: an `explain` tool and an HTTP transport. See the README for the Claude Code and Claude Desktop setup.
 
@@ -37,7 +37,7 @@ for AI agents (`querywise mcp`).
 ### Fixed
 
 - SQLite: `SELECT *` no longer fails on DATE, TIME, DATETIME, TIMESTAMP or BOOLEAN columns (#20).
-- Bare `:explain` is handled as a command (#21).
+- Bare `:explain` is handled as a command (#77).
 - Questions like "show me ..." go to the AI, not straight to the database (#92).
 - SQLite safe mode: the database layer refuses `ATTACH`, `DETACH`, `VACUUM INTO` and any `PRAGMA` that changes a setting, even without the SQL check (#84).
 - The terminal is restored after errors, panics and failed exports (#97).
@@ -45,5 +45,12 @@ for AI agents (`querywise mcp`).
 - The query input cursor stays on character boundaries (#96).
 - `history.json` is written atomically with private permissions (#71).
 - AI provider errors are reported, empty answers are rejected, and error bodies are capped (#68, #70).
+
+### Known limits
+
+- Masking is tested against SQLite only. On PostgreSQL and MySQL it follows the same rules but has not been run against live servers. The MCP server's PostgreSQL timeout and cancel handling has not been run against a live server either.
+- The schema read lists tables and views only. Materialized views, foreign tables, attached SQLite databases and temp tables are not listed. Row counts are planner estimates. A very short `statement_timeout_secs` can stop the schema from loading.
+- Timed-out queries are not sent to the AI auto-fix.
+- `hash` and `partial` masking apply only to a plain copy of one masked column; computed values are redacted.
 
 [0.1.0]: https://github.com/rohitgollarahalli/querywise/releases/tag/v0.1.0
