@@ -16,7 +16,7 @@ The natural-language step is left out on purpose: it needs an AI provider (an AP
 
 ## Re-record
 
-From the repo root:
+Linux only: on macOS the `dirs` crate ignores `XDG_CONFIG_HOME`, so your real config would be used. Run vhs from the repo root (the tape uses paths relative to it):
 
 ```bash
 cargo build --release

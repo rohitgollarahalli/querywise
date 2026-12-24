@@ -35,3 +35,9 @@ Sleep 5s
 # 3. Safe mode refuses a DELETE
 Type "DELETE FROM orders WHERE total > 50" Enter
 Sleep 5s
+
+Hide
+Ctrl+Q
+Sleep 500ms
+Type "rm -f demo/config/querywise/history.json" Enter
+Sleep 500ms
