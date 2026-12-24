@@ -36,6 +36,9 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - name: Build
+        # bash on every OS: PowerShell would read $TARGET as its own
+        # (empty) variable instead of the env var.
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "$TARGET"
