@@ -284,7 +284,7 @@ To add it to Claude Code (syntax from the [Claude Code MCP docs](https://code.cl
 claude mcp add --transport stdio mydb -- querywise mcp --file ./data.db
 ```
 
-For a client that reads a JSON config:
+For Claude Desktop (`claude_desktop_config.json`) or any client that reads a JSON config, use an absolute path to the database:
 
 ```json
 {
