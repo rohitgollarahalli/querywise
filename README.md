@@ -9,6 +9,8 @@
 
 QueryWise is a terminal database client in one Rust binary. It works with PostgreSQL, MySQL and SQLite, and with Anthropic, OpenAI or a local Ollama model. When a query fails, it rewrites the SQL and tries again.
 
+![QueryWise demo: browsing the schema, a join with masked columns, and a DELETE refused by safe mode](demo/demo.gif)
+
 ```
 $ querywise -f mydb.sqlite
 
