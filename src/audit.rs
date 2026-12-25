@@ -251,7 +251,7 @@ fn open_log_file(path: &Path) -> std::io::Result<(File, bool)> {
                     return Err(refuse("changed while it was being opened"));
                 }
                 tighten_mode(&file, &opened)?;
-                let torn = ends_mid_line(&mut file, opened.len())?;
+                let torn = ends_mid_line_settled(&mut file, opened.len())?;
                 return Ok((file, torn));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -274,6 +274,29 @@ fn open_log_file(path: &Path) -> std::io::Result<(File, bool)> {
     }
     Err(refuse("keeps changing while it is being opened"))
 }
+
+/// Like `ends_mid_line`, but gives a line that another writer is putting in
+/// the file right now time to finish. A big enough line reaches the file in
+/// pieces (the size grows page by page), so a look at that moment sees a
+/// half line that is not torn; treating it as torn put a blank line in the
+/// log. A tail that is still half after the wait is a real leftover.
+fn ends_mid_line_settled(file: &mut File, len: u64) -> std::io::Result<bool> {
+    let mut len = len;
+    for attempt in 0..SETTLE_TRIES {
+        if !ends_mid_line(file, len)? {
+            return Ok(false);
+        }
+        if attempt + 1 < SETTLE_TRIES {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            len = file.metadata()?.len();
+        }
+    }
+    Ok(true)
+}
+
+/// How many 1 ms looks `ends_mid_line_settled` takes before it calls the tail
+/// torn. Only a log that really ends mid-line pays for them.
+const SETTLE_TRIES: u32 = 20;
 
 /// True if the file is not empty and its last byte is not a newline.
 fn ends_mid_line(file: &mut File, len: u64) -> std::io::Result<bool> {
@@ -618,5 +641,33 @@ mod tests {
             text.lines().count() == 3,
             "torn half is its own line: {text}"
         );
+    }
+
+    #[test]
+    fn concurrent_open_and_write_never_leaves_a_blank_line() {
+        // Each query opens its own writer. An open that lands while another
+        // writer's line is half in the file must not take it for a torn line.
+        let dir = std::env::temp_dir().join(format!("qw-audit-race-{}", new_id()));
+        let log = AuditLog::new(dir.join("audit.jsonl"));
+        let sql = "SELECT 1 /* ".to_string() + &"x".repeat(1500) + " */";
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let log = log.clone();
+                let sql = sql.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..300 {
+                        let mut w = log.open().unwrap();
+                        w.write(&AuditRecord::new("cli", None, &sql)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text.lines().count(), 2400);
+        assert!(text.lines().all(|l| !l.is_empty()), "blank line in the log");
     }
 }
