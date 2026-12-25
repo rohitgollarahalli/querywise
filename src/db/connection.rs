@@ -142,8 +142,31 @@ impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
         // panics or cannot be started, so it can never stay up.
         let token = DrainToken::new(self.draining.clone());
         let rt = tokio::runtime::Handle::try_current().ok();
+        // `sqlite3_interrupt` only reaches statements that are running when
+        // it is called. The future can be dropped after its statement was
+        // queued for sqlx's worker but before the worker began stepping it
+        // (under load, or between two statements of one run); the interrupt
+        // then finds nothing to stop and the statement would run to its end.
+        // So the interrupt is repeated until the worker is idle. `alive` is
+        // held while firing and cleared before the connection is dropped, so
+        // the handle is never used after it is closed.
+        let alive = Arc::new(std::sync::Mutex::new(true));
+        let again = alive.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(5));
+            match again.lock() {
+                Ok(on) if *on => interrupt.fire(),
+                _ => break,
+            }
+        });
         std::thread::spawn(move || {
+            let stop_firing = move || {
+                if let Ok(mut on) = alive.lock() {
+                    *on = false;
+                }
+            };
             if let Some(rt) = rt {
+                // Dropping a pooled connection needs the runtime's context.
                 rt.block_on(async {
                     // Waits for the worker to finish the interrupted step.
                     if let Some(sqlite) =
@@ -151,9 +174,11 @@ impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
                     {
                         let _ = sqlite.lock_handle().await;
                     }
+                    stop_firing();
                     drop(c);
                 });
             } else {
+                stop_firing();
                 drop(c);
             }
             drop(token);

@@ -777,7 +777,19 @@ fn a_slow_query_times_out_and_a_cancel_frees_the_server() {
     let (err, v) = c.tool(11, "query", json!({"sql":"SELECT 2"}));
     assert!(!err, "{v}");
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-    let log = dir.audit();
+    // The cancelled call writes its closing line from its own worker thread,
+    // up to 4 calls run at once, and call 11 can reply before it is written:
+    // wait for the line instead of reading the log once.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut log = dir.audit();
+    while Instant::now() < deadline
+        && !log
+            .iter()
+            .any(|r| r["sql"] == slow && r["decision"] == "cancelled")
+    {
+        std::thread::sleep(Duration::from_millis(50));
+        log = dir.audit();
+    }
     let started: Vec<&Value> = log
         .iter()
         .filter(|r| r["sql"] == slow && r["decision"] == "started")
