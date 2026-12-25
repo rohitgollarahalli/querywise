@@ -203,13 +203,13 @@ impl AuditLog {
             }
             dirs.create(parent).map_err(fail)?;
         }
-        let (file, torn) = open_log_file(&self.path).map_err(fail)?;
+        let file = open_log_file(&self.path).map_err(fail)?;
+        let tail = file.try_clone().map_err(fail)?;
         Ok(AuditWriter {
             file: Box::new(file),
             path: self.path.clone(),
-            // A last line with no newline is what an earlier failed write
-            // left behind: end it first so the next record starts alone.
-            needs_newline: torn,
+            tail: Some(tail),
+            needs_newline: false,
         })
     }
 }
@@ -235,7 +235,7 @@ fn refuse(msg: &str) -> std::io::Error {
 /// with what it saw, so a path swapped for a link in between is refused. On
 /// Unix, a file looser than 0600 is tightened to 0600; if that is not
 /// possible (not our file) the open fails.
-fn open_log_file(path: &Path) -> std::io::Result<(File, bool)> {
+fn open_log_file(path: &Path) -> std::io::Result<File> {
     for _ in 0..3 {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -245,25 +245,24 @@ fn open_log_file(path: &Path) -> std::io::Result<(File, bool)> {
                 if !meta.is_file() {
                     return Err(refuse("is not a regular file"));
                 }
-                let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+                let file = OpenOptions::new().read(true).append(true).open(path)?;
                 let opened = file.metadata()?;
                 if file_identity(&opened) != file_identity(&meta) {
                     return Err(refuse("changed while it was being opened"));
                 }
                 tighten_mode(&file, &opened)?;
-                let torn = ends_mid_line_settled(&mut file, opened.len())?;
-                return Ok((file, torn));
+                return Ok(file);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut options = OpenOptions::new();
-                options.append(true).create_new(true);
+                options.read(true).append(true).create_new(true);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
                     options.mode(0o600);
                 }
                 match options.open(path) {
-                    Ok(file) => return Ok((file, false)),
+                    Ok(file) => return Ok(file),
                     // Someone created it just now: look at it again.
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
@@ -275,39 +274,25 @@ fn open_log_file(path: &Path) -> std::io::Result<(File, bool)> {
     Err(refuse("keeps changing while it is being opened"))
 }
 
-/// Like `ends_mid_line`, but gives a line that another writer is putting in
-/// the file right now time to finish. A big enough line reaches the file in
-/// pieces (the size grows page by page), so a look at that moment sees a
-/// half line that is not torn; treating it as torn put a blank line in the
-/// log. A tail that is still half after the wait is a real leftover.
-fn ends_mid_line_settled(file: &mut File, len: u64) -> std::io::Result<bool> {
-    let mut len = len;
-    for attempt in 0..SETTLE_TRIES {
-        if !ends_mid_line(file, len)? {
-            return Ok(false);
-        }
-        if attempt + 1 < SETTLE_TRIES {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            len = file.metadata()?.len();
-        }
-    }
-    Ok(true)
-}
-
-/// How many 1 ms looks `ends_mid_line_settled` takes before it calls the tail
-/// torn. Only a log that really ends mid-line pays for them.
-const SETTLE_TRIES: u32 = 20;
-
-/// True if the file is not empty and its last byte is not a newline.
-fn ends_mid_line(file: &mut File, len: u64) -> std::io::Result<bool> {
+/// True if the file is not empty and its last byte is not a newline. A file
+/// that shrank under us (truncated or rotated) counts as not torn.
+fn ends_mid_line(file: &mut File) -> std::io::Result<bool> {
+    let len = file.metadata()?.len();
     if len == 0 {
         return Ok(false);
     }
     let mut last = [0u8; 1];
     file.seek(SeekFrom::Start(len - 1))?;
-    file.read_exact(&mut last)?;
-    Ok(last[0] != b'\n')
+    match file.read_exact(&mut last) {
+        Ok(()) => Ok(last[0] != b'\n'),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
+
+/// Held around "look at the tail, then write" so that no writer in this
+/// process sees another one's line half in the file and takes it for torn.
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(unix)]
 fn tighten_mode(file: &File, meta: &std::fs::Metadata) -> std::io::Result<()> {
@@ -336,9 +321,11 @@ fn tighten_mode(_file: &File, _meta: &std::fs::Metadata) -> std::io::Result<()> 
 pub struct AuditWriter {
     file: Box<dyn Write + Send>,
     path: PathBuf,
-    /// The next write must begin with a newline: the file ended mid-line when
-    /// it was opened, or an earlier write in this process failed (and may
-    /// have written part of its line).
+    /// A second handle on the log, to read its last byte just before each
+    /// write. `None` for test sinks.
+    tail: Option<File>,
+    /// An earlier write from this writer failed and may have left part of
+    /// its line: the next write must begin with a newline.
     needs_newline: bool,
 }
 
@@ -349,6 +336,7 @@ impl AuditWriter {
         Self {
             file: sink,
             path,
+            tail: None,
             needs_newline: false,
         }
     }
@@ -384,7 +372,17 @@ impl AuditWriter {
         let mut line = serde_json::to_string(record)
             .map_err(|e| fail(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         line.push('\n');
-        if self.needs_newline {
+        // Under the lock, a last line with no newline cannot be one of ours
+        // still on its way in: it is what a crashed or failed write left
+        // behind. End it first so this record starts on its own line.
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // With a real file the tail itself says whether a newline is owed
+        // (that covers our own failed writes too); a test sink has no tail.
+        let torn = match self.tail.as_mut() {
+            Some(tail) => ends_mid_line(tail).map_err(fail)?,
+            None => self.needs_newline,
+        };
+        if torn {
             line.insert(0, '\n');
         }
         match self.file.write_all(line.as_bytes()) {
@@ -641,6 +639,26 @@ mod tests {
             text.lines().count() == 3,
             "torn half is its own line: {text}"
         );
+    }
+
+    #[test]
+    fn two_writers_on_a_torn_log_end_it_once() {
+        // Both open before either writes: only the first may add the
+        // newline that ends the torn line, or a blank line follows.
+        let dir = std::env::temp_dir().join(format!("qw-audit-torn2-{}", new_id()));
+        let log = AuditLog::new(dir.join("audit.jsonl"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(log.path(), "{\"half\":").unwrap();
+        let mut a = log.open().unwrap();
+        let mut b = log.open().unwrap();
+        a.write(&AuditRecord::new("cli", None, "SELECT 1")).unwrap();
+        b.write(&AuditRecord::new("cli", None, "SELECT 2")).unwrap();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], "{\"half\":");
+        assert!(lines.iter().all(|l| !l.is_empty()), "blank line: {text}");
     }
 
     #[test]
