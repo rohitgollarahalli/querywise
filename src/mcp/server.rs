@@ -78,7 +78,7 @@ pub async fn drain_blocking(limit: Duration) {
 }
 
 impl<T: Send + 'static> Task<T> {
-    fn spawn<M, F>(slot: OwnedSemaphorePermit, gate: Arc<Gate>, make: M) -> Self
+    fn spawn<M, F>(slot: OwnedSemaphorePermit, gate: Arc<Gate>, text: String, make: M) -> Self
     where
         M: FnOnce() -> F + Send + 'static,
         F: Future<Output = anyhow::Result<T>>,
@@ -90,6 +90,17 @@ impl<T: Send + 'static> Task<T> {
         let handle = tokio::task::spawn_blocking(move || {
             let _live = live;
             if LEAVING.load(std::sync::atomic::Ordering::SeqCst) {
+                // The call got its slot, so it must leave a terminal line
+                // even though it never starts (the client's input closed
+                // while this thread was still waiting to be scheduled).
+                if let Err(e) = gate.audit_event(
+                    WHO,
+                    &text,
+                    "cancelled",
+                    "the server was shutting down before the call began",
+                ) {
+                    eprintln!("audit log error: {e}");
+                }
                 drop(slot);
                 return Err(anyhow::anyhow!("the server is shutting down"));
             }
@@ -291,10 +302,20 @@ impl QwServer {
         }
     }
 
-    async fn read_schema(&self, slot: OwnedSemaphorePermit) -> Result<SchemaInfo, ToolFail> {
+    async fn read_schema(
+        &self,
+        text: String,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<SchemaInfo, ToolFail> {
         let gate = self.gate.clone();
         let g = gate.clone();
-        let out = Task::spawn(slot, gate, move || async move { g.schema_as(WHO).await }).await;
+        let out = Task::spawn(
+            slot,
+            gate,
+            text,
+            move || async move { g.schema_as(WHO).await },
+        )
+        .await;
         out.map_err(|e| self.fail(&e))
     }
 
@@ -305,7 +326,14 @@ impl QwServer {
     ) -> Result<QueryResult, ToolFail> {
         let gate = self.gate.clone();
         let g = gate.clone();
-        let out = Task::spawn(slot, gate, move || async move { g.query(&sql, WHO).await }).await;
+        let text = sql.clone();
+        let out = Task::spawn(
+            slot,
+            gate,
+            text,
+            move || async move { g.query(&sql, WHO).await },
+        )
+        .await;
         out.map_err(|e| self.fail(&e))
     }
 }
@@ -322,7 +350,7 @@ impl QwServer {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .guarded(&ctx, "tool: list_tables", |slot| async move {
-                let schema = self.read_schema(slot).await?;
+                let schema = self.read_schema("tool: list_tables".into(), slot).await?;
                 let (tables, cut) = bounded_array(
                     schema.tables.iter().map(|t| {
                         json!({
@@ -359,7 +387,8 @@ impl QwServer {
                 &ctx,
                 &format!("tool: describe_table {}", args.table),
                 |slot| async {
-                    let schema = self.read_schema(slot).await?;
+                    let text = format!("tool: describe_table {}", args.table);
+                    let schema = self.read_schema(text, slot).await?;
                     // The name is only compared here, never put into SQL.
                     let table = schema
                         .tables

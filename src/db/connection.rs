@@ -142,22 +142,60 @@ impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
         // panics or cannot be started, so it can never stay up.
         let token = DrainToken::new(self.draining.clone());
         let rt = tokio::runtime::Handle::try_current().ok();
+        // `sqlite3_interrupt` only reaches statements that are running when
+        // it is called. The future can be dropped after its statement was
+        // queued for sqlx's worker but before the worker began stepping it
+        // (under load, or between two statements of one run); the interrupt
+        // then finds nothing to stop and the statement would run to its end.
+        // So the interrupt is repeated until the worker is idle. The
+        // connection travels inside `Held`, whose drop switches the firing
+        // off before it lets the connection go, on every path (normal end,
+        // panic, or a thread that could not be started), so the raw handle
+        // is never used after it is closed.
+        let alive = Arc::new(std::sync::Mutex::new(true));
+        let mut held = Held {
+            alive: alive.clone(),
+            conn: Some(c),
+        };
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(5));
+            match alive.lock() {
+                Ok(on) if *on => interrupt.fire(),
+                _ => break,
+            }
+        });
         std::thread::spawn(move || {
             if let Some(rt) = rt {
+                // Dropping a pooled connection needs the runtime's context.
                 rt.block_on(async {
                     // Waits for the worker to finish the interrupted step.
-                    if let Some(sqlite) =
-                        (&mut *c as &mut dyn std::any::Any).downcast_mut::<sqlx::SqliteConnection>()
-                    {
+                    if let Some(sqlite) = held.conn.as_mut().and_then(|c| {
+                        (&mut **c as &mut dyn std::any::Any)
+                            .downcast_mut::<sqlx::SqliteConnection>()
+                    }) {
                         let _ = sqlite.lock_handle().await;
                     }
-                    drop(c);
+                    drop(held);
                 });
             } else {
-                drop(c);
+                drop(held);
             }
             drop(token);
         });
+    }
+}
+
+/// A connection whose statement is being interrupted again and again by a
+/// side thread. Dropping it stops that thread first, then the connection.
+struct Held<DB: sqlx::Database> {
+    alive: Arc<std::sync::Mutex<bool>>,
+    conn: Option<PoolConnection<DB>>,
+}
+
+impl<DB: sqlx::Database> Drop for Held<DB> {
+    fn drop(&mut self) {
+        *self.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        drop(self.conn.take());
     }
 }
 
