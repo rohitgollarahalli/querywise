@@ -379,7 +379,9 @@ impl AuditWriter {
         // With a real file the tail itself says whether a newline is owed
         // (that covers our own failed writes too); a test sink has no tail.
         let torn = match self.tail.as_mut() {
-            Some(tail) => ends_mid_line(tail).map_err(fail)?,
+            // If the tail can't be read, still write the record: losing it
+            // is worse than a stray blank line.
+            Some(tail) => ends_mid_line(tail).unwrap_or(self.needs_newline),
             None => self.needs_newline,
         };
         if torn {
