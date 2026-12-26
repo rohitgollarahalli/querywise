@@ -31,7 +31,8 @@ pub const DEFAULT_MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 /// They travel inside `anyhow::Error`; use `downcast_ref::<QueryError>()`.
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
-    /// QueryWise stopped waiting. The database may still finish the query.
+    /// QueryWise stopped waiting. A read-only run also asks the database to
+    /// stop the query, best effort, so the database may still finish it.
     #[error(
         "query timed out after {}; the database may still finish it, so a write may still be applied",
         format_timeout(*.after)
@@ -44,6 +45,10 @@ pub enum QueryError {
     MaskedColumn(String),
     #[error("the database is still busy (maybe with an earlier query that timed out); try again in a moment")]
     Busy,
+    /// MySQL / MariaDB: the server stopped the query, and not on QueryWise's
+    /// account (it sets no server-side limit there). Not a timeout.
+    #[error("{0}")]
+    ServerStopped(&'static str),
 }
 
 impl QueryError {
@@ -73,6 +78,221 @@ struct ReadOnlyGuard<DB: sqlx::Database> {
     interrupt: Option<SqliteInterrupt>,
     /// Counts connections whose interrupted statement has not yet stopped.
     draining: Arc<AtomicUsize>,
+    /// PostgreSQL and MySQL: how to ask the server to stop a statement.
+    canceller: Option<Canceller>,
+    /// The session id of this connection (backend pid or connection id),
+    /// 0 until `run_on` has read it inside the run's own transaction.
+    session: Arc<AtomicU64>,
+    /// A statement may still be running on the server.
+    running: bool,
+    /// The SQL of this run, to name it when its cancel fails.
+    sql: String,
+}
+
+/// A server-side cancel that could not be sent or was refused, or the note
+/// that this server allows none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CancelFailure {
+    /// The query that was to be stopped. `None` for a note about the
+    /// connection as a whole.
+    pub sql: Option<String>,
+    pub message: String,
+}
+
+/// Sends server-side cancels for one `Database`, on a connection of its own
+/// so a busy query pool cannot hold a cancel back.
+#[derive(Clone)]
+pub(crate) struct Canceller {
+    /// One lazy connection, opened from the same URL as the query pool
+    /// (same server, role and TLS settings) and closed again when idle.
+    pool: AnyPool,
+    db_type: String,
+    /// For `Database::take_cancel_failures`.
+    failures: Arc<std::sync::Mutex<Vec<CancelFailure>>>,
+    /// `note_once` has spoken.
+    noted: Arc<AtomicBool>,
+}
+
+impl Canceller {
+    /// The cancel for the run of `sql` did not happen.
+    pub(crate) fn failed(&self, sql: &str, why: &str) {
+        let message = format!(
+            "the query could not be cancelled on the server ({why}); it may still be running there"
+        );
+        if let Ok(mut f) = self.failures.lock() {
+            f.push(CancelFailure {
+                sql: Some(sql.to_string()),
+                message,
+            });
+        }
+    }
+
+    /// The server gives no session id, so no query on it can be cancelled.
+    /// Said once, not for every query.
+    pub(crate) fn note_once(&self, why: &str) {
+        if self.noted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let message = format!(
+            "queries on this connection cannot be cancelled on the server ({why}); \
+             a cancelled or timed-out query may keep running there"
+        );
+        if let Ok(mut f) = self.failures.lock() {
+            f.push(CancelFailure { sql: None, message });
+        }
+    }
+
+    /// Asks the server to stop what session `id` is running: the run of
+    /// `sql`.
+    async fn send(&self, id: u64, sql: &str) {
+        let Some(cancel) = cancel_sql(&self.db_type, id) else {
+            return;
+        };
+        // `cancel` is a fixed statement around a number.
+        let cancel = sqlx::AssertSqlSafe(cancel);
+        let is_postgres = self.db_type == "postgresql";
+        let ask = async {
+            if is_postgres {
+                // "Each of these functions returns true if the signal was
+                // successfully sent and false if sending the signal failed"
+                // (https://www.postgresql.org/docs/current/functions-admin.html,
+                // Server Signaling Functions). In the server source
+                // (signalfuncs.c) false is the answer for a pid that is not
+                // a backend process, while a role that may not signal the
+                // backend gets an error, which is the `Err` case below.
+                let row = sqlx::raw_sql(cancel).fetch_one(&self.pool).await?;
+                Ok::<bool, sqlx::Error>(row.full_cell_text(0) == "true")
+            } else {
+                // KILL QUERY fails with an error instead.
+                sqlx::raw_sql(cancel).execute(&self.pool).await?;
+                Ok(true)
+            }
+        };
+        match tokio::time::timeout(SERVER_CANCEL_TIMEOUT, ask).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => self.failed(
+                sql,
+                "the server could not signal the session: it was not found, or has already ended",
+            ),
+            Ok(Err(e)) => self.failed(sql, &e.to_string()),
+            Err(_) => self.failed(sql, "no answer in time"),
+        }
+    }
+}
+
+/// Lives inside the task that sends a cancel. If the task is dropped before
+/// it has finished (the runtime is shutting down), the cancel was lost: say
+/// so on stderr, since nobody will read the failure list any more.
+struct LostCancel {
+    canceller: Canceller,
+    sql: String,
+    sent: bool,
+}
+
+impl LostCancel {
+    /// The cancel went out, or its failure has been recorded.
+    fn done(mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for LostCancel {
+    fn drop(&mut self) {
+        if !self.sent {
+            let why = "QueryWise was shutting down before it could be sent";
+            self.canceller.failed(&self.sql, why);
+            eprintln!(
+                "warning: the query could not be cancelled on the server ({why}); \
+                 it may still be running there"
+            );
+        }
+    }
+}
+
+const SERVER_KILLED: &str = "the server stopped the query (KILL QUERY or a server limit)";
+const SERVER_TIME_LIMIT: &str = "the server's execution time limit stopped the query";
+
+/// The longest a server-side cancel may take (connecting plus one
+/// statement). After that the query's connection is closed without it.
+const SERVER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The statement that stops what session `id` is running, leaving the
+/// session itself alone. `None` for SQLite, which is interrupted in-process.
+fn cancel_sql(db_type: &str, id: u64) -> Option<String> {
+    match db_type {
+        "postgresql" => Some(format!("SELECT CAST(pg_cancel_backend({id}) AS TEXT)")),
+        "mysql" => Some(format!("KILL QUERY {id}")),
+        _ => None,
+    }
+}
+
+/// Why a server stopped a statement by itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ServerStop {
+    /// PostgreSQL `statement_timeout`, which QueryWise sets itself in a
+    /// read-only run: the query's own timeout.
+    Timeout,
+    /// MySQL / MariaDB: someone killed the query, or a server limit did.
+    Killed,
+    /// MySQL `max_execution_time` or MariaDB `max_statement_time`.
+    TimeLimit,
+}
+
+impl ServerStop {
+    /// The error the run reports for this stop.
+    fn into_error(self, timeout: Duration) -> anyhow::Error {
+        match self {
+            ServerStop::Timeout => QueryError::Timeout { after: timeout }.into(),
+            ServerStop::Killed => QueryError::ServerStopped(SERVER_KILLED).into(),
+            ServerStop::TimeLimit => QueryError::ServerStopped(SERVER_TIME_LIMIT).into(),
+        }
+    }
+}
+
+/// Reads a server's "statement stopped" error. `sqlstate` and
+/// `mysql_number` are the structured codes of the driver error, never its
+/// text.
+///
+/// PostgreSQL: SQLSTATE 57014 (query_canceled). MySQL and MariaDB are never
+/// a `Timeout`: QueryWise sets no server-side limit there and its own
+/// `KILL QUERY` only goes out after it has stopped listening, so these come
+/// from somebody else. 3024 (ER_QUERY_TIMEOUT) and MariaDB's 1969
+/// (ER_STATEMENT_TIMEOUT) are the server's time limit; 1317
+/// (ER_QUERY_INTERRUPTED), or any other error with SQLSTATE 70100, is a
+/// kill.
+fn server_stop(
+    db_type: &str,
+    sqlstate: Option<&str>,
+    mysql_number: Option<u16>,
+) -> Option<ServerStop> {
+    match db_type {
+        "postgresql" if sqlstate == Some("57014") => Some(ServerStop::Timeout),
+        "mysql" => match (mysql_number, sqlstate) {
+            (Some(3024 | 1969), _) => Some(ServerStop::TimeLimit),
+            (Some(1317), _) | (_, Some("70100")) => Some(ServerStop::Killed),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `server_stop` for a driver error.
+fn server_stop_of(db_type: &str, e: &sqlx::Error) -> Option<ServerStop> {
+    let d = e.as_database_error()?;
+    let number = d
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .map(|m| m.number());
+    server_stop(db_type, d.code().as_deref(), number)
+}
+
+/// The query that returns this session's id as text: the backend pid on
+/// PostgreSQL, the connection id on MySQL.
+fn session_id_sql(db_type: &str) -> Option<&'static str> {
+    match db_type {
+        "postgresql" => Some("SELECT CAST(pg_backend_pid() AS TEXT)"),
+        "mysql" => Some("SELECT CAST(CONNECTION_ID() AS CHAR)"),
+        _ => None,
+    }
 }
 
 /// The raw SQLite connection handle, used for nothing but
@@ -108,6 +328,10 @@ impl<DB: sqlx::Database> ReadOnlyGuard<DB> {
             close_on_drop,
             interrupt: None,
             draining,
+            canceller: None,
+            session: Arc::new(AtomicU64::new(0)),
+            running: false,
+            sql: String::new(),
         }
     }
     fn conn(&mut self) -> &mut DB::Connection {
@@ -126,6 +350,50 @@ impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
         if !self.armed {
             return;
         }
+        // PostgreSQL and MySQL keep running a statement whose client went
+        // away (a sleeping or CPU-bound query does not look at the socket).
+        // Ask the server to stop it, and only then close this connection:
+        // while it is open, with its transaction, the session id still
+        // names this session (the id was read inside that transaction and
+        // is cleared before the transaction ends, so this also holds behind
+        // a transaction-mode pooler). The token lets `wait_drained` wait
+        // until the cancel has been sent. Without an id (safe mode off, the
+        // run was dropped before the id was read or while its transaction
+        // was ending) nothing is sent and the connection is just closed.
+        let id = self.session.load(Ordering::SeqCst);
+        if let (true, Some(canceller)) = (self.running && id != 0, self.canceller.take()) {
+            let sql = std::mem::take(&mut self.sql);
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    // Out of the pool at once, so the pool can open another
+                    // connection while this one waits for its cancel.
+                    let conn = c.detach();
+                    let token = DrainToken::new(self.draining.clone());
+                    let lost = LostCancel {
+                        canceller,
+                        sql,
+                        sent: false,
+                    };
+                    rt.spawn(async move {
+                        lost.canceller.send(id, &lost.sql).await;
+                        lost.done();
+                        drop(conn);
+                        drop(token);
+                    });
+                }
+                Err(_) => {
+                    canceller.failed(&sql, "no runtime to send it from");
+                    // A pooled connection cannot be dropped without a
+                    // runtime (sqlx panics); the bare connection can, and
+                    // that closes it.
+                    drop(c.detach());
+                }
+            }
+            return;
+        }
+        // Set only now: the branch above detaches the connection instead,
+        // and a detached one must not be marked (sqlx would then want a
+        // runtime to drop what is left of it).
         if self.close_on_drop {
             c.close_on_drop();
         }
@@ -419,8 +687,11 @@ pub struct Database {
     timeout_ms: AtomicU64,
     max_cell_bytes: AtomicUsize,
     max_result_bytes: AtomicUsize,
-    /// Interrupted SQLite statements whose worker has not yet gone idle.
+    /// Interrupted SQLite statements whose worker has not yet gone idle,
+    /// and server-side cancels that have not been sent yet.
     draining: Arc<AtomicUsize>,
+    /// PostgreSQL and MySQL only.
+    canceller: Option<Canceller>,
 }
 
 impl Database {
@@ -461,8 +732,24 @@ impl Database {
             )
         };
 
+        // Not connected until the first cancel needs it.
+        let canceller = match &pool {
+            Pool::Any(_) => Some(Canceller {
+                pool: AnyPoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(SERVER_CANCEL_TIMEOUT)
+                    .idle_timeout(Some(Duration::from_secs(30)))
+                    .connect_lazy(url)?,
+                db_type: db_type.clone(),
+                failures: Arc::default(),
+                noted: Arc::default(),
+            }),
+            Pool::Sqlite(_) => None,
+        };
+
         Ok(Self {
             pool,
+            canceller,
             db_type,
             read_only: AtomicBool::new(false),
             in_memory,
@@ -494,9 +781,11 @@ impl Database {
             .store(max_result_bytes.max(1), Ordering::SeqCst);
     }
 
-    /// Waits (at most 10 s) until every SQLite statement that was timed out
-    /// or dropped has really stopped. After a timeout or a cancel the call
-    /// returns at once; this is for callers that count real work.
+    /// Waits (at most 10 s) until every statement that was timed out or
+    /// dropped has been dealt with: a SQLite statement has really stopped, a
+    /// PostgreSQL or MySQL one has had its cancel sent. After a timeout or a
+    /// cancel the call returns at once; this is for callers that count real
+    /// work, or that are about to exit.
     pub async fn wait_drained(&self) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.draining.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
@@ -512,6 +801,26 @@ impl Database {
         while self.draining.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Server-side cancels (PostgreSQL, MySQL) that could not be sent or
+    /// were refused since the last call. Ask after `wait_drained`.
+    pub fn take_cancel_failures(&self) -> Vec<CancelFailure> {
+        self.canceller
+            .as_ref()
+            .and_then(|c| c.failures.lock().ok().map(|mut f| std::mem::take(&mut *f)))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_canceller(&mut self, c: Canceller) {
+        self.canceller = Some(c);
+    }
+
+    /// Statements still being stopped (see `wait_drained`).
+    #[cfg(test)]
+    pub(crate) fn draining(&self) -> usize {
+        self.draining.load(Ordering::SeqCst)
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -618,13 +927,35 @@ impl Database {
         })?;
         let mut guard = ReadOnlyGuard::new(conn, !self.in_memory, self.draining.clone());
         guard.interrupt = sqlite_interrupt_of(guard.conn()).await;
+        guard.canceller = self.canceller.clone();
+        if guard.canceller.is_some() {
+            guard.sql = sql.to_string();
+        }
+        let session = guard.session.clone();
         // If the timeout fires, the inner future is dropped and the guard
-        // stays armed, so the connection is closed instead of pooled.
+        // stays armed, so the connection is closed instead of pooled. The
+        // same happens when the caller drops this call (a cancel); either
+        // way `running` is still set and the guard stops the statement.
+        guard.running = true;
         let fetched = tokio::time::timeout(
             timeout,
-            self.run_on::<DB>(guard.conn(), sql, binds, read_only, limits, timeout),
+            self.run_on::<DB>(
+                guard.conn(),
+                sql,
+                binds,
+                RunOptions {
+                    read_only,
+                    limits,
+                    timeout,
+                    session: &session,
+                    canceller: self.canceller.as_ref(),
+                },
+            ),
         )
         .await;
+        if fetched.is_ok() {
+            guard.running = false;
+        }
         let collected = match fetched {
             Ok((result, clean)) => {
                 if clean {
@@ -632,17 +963,16 @@ impl Database {
                 }
                 // Postgres safe mode also sets `statement_timeout`; if the
                 // server stops the query first (SQLSTATE 57014), report it as
-                // the same timeout so it is not sent to the AI auto-fix.
+                // the same timeout so it is not sent to the AI auto-fix. A
+                // MySQL server that stops a query did so for its own reasons:
+                // said as that, and never as a timeout.
                 result.map_err(|e| {
-                    let server_timeout = e
+                    let stop = e
                         .downcast_ref::<sqlx::Error>()
-                        .and_then(|s| s.as_database_error())
-                        .and_then(|d| d.code())
-                        .is_some_and(|c| c == "57014");
-                    if server_timeout {
-                        QueryError::Timeout { after: timeout }.into()
-                    } else {
-                        e
+                        .and_then(|s| server_stop_of(&self.db_type, s));
+                    match stop {
+                        Some(stop) => stop.into_error(timeout),
+                        None => e,
                     }
                 })?
             }
@@ -674,9 +1004,7 @@ impl Database {
         conn: &mut DB::Connection,
         sql: &str,
         binds: &[String],
-        read_only: bool,
-        limits: Limits,
-        timeout: Duration,
+        options: RunOptions<'_>,
     ) -> (Result<Collected>, bool)
     where
         DB: sqlx::Database,
@@ -685,6 +1013,13 @@ impl Database {
         <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
         for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
+        let RunOptions {
+            read_only,
+            limits,
+            timeout,
+            session,
+            canceller,
+        } = options;
         let is_sqlite = self.db_type == "sqlite";
         if is_sqlite {
             // A cancelled safe-mode run on the single in-memory connection can
@@ -746,6 +1081,45 @@ impl Database {
         {
             return (Err(e.into()), false);
         }
+        // PostgreSQL and MySQL: read this session's id for a later cancel.
+        // Inside the transaction just opened, so the id belongs to the
+        // session that runs the query also behind a transaction-mode pooler,
+        // and inside this run's timeout.
+        if let (Some(ask), Some(canceller)) = (session_id_sql(&self.db_type), canceller) {
+            match sqlx::raw_sql(ask).fetch_one(&mut *conn).await {
+                // Parsed as a number: nothing else can reach the cancel.
+                Ok(row) => match row.full_cell_text(0).trim().parse::<u64>() {
+                    Ok(id) if id != 0 => session.store(id, Ordering::SeqCst),
+                    _ => canceller.note_once("the server gave no usable session id"),
+                },
+                // The server answered, with an error (a proxy or a
+                // compatible server without the function): the query still
+                // runs, without a cancel. The failed statement aborted a
+                // PostgreSQL transaction, so open it again.
+                // The server stopped the id read itself: PostgreSQL's
+                // statement timeout (this query's timeout), or a MySQL kill
+                // or time limit. Reported as that, like the query itself
+                // would be, never as a server without session ids.
+                Err(e) if server_stop_of(&self.db_type, &e).is_some() => {
+                    let stop = server_stop_of(&self.db_type, &e).expect("checked by the guard");
+                    return (Err(stop.into_error(timeout)), false);
+                }
+                Err(e) if e.as_database_error().is_some() => {
+                    canceller.note_once(&format!("no session id: {e}"));
+                    for restart in [end, begin.as_str()] {
+                        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(restart))
+                            .execute(&mut *conn)
+                            .await
+                        {
+                            return (Err(e.into()), false);
+                        }
+                    }
+                }
+                // No answer that makes sense: the connection may be out of
+                // step, so stop here and the guard closes it.
+                Err(e) => return (Err(e.into()), false),
+            }
+        }
         // Installed after `query_only` is on, because the authorizer denies
         // that pragma. In-memory databases are covered too: the authorizer is
         // per connection and removed again below.
@@ -771,7 +1145,7 @@ impl Database {
         if !is_sqlite && result.as_ref().is_ok_and(Collected::cut_short) {
             return (result, false);
         }
-        let clean = sqlx::raw_sql(end).execute(&mut *conn).await.is_ok();
+        let clean = end_run::<DB>(&mut *conn, end, session).await;
         (result, clean)
     }
 
@@ -808,6 +1182,21 @@ impl Database {
 }
 
 /// A query with `binds` attached in order as text parameters.
+/// Ends a read-only run with `end` (ROLLBACK and the like). Returns whether
+/// the connection may go back to the pool.
+///
+/// The session id is forgotten first, before anything is sent: once the
+/// transaction is over a pooler may give the backend to another client, so a
+/// run dropped from here on must not send a cancel any more.
+async fn end_run<DB>(conn: &mut DB::Connection, end: &'static str, session: &AtomicU64) -> bool
+where
+    DB: sqlx::Database,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+{
+    session.store(0, Ordering::SeqCst);
+    sqlx::raw_sql(end).execute(&mut *conn).await.is_ok()
+}
+
 fn bound<'q, DB>(
     sql: &'q str,
     binds: &[String],
@@ -835,6 +1224,16 @@ struct Limits {
 }
 
 /// What `collect_capped` kept, already as display text.
+/// How `run_on` runs one query.
+struct RunOptions<'a> {
+    read_only: bool,
+    limits: Limits,
+    timeout: Duration,
+    /// Where to leave the session id (see `ReadOnlyGuard::session`).
+    session: &'a AtomicU64,
+    canceller: Option<&'a Canceller>,
+}
+
 struct Collected {
     columns: Vec<String>,
     rows: Vec<Vec<String>>,
@@ -1005,7 +1404,7 @@ impl QueryResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn temp_db_url(name: &str) -> (std::path::PathBuf, String) {
@@ -1063,6 +1462,35 @@ mod tests {
         assert_eq!(first_cell(&db, "SELECT COUNT(*) FROM t").await, "3");
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A run dropped while its transaction is ending (or after) must not
+    /// send a cancel: the id is gone before the end statement goes out.
+    #[tokio::test]
+    async fn the_session_id_is_forgotten_before_the_transaction_ends() {
+        use futures_util::FutureExt;
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let mut conn = sqlite_pool(&db).acquire().await.unwrap();
+        let session = AtomicU64::new(4242);
+        {
+            let end = end_run::<sqlx::Sqlite>(&mut conn, "PRAGMA query_only = OFF", &session);
+            // Not started: the id is still there.
+            assert_eq!(session.load(Ordering::SeqCst), 4242);
+            // Polled once and dropped, as Esc or the timeout would.
+            let _ = end.now_or_never();
+        }
+        assert_eq!(session.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancel_statements_take_nothing_but_a_number() {
+        assert_eq!(
+            cancel_sql("postgresql", 7).unwrap(),
+            "SELECT CAST(pg_cancel_backend(7) AS TEXT)"
+        );
+        assert_eq!(cancel_sql("mysql", 7).unwrap(), "KILL QUERY 7");
+        assert_eq!(cancel_sql("sqlite", 7), None);
+        assert!(session_id_sql("sqlite").is_none());
     }
 
     #[tokio::test]
@@ -1497,6 +1925,263 @@ mod tests {
             assert_write_refused(&db).await;
         }
         drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // ---- the server-side cancel, without a server ----
+    #[test]
+    fn each_server_stop_reports_its_own_error() {
+        let t = Duration::from_secs(7);
+        let q = |stop: ServerStop| {
+            stop.into_error(t)
+                .downcast::<QueryError>()
+                .expect("a QueryError")
+        };
+        assert!(matches!(q(ServerStop::Timeout), QueryError::Timeout { after } if after == t));
+        assert!(matches!(
+            q(ServerStop::Killed),
+            QueryError::ServerStopped(m) if m == SERVER_KILLED
+        ));
+        assert!(matches!(
+            q(ServerStop::TimeLimit),
+            QueryError::ServerStopped(m) if m == SERVER_TIME_LIMIT
+        ));
+    }
+
+    #[test]
+    fn only_postgres_57014_is_the_querys_own_timeout() {
+        use ServerStop::*;
+        assert_eq!(
+            server_stop("postgresql", Some("57014"), None),
+            Some(Timeout)
+        );
+        // A missing function, or any other error, is no stop at all.
+        assert_eq!(server_stop("postgresql", Some("42883"), None), None);
+        assert_eq!(server_stop("postgresql", None, None), None);
+
+        // MySQL / MariaDB: never a timeout of ours.
+        // 1317 ER_QUERY_INTERRUPTED (a DBA's KILL QUERY).
+        assert_eq!(
+            server_stop("mysql", Some("70100"), Some(1317)),
+            Some(Killed)
+        );
+        // The number is unknown: SQLSTATE 70100 alone is still a kill.
+        assert_eq!(server_stop("mysql", Some("70100"), None), Some(Killed));
+        // 3024 ER_QUERY_TIMEOUT (max_execution_time), SQLSTATE HY000.
+        assert_eq!(
+            server_stop("mysql", Some("HY000"), Some(3024)),
+            Some(TimeLimit)
+        );
+        // MariaDB 1969 ER_STATEMENT_TIMEOUT shares SQLSTATE 70100.
+        assert_eq!(
+            server_stop("mysql", Some("70100"), Some(1969)),
+            Some(TimeLimit)
+        );
+        // HY000 is the general state: without the number it says nothing.
+        assert_eq!(server_stop("mysql", Some("HY000"), None), None);
+        assert_eq!(server_stop("mysql", Some("42000"), Some(1305)), None);
+        // 57014 means nothing on MySQL, 70100 nothing on PostgreSQL.
+        assert_eq!(server_stop("mysql", Some("57014"), None), None);
+        assert_eq!(server_stop("postgresql", Some("70100"), None), None);
+        assert_eq!(server_stop("sqlite", Some("57014"), None), None);
+    }
+
+    #[test]
+    fn a_query_the_server_stopped_is_not_a_timeout() {
+        for text in [SERVER_KILLED, SERVER_TIME_LIMIT] {
+            let e: anyhow::Error = QueryError::ServerStopped(text).into();
+            assert!(!QueryError::is_timeout(&e));
+            assert_eq!(e.to_string(), text);
+            assert!(!e.to_string().contains("timed out"));
+        }
+    }
+
+    pub(crate) async fn fake_canceller(db_type: &str) -> Canceller {
+        sqlx::any::install_default_drivers();
+        Canceller {
+            pool: AnyPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(5))
+                .connect("sqlite::memory:")
+                .await
+                .unwrap(),
+            db_type: db_type.to_string(),
+            failures: Arc::default(),
+            noted: Arc::default(),
+        }
+    }
+
+    fn failures_of(c: &Canceller) -> Vec<CancelFailure> {
+        std::mem::take(&mut *c.failures.lock().unwrap())
+    }
+
+    /// A LostCancel dropped unsent records a failure naming the SQL.
+    #[tokio::test]
+    async fn lost_cancel_dropped_unsent_is_recorded() {
+        let c = fake_canceller("postgresql").await;
+        drop(LostCancel {
+            canceller: c.clone(),
+            sql: "SELECT 1".into(),
+            sent: false,
+        });
+        let f = failures_of(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].sql.as_deref(), Some("SELECT 1"));
+        assert!(f[0].message.contains("shutting down"));
+        // done(): nothing recorded
+        LostCancel {
+            canceller: c.clone(),
+            sql: "SELECT 2".into(),
+            sent: false,
+        }
+        .done();
+        assert!(failures_of(&c).is_empty());
+    }
+
+    /// A server that errors on the cancel
+    /// statement is reported with the query's SQL, never silently.
+    #[tokio::test]
+    async fn send_error_is_reported_for_both_servers() {
+        for t in ["postgresql", "mysql"] {
+            let c = fake_canceller(t).await;
+            c.send(7, "SELECT sleep(9)").await;
+            let f = failures_of(&c);
+            assert_eq!(f.len(), 1, "{t}");
+            assert_eq!(f[0].sql.as_deref(), Some("SELECT sleep(9)"));
+            assert!(f[0].message.contains("could not be cancelled"));
+        }
+        // SQLite: no statement, no failure.
+        let c = fake_canceller("sqlite").await;
+        c.send(7, "x").await;
+        assert!(failures_of(&c).is_empty());
+    }
+
+    /// The "no usable id" note is said once; later queries add nothing.
+    #[tokio::test]
+    async fn note_once_speaks_once() {
+        let c = fake_canceller("postgresql").await;
+        c.note_once("a");
+        c.note_once("b");
+        let f = failures_of(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].sql, None);
+        // after drain it stays silent forever (observation, not a bug claim)
+        c.note_once("c");
+        assert!(failures_of(&c).is_empty());
+    }
+
+    /// The cancelled connection leaves the pool before the cancel is
+    /// awaited (a blocked cancel does not hold the pool's only slot), the
+    /// pool's size is right afterwards, and the draining count returns to 0.
+    #[tokio::test]
+    async fn detach_frees_the_pool_slot_while_the_cancel_waits() {
+        let (path, url) = temp_db_url("detach");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let c = fake_canceller("postgresql").await;
+        // Block the cancel: its pool has one connection, held here.
+        let blocker = c.pool.acquire().await.unwrap();
+        let draining = Arc::new(AtomicUsize::new(0));
+        let conn = pool.acquire().await.unwrap();
+        let mut g = ReadOnlyGuard::<sqlx::Sqlite>::new(conn, true, draining.clone());
+        g.canceller = Some(c.clone());
+        g.session.store(99, Ordering::SeqCst);
+        g.running = true;
+        g.sql = "SELECT pg_sleep(60)".into();
+        drop(g);
+        assert_eq!(draining.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.size(), 0, "detached: pool size must drop");
+        // The only slot is free at once although the cancel has not run.
+        let again = tokio::time::timeout(Duration::from_millis(500), pool.acquire())
+            .await
+            .expect("pool slot must be free while the cancel waits")
+            .unwrap();
+        assert_eq!(pool.size(), 1);
+        drop(again);
+        drop(blocker); // let the cancel proceed (it fails on sqlite)
+        for _ in 0..500 {
+            if draining.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(draining.load(Ordering::SeqCst), 0);
+        let f = failures_of(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].sql.as_deref(), Some("SELECT pg_sleep(60)"));
+        assert!(pool.size() <= 1);
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// With session id 0 (cleared) nothing is sent and nothing
+    /// is recorded, and the connection is still closed, not pooled.
+    #[tokio::test]
+    async fn cleared_session_sends_no_cancel() {
+        let (path, url) = temp_db_url("cleared");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let c = fake_canceller("postgresql").await;
+        let draining = Arc::new(AtomicUsize::new(0));
+        let conn = pool.acquire().await.unwrap();
+        let mut g = ReadOnlyGuard::<sqlx::Sqlite>::new(conn, true, draining.clone());
+        g.canceller = Some(c.clone());
+        g.running = true;
+        g.sql = "SELECT 1".into();
+        drop(g);
+        assert_eq!(draining.load(Ordering::SeqCst), 0);
+        assert!(failures_of(&c).is_empty());
+        for _ in 0..200 {
+            if pool.size() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(pool.size(), 0, "closed, not returned");
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// No runtime -> failure recorded with the SQL, connection closed.
+    #[test]
+    fn no_runtime_records_failure() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (path, url) = temp_db_url("no-runtime");
+        let (pool, c) = rt.block_on(async {
+            (
+                SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect(&url)
+                    .await
+                    .unwrap(),
+                fake_canceller("mysql").await,
+            )
+        });
+        let conn = rt.block_on(pool.acquire()).unwrap();
+        let mut g = ReadOnlyGuard::<sqlx::Sqlite>::new(conn, true, Arc::default());
+        g.canceller = Some(c.clone());
+        g.session.store(5, Ordering::SeqCst);
+        g.running = true;
+        g.sql = "SELECT 9".into();
+        // No Tokio context on this thread. A pooled connection dropped here
+        // would panic inside sqlx; the guard must not.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(g)));
+        assert!(
+            r.is_ok(),
+            "the guard panicked when dropped without a runtime"
+        );
+        assert_eq!(pool.size(), 0, "closed, not returned");
+        let f = failures_of(&c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].sql.as_deref(), Some("SELECT 9"));
+        assert!(f[0].message.contains("no runtime"));
+        drop(rt);
         let _ = std::fs::remove_file(path);
     }
 }

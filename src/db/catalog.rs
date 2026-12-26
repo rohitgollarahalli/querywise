@@ -161,7 +161,12 @@ impl FallbackLimits {
 /// connection, a broken connection), not that one table is bad.
 fn is_stuck(err: &anyhow::Error) -> bool {
     if let Some(q) = err.downcast_ref::<QueryError>() {
-        return matches!(q, QueryError::Timeout { .. } | QueryError::Busy);
+        // A server that stops reads by itself (a time limit, a kill) will
+        // stop the next one too: counted like a timeout.
+        return matches!(
+            q,
+            QueryError::Timeout { .. } | QueryError::Busy | QueryError::ServerStopped(_)
+        );
     }
     matches!(
         err.downcast_ref::<sqlx::Error>(),
@@ -1180,6 +1185,8 @@ mod tests {
         assert!(is_stuck(&QueryError::Busy.into()));
         assert!(is_stuck(&sqlx::Error::PoolTimedOut.into()));
         assert!(!is_stuck(&anyhow!("no such table")));
+        // The server killing one read is not "the database is stuck".
+        assert!(is_stuck(&QueryError::ServerStopped("stopped").into()));
     }
 
     #[tokio::test]

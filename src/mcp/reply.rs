@@ -58,6 +58,7 @@ impl ToolFail {
                 QueryError::MaskedColumn(_) => "blocked",
                 QueryError::Timeout { .. } => "timeout",
                 QueryError::Busy => "busy",
+                QueryError::ServerStopped(_) => "database_error",
             };
             return Self::new(code, redact(&q.to_string(), secrets));
         }

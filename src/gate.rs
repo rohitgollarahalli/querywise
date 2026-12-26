@@ -41,6 +41,9 @@ pub struct Gate {
     masks_off: AtomicBool,
     /// Read-only mode cannot be switched off any more (see `pin_read_only`).
     pinned: bool,
+    /// Where errors go that nobody is waiting for (see `defer_errors`).
+    /// `None`: stderr.
+    deferred: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Gate {
@@ -60,7 +63,20 @@ impl Gate {
             unmask_allowed: false,
             masks_off: AtomicBool::new(false),
             pinned: false,
+            deferred: None,
         }
+    }
+
+    /// Keeps errors that have no caller to return to (the audit line of a
+    /// cancelled call that cannot be written) for `take_warnings`, instead
+    /// of printing them to stderr. For a program that owns the screen: the
+    /// TUI. Whoever calls this must call `take_warnings` and show them.
+    pub fn defer_errors(&mut self) {
+        self.deferred = Some(Arc::default());
+    }
+
+    fn closing(&self, writer: crate::audit::AuditWriter, started: &AuditRecord) -> Closing {
+        Closing::new(writer, started, self.deferred.clone())
     }
 
     /// Sets the masking rules. Call before the first query: an empty config
@@ -237,7 +253,7 @@ impl Gate {
         let start = Instant::now();
         let mut closing = writer.take().map(|w| {
             let started = AuditRecord::new(who, None, "(schema read: tables and columns)");
-            Closing::new(w, &started)
+            self.closing(w, &started)
         });
         let mut outcome = self.db.introspect().await;
         if let Ok(schema) = outcome.as_mut() {
@@ -311,7 +327,7 @@ impl Gate {
         }
         writer.write_started(&started)?;
         let start = Instant::now();
-        let mut closing = Closing::new(writer, &started);
+        let mut closing = self.closing(writer, &started);
         let outcome = self.db.execute_query(sql).await;
         let outcome = self.finish_masked(outcome, plan.as_ref(), enforce);
         let mut rec = AuditRecord::result_of(&started);
@@ -383,10 +399,41 @@ impl Gate {
         }
     }
 
-    /// Waits until every timed-out or cancelled SQLite statement has really
-    /// stopped (at most 10 s). See `Database::wait_drained`.
+    /// Waits (at most 10 s) until every timed-out or cancelled statement has
+    /// been dealt with. See `Database::wait_drained`.
     pub async fn wait_drained(&self) {
         self.db.wait_drained().await;
+    }
+
+    /// What happened since the last call that no caller was told about, as
+    /// messages to show: server-side cancels that could not be sent or were
+    /// refused (see `Database::take_cancel_failures`), and after
+    /// `defer_errors` the errors kept back from stderr. Ask after
+    /// `wait_drained`.
+    ///
+    /// Each failed cancel also gets an audit line of its own (decision
+    /// "error", with the SQL of the query it was for), so the log does not
+    /// leave a "cancelled" line standing as if the server had been told. If
+    /// that line cannot be written, that is one more message.
+    pub fn take_warnings(&self, who: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in self.db.take_cancel_failures() {
+            let sql = f.sql.as_deref().unwrap_or("(server-side cancel)");
+            if let Err(e) = self.audit_event(who, sql, "error", &f.message) {
+                out.push(format!("audit log error: {e}"));
+            }
+            out.push(f.message);
+        }
+        if let Some(mut kept) = self.deferred.as_ref().and_then(|d| d.lock().ok()) {
+            out.append(&mut kept);
+        }
+        out
+    }
+
+    /// The database behind the gate, for test setup.
+    #[cfg(test)]
+    pub(crate) fn database(&self) -> &Database {
+        &self.db
     }
 
     /// `wait_drained` for a plain thread (see `Database::wait_drained_blocking`).
@@ -470,23 +517,30 @@ impl Gate {
 /// Owns the audit writer of a call that is running. If the call's future is
 /// dropped before it finishes (the caller cancelled it), the drop writes the
 /// closing line with decision "cancelled", so a running call never leaves
-/// only a "started" line behind. A failed write here goes to stderr: a drop
-/// has nobody to return it to.
+/// only a "started" line behind. If it is dropped by a panic instead, the
+/// line says "error". A drop has nobody to return a failed write to: it goes
+/// to `errors`, or to stderr without one.
 struct Closing {
     writer: crate::audit::AuditWriter,
+    errors: Option<Arc<Mutex<Vec<String>>>>,
     /// The record to write if the call is dropped.
     cancelled: Option<AuditRecord>,
     since: Instant,
 }
 
 impl Closing {
-    fn new(writer: crate::audit::AuditWriter, started: &AuditRecord) -> Self {
+    fn new(
+        writer: crate::audit::AuditWriter,
+        started: &AuditRecord,
+        errors: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Self {
         let rec = AuditRecord::result_of(started).with_reason(
             "cancelled",
-            "the caller cancelled the call; a running SQLite statement was interrupted, other databases may finish it",
+            "the caller cancelled the call; a cancel that cannot be sent to the server gets an error line of its own",
         );
         Self {
             writer,
+            errors,
             cancelled: Some(rec),
             since: Instant::now(),
         }
@@ -502,9 +556,17 @@ impl Closing {
 impl Drop for Closing {
     fn drop(&mut self) {
         if let Some(mut rec) = self.cancelled.take() {
+            if std::thread::panicking() {
+                // Nobody cancelled anything: the call died.
+                rec = rec.with_reason("error", "internal error: the call panicked");
+            }
             rec.duration_ms = self.since.elapsed().as_millis() as u64;
             if let Err(e) = self.writer.write(&rec) {
-                eprintln!("audit log error: {e}");
+                let message = format!("audit log error: {e}");
+                match self.errors.as_ref().and_then(|d| d.lock().ok()) {
+                    Some(mut kept) => kept.push(message),
+                    None => eprintln!("{message}"),
+                }
             }
         }
     }
@@ -550,5 +612,111 @@ fn scrub_error(e: anyhow::Error, plan: &Plan, db_type: &str) -> anyhow::Error {
             "database error (detail hidden: the query reads masked columns), SQLSTATE {c}"
         ),
         _ => anyhow::anyhow!("database error (detail hidden: the query reads masked columns)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The closing line a dropped call leaves: "cancelled" when the caller
+    /// dropped it, "error" when a panic did.
+    #[test]
+    fn a_dropped_call_is_closed_as_cancelled_and_a_panicked_one_as_error() {
+        let dir = std::env::temp_dir().join(format!("qw-closing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = AuditLog::new(dir.join("audit.jsonl"));
+        let open = |sql: &str| {
+            let mut writer = log.open().unwrap();
+            let started = AuditRecord::new("test", None, sql).started();
+            writer.write_started(&started).unwrap();
+            Closing::new(writer, &started, None)
+        };
+
+        drop(open("SELECT 1"));
+        let closing = std::panic::AssertUnwindSafe(open("SELECT 2"));
+        let caught = std::panic::catch_unwind(move || {
+            let _closing = closing;
+            panic!("made to fail");
+        });
+        assert!(caught.is_err());
+
+        let text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        let recs: Vec<AuditRecord> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let got: Vec<(&str, &str)> = recs
+            .iter()
+            .map(|r| (r.sql.as_str(), r.decision.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("SELECT 1", "started"),
+                ("SELECT 1", "cancelled"),
+                ("SELECT 2", "started"),
+                ("SELECT 2", "error"),
+            ]
+        );
+        assert!(recs[3].reason.as_deref().unwrap().contains("panicked"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `defer_errors` (the TUI), a late error is handed out by
+    /// `take_warnings`, once, and not printed over the screen.
+    #[tokio::test]
+    async fn deferred_errors_come_out_of_take_warnings_once() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let mut gate = Gate::new(db, None);
+        assert!(gate.take_warnings("test").is_empty());
+        gate.defer_errors();
+        let kept = gate.deferred.clone().unwrap();
+        kept.lock()
+            .unwrap()
+            .push("audit log error: disk full".to_string());
+        assert_eq!(gate.take_warnings("test"), ["audit log error: disk full"]);
+        assert!(gate.take_warnings("test").is_empty());
+    }
+
+    /// Failure lines go to the audit log with the query SQL (or the
+    /// connection note), warnings come out once, and an unwritable log adds
+    /// exactly one more message each.
+    #[tokio::test]
+    async fn take_warnings_audits_each_failure_once() {
+        let dir = std::env::temp_dir().join(format!("qw-warnings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("audit.jsonl");
+        let mut db = Database::connect("sqlite::memory:").await.unwrap();
+        let c = crate::db::connection::tests::fake_canceller("postgresql").await;
+        c.failed("SELECT 42", "boom");
+        c.note_once("no id");
+        db.test_set_canceller(c.clone());
+        let mut gate = Gate::new(db, Some(AuditLog::new(path.clone())));
+        gate.defer_errors();
+        let w = gate.take_warnings("tui");
+        assert_eq!(w.len(), 2, "{w:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let recs: Vec<AuditRecord> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let got: Vec<(&str, &str)> = recs
+            .iter()
+            .map(|r| (r.sql.as_str(), r.decision.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("SELECT 42", "error"), ("(server-side cancel)", "error")]
+        );
+        assert!(gate.take_warnings("tui").is_empty());
+        // unwritable log: replace file by a directory
+        c.failed("SELECT 43", "boom2");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let w = gate.take_warnings("tui");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("audit log error"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
