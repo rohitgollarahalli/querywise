@@ -237,6 +237,18 @@ mod tests {
     }
 
     #[test]
+    fn hash_output_is_stable_across_crate_upgrades() {
+        // Masked values must not change when hmac/sha2 are upgraded, or a
+        // value hashed before the upgrade no longer matches the same value
+        // after it. Expected: HMAC-SHA256(key = 32 x 0x07, "alice@example.com"),
+        // first 6 bytes, computed outside Rust (Python hmac).
+        assert_eq!(
+            mask_cell(MaskMode::Hash, Some(&key(7)), "alice@example.com"),
+            "h:09870f7a5555"
+        );
+    }
+
+    #[test]
     fn apply_redact_hash_partial() {
         let k = key(1);
         assert_eq!(mask_cell(MaskMode::Redact, Some(&k), "bob@x.com"), "***");
