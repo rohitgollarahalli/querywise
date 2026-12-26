@@ -3,7 +3,7 @@
 use super::plan::{Plan, PlanMode, Seg};
 use super::rules::{MaskConfig, MaskMode};
 use crate::db::QueryResult;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::path::Path;
 
@@ -38,7 +38,7 @@ impl MaskKey {
             std::fs::create_dir_all(dir)?;
         }
         let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes)
+        getrandom::fill(&mut bytes)
             .map_err(|e| std::io::Error::other(format!("no random bytes: {e}")))?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         use std::io::Write;
@@ -234,6 +234,18 @@ mod tests {
 
     fn key(b: u8) -> MaskKey {
         MaskKey::from_bytes([b; 32])
+    }
+
+    #[test]
+    fn hash_output_is_stable_across_crate_upgrades() {
+        // Masked values must not change when hmac/sha2 are upgraded, or a
+        // value hashed before the upgrade no longer matches the same value
+        // after it. Expected: HMAC-SHA256(key = 32 x 0x07, "alice@example.com"),
+        // first 6 bytes, computed outside Rust (Python hmac).
+        assert_eq!(
+            mask_cell(MaskMode::Hash, Some(&key(7)), "alice@example.com"),
+            "h:09870f7a5555"
+        );
     }
 
     #[test]

@@ -590,7 +590,7 @@ impl Database {
         DB: sqlx::Database,
         DB::Row: CellText,
         for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
-        for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
+        <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
         for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
         let start = std::time::Instant::now();
@@ -682,7 +682,7 @@ impl Database {
         DB: sqlx::Database,
         DB::Row: CellText,
         for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
-        for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
+        <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
         for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
         let is_sqlite = self.db_type == "sqlite";
@@ -738,8 +738,12 @@ impl Database {
             ),
             _ => return (Err(PolicyError::UnknownDatabase.into()), true),
         };
-        // raw_sql sends plain text, not a prepared statement.
-        if let Err(e) = sqlx::raw_sql(&begin).execute(&mut *conn).await {
+        // raw_sql sends plain text, not a prepared statement. `begin` is one of
+        // the fixed statements chosen above, never user input.
+        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(begin.as_str()))
+            .execute(&mut *conn)
+            .await
+        {
             return (Err(e.into()), false);
         }
         // Installed after `query_only` is on, because the authorizer denies
@@ -807,12 +811,15 @@ impl Database {
 fn bound<'q, DB>(
     sql: &'q str,
     binds: &[String],
-) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments<'q>>
+) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>
 where
     DB: sqlx::Database,
     for<'a> String: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
 {
-    let mut q = sqlx::query::<DB>(sql);
+    // sqlx 0.9 only takes `&'static str` unless the caller vouches for the text.
+    // Running the user's own SQL is the point of this client; the SQL policy
+    // and the read-only layers (not string building) are what guard it.
+    let mut q = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql));
     for b in binds {
         q = q.bind(b.clone());
     }

@@ -4,9 +4,8 @@ all-features = true
 [advisories]
 version = 2
 ignore = [
-    # All three tracked in #47. sqlx 0.9.1 fixes the first two but needs Rust 1.94 (our MSRV is 1.88).
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 Marvin timing attack on private-key ops; sqlx-mysql 0.8.6 only encrypts the password with the server public key, so low risk; no fixed 0.9.x; remove when sqlx is upgraded (#47)" },
-    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite bug: a crafted .db + -wal pair can leak process memory, a real path for a DB client; sqlx 0.8.6 pins libsqlite3-sys 0.30; only open trusted SQLite files; remove when sqlx is upgraded (#47)" },
+    # Both tracked in #47.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 Marvin timing attack on private-key ops; sqlx's mysql-rsa feature only encrypts the password with the server public key (MySQL logins without TLS), so low risk; no fixed rsa 0.9.x (#47)" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no safe upgrade; direct dependency, replacement tracked in #47" },
 ]
 

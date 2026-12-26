@@ -25,10 +25,9 @@ This is a one-maintainer project, so replies are best effort; we aim for a first
 
 ## Known dependency advisories
 
-The advisories CI check blocks on any new advisory. Three known ones are accepted for now. The reasons are in `deny.toml`, and all three are tracked in #47:
+The advisories CI check blocks on any new advisory. Two known ones are accepted for now. The reasons are in `deny.toml`, and both are tracked in #47:
 
-- `RUSTSEC-2023-0071`: a timing side channel in the `rsa` crate (version 0.9, no fixed 0.9.x). sqlx's MySQL login only uses it to encrypt the password with the server's public key, so the risk is low.
-- `RUSTSEC-2026-0459`: a bug in the SQLite library bundled through sqlx can leak process memory when it opens a crafted database file together with its `-wal` file. This is a real path for a database client, so only open SQLite files you trust with querywise. sqlx 0.9.1 fixes it, but it needs Rust 1.94 and our minimum is 1.88.
+- `RUSTSEC-2023-0071`: a timing side channel in the `rsa` crate (version 0.9, no fixed 0.9.x). sqlx's MySQL login only uses it, when there is no TLS, to encrypt the password with the server's public key, so the risk is low. It stays on so those logins keep working.
 - `RUSTSEC-2026-0543`: `chrono` is unmaintained, with no safe upgrade. It is a direct dependency, and a replacement is tracked in #47.
 
 ## Supported versions

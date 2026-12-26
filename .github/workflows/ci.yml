@@ -69,7 +69,7 @@ jobs:
         run: cargo fmt --check
 
   msrv:
-    name: MSRV (1.88)
+    name: MSRV (1.94)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -78,7 +78,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.88"
+          toolchain: "1.94"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         run: cargo build --locked
