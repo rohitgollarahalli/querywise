@@ -56,7 +56,7 @@ getrandom = "0.4"
 # Must stay inside the range sqlx-sqlite 0.9 accepts (>=0.30.1, <0.41; its docs say to keep them in step): needed
 # for sqlite3_set_authorizer, which sqlx does not expose.
 libsqlite3-sys = "0.39"
-rmcp = { version = "~3.16", default-features = false, features = ["server", "macros", "transport-io"] }
+rmcp = { version = "~3.17", default-features = false, features = ["server", "macros", "transport-io"] }
 
 [features]
 # Exposes a hidden method that skips the SQL policy so integration tests can
