@@ -5,6 +5,7 @@
 //! the HTTP request, stops the statement (see `ReadOnlyGuard`) and writes
 //! the "cancelled" audit line (see `gate::Closing`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -56,6 +57,7 @@ pub(super) struct Ctx {
     pub agent: Option<Arc<Mutex<AiAgent>>>,
     pub schema: Arc<SchemaInfo>,
     tx: UnboundedSender<Update>,
+    unstoppable: Arc<AtomicBool>,
 }
 
 /// A job that has been started and not yet collected.
@@ -67,6 +69,9 @@ pub(super) struct Running {
     stop: Option<oneshot::Sender<()>>,
     pub updates: UnboundedReceiver<Update>,
     pub since: Instant,
+    /// True while the job waits for a query the server will not be asked to
+    /// stop: PostgreSQL or MySQL with safe mode off.
+    pub unstoppable: Arc<AtomicBool>,
 }
 
 impl Running {
@@ -89,11 +94,13 @@ pub(super) fn start(
 ) -> Running {
     let (tx, updates) = unbounded_channel();
     let (stop, mut stopped) = oneshot::channel::<()>();
+    let unstoppable = Arc::new(AtomicBool::new(false));
     let ctx = Ctx {
         db,
         agent,
         schema,
         tx,
+        unstoppable: unstoppable.clone(),
     };
     let rt = tokio::runtime::Handle::current();
     let task = tokio::task::spawn_blocking(move || {
@@ -137,6 +144,7 @@ pub(super) fn start(
         stop: Some(stop),
         updates,
         since: Instant::now(),
+        unstoppable,
     }
 }
 
@@ -152,6 +160,18 @@ impl Ctx {
 
     fn status(&self, status: &str) {
         self.send(Update::Status(status.to_string()));
+    }
+
+    /// Runs `sql` through the gate. While it waits, `unstoppable` says
+    /// whether a cancel would leave the query running on the server; the
+    /// flag stays up when the wait is dropped by a cancel.
+    async fn run_sql(&self, sql: &str, request: Option<&str>) -> anyhow::Result<QueryResult> {
+        let server_side = self.db.db_type() != "sqlite";
+        self.unstoppable
+            .store(server_side && !self.db.is_read_only(), Ordering::SeqCst);
+        let outcome = self.db.query_for_request(sql, "tui", request).await;
+        self.unstoppable.store(false, Ordering::SeqCst);
+        outcome
     }
 
     fn looks_like_sql(&self, input: &str) -> bool {
@@ -231,11 +251,7 @@ impl Ctx {
         }
 
         self.status("Executing...");
-        let e = match self
-            .db
-            .query_for_request(&sql, "tui", request.as_deref())
-            .await
-        {
+        let e = match self.run_sql(&sql, request.as_deref()).await {
             Ok(result) => return self.rows(&input, &sql, result, "", None),
             Err(e) => e,
         };
@@ -276,11 +292,7 @@ impl Ctx {
         }
 
         self.status("Executing the fixed query...");
-        match self
-            .db
-            .query_for_request(&fixed, "tui", request.as_deref())
-            .await
-        {
+        match self.run_sql(&fixed, request.as_deref()).await {
             Ok(result) => self.rows(
                 &input,
                 &fixed,
@@ -339,7 +351,7 @@ impl Ctx {
     async fn plan(&self, sql: String) {
         self.status("Planning...");
         let explain = explain_sql(&sql, self.db.db_type(), false);
-        match self.db.query(&explain, "tui").await {
+        match self.run_sql(&explain, None).await {
             Ok(result) => {
                 let plan =
                     parse_explain_output(result.rows, result.columns, &sql, self.db.db_type());

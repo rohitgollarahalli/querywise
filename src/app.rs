@@ -10,6 +10,7 @@ use ratatui::prelude::*;
 use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -121,6 +122,8 @@ impl App {
             None
         };
         let mut db = Gate::new(db, audit);
+        // The screen is ours: late errors come through `take_warnings`.
+        db.defer_errors();
         match config.resolved_masks() {
             Ok(masks) => db.set_masks(masks),
             // `load_checked` already refuses a bad mask config; this covers a
@@ -250,8 +253,8 @@ impl App {
         // Before the process can exit: a query that timed out is still being
         // stopped (SQLite), or its cancel is still on its way to the server.
         self.db.wait_drained().await;
-        for failure in self.db.report_cancel_failures("cli") {
-            eprintln!("warning: {failure}");
+        for warning in self.db.take_warnings("cli") {
+            eprintln!("warning: {warning}");
         }
         let result = result?;
         println!("{}", result.columns.join("\t"));
@@ -303,8 +306,9 @@ impl App {
         // and the server-side cancel time to go out before the process ends.
         self.cancel_job().await;
         self.db.wait_drained().await;
-        for failure in self.db.report_cancel_failures("tui") {
-            eprintln!("warning: {failure}");
+        // The screen has been given back, so stderr is fine here.
+        for warning in self.db.take_warnings("tui") {
+            eprintln!("warning: {warning}");
         }
         result
     }
@@ -365,8 +369,9 @@ impl App {
     /// idle once it has ended. Never waits for the job.
     async fn poll_job(&mut self) {
         // A cancel is sent after Esc has returned; say so if it failed.
-        for failure in self.db.report_cancel_failures("tui") {
-            self.error(format!("Warning: {failure}"));
+        // Never stderr here: it would be written over the screen.
+        for warning in self.db.take_warnings("tui") {
+            self.error(format!("Warning: {warning}"));
         }
         let Some(running) = &mut self.running else {
             return;
@@ -410,12 +415,13 @@ impl App {
             Ok(true) => {}
             Ok(false) => {
                 // Without safe mode there is no transaction to tie a
-                // server-side cancel to (see `ReadOnlyGuard`).
-                let note = if self.safe_mode() || self.db.db_type() == "sqlite" {
-                    ""
+                // server-side cancel to (see `ReadOnlyGuard`). Only said
+                // when such a query was what got cancelled.
+                let note = if running.unstoppable.load(Ordering::SeqCst) {
+                    " Safe mode is off, so the database was not asked to stop the query: \
+                     it may still finish there."
                 } else {
-                    " Safe mode is off, so the database was not asked to stop: a query that \
-                     was already running may still finish there."
+                    ""
                 };
                 self.info(format!(
                     "Cancelled after {:.1} s.{note}",

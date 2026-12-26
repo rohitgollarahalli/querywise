@@ -736,7 +736,7 @@ async fn check_server_side_cancel(db: Database, table: String, is_postgres: bool
         .unwrap_err();
     assert!(querywise::db::QueryError::is_timeout(&err), "{err}");
     db.wait_drained().await;
-    assert_eq!(db.take_cancel_failures(), Vec::<String>::new());
+    assert_eq!(db.take_cancel_failures(), Vec::new());
     db.set_limits(10, Duration::from_secs(30));
     assert_eq!(
         count_after_wait(&db, &marker, is_postgres).await,

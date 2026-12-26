@@ -121,8 +121,8 @@ impl<T: Send + 'static> Task<T> {
             // Plain sleeps, not a runtime timer: this may run while the
             // runtime is shutting down.
             gate.wait_drained_blocking();
-            for failure in gate.report_cancel_failures(WHO) {
-                eprintln!("warning: {failure}");
+            for warning in gate.take_warnings(WHO) {
+                eprintln!("warning: {warning}");
             }
             drop(slot);
             out
