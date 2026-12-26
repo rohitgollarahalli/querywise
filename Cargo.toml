@@ -22,7 +22,7 @@ tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 
 # Database drivers
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "mysql-rsa", "sqlite"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

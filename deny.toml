@@ -4,7 +4,8 @@ all-features = true
 [advisories]
 version = 2
 ignore = [
-    # Tracked in #47.
+    # Both tracked in #47.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 Marvin timing attack on private-key ops; sqlx's mysql-rsa feature only encrypts the password with the server public key (MySQL logins without TLS), so low risk; no fixed rsa 0.9.x (#47)" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no safe upgrade; direct dependency, replacement tracked in #47" },
 ]
 
