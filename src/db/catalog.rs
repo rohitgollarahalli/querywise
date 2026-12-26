@@ -1180,6 +1180,8 @@ mod tests {
         assert!(is_stuck(&QueryError::Busy.into()));
         assert!(is_stuck(&sqlx::Error::PoolTimedOut.into()));
         assert!(!is_stuck(&anyhow!("no such table")));
+        // The server killing one read is not "the database is stuck".
+        assert!(!is_stuck(&QueryError::ServerStopped("stopped").into()));
     }
 
     #[tokio::test]

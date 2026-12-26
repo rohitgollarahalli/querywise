@@ -45,6 +45,10 @@ pub enum QueryError {
     MaskedColumn(String),
     #[error("the database is still busy (maybe with an earlier query that timed out); try again in a moment")]
     Busy,
+    /// MySQL / MariaDB: the server stopped the query, and not on QueryWise's
+    /// account (it sets no server-side limit there). Not a timeout.
+    #[error("{0}")]
+    ServerStopped(&'static str),
 }
 
 impl QueryError {
@@ -205,6 +209,9 @@ impl Drop for LostCancel {
     }
 }
 
+const SERVER_KILLED: &str = "the server stopped the query (KILL QUERY or a server limit)";
+const SERVER_TIME_LIMIT: &str = "the server's execution time limit stopped the query";
+
 /// The longest a server-side cancel may take (connecting plus one
 /// statement). After that the query's connection is closed without it.
 const SERVER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -219,24 +226,52 @@ fn cancel_sql(db_type: &str, id: u64) -> Option<String> {
     }
 }
 
-/// True when the server stopped a statement for running too long, or because
-/// it was cancelled.
-fn is_statement_timeout(e: &sqlx::Error) -> bool {
-    e.as_database_error().is_some_and(|d| {
-        timeout_code(d.code().as_deref(), d.message())
-            // Through the Any driver the MySQL number is only in the text.
-            || timeout_code(None, &d.to_string())
-    })
+/// Why a server stopped a statement by itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ServerStop {
+    /// PostgreSQL `statement_timeout`, which QueryWise sets itself in a
+    /// read-only run: the query's own timeout.
+    Timeout,
+    /// MySQL / MariaDB: someone killed the query, or a server limit did.
+    Killed,
+    /// MySQL `max_execution_time` or MariaDB `max_statement_time`.
+    TimeLimit,
 }
 
-/// PostgreSQL: SQLSTATE 57014 (query_canceled, which statement_timeout
-/// raises). MySQL: SQLSTATE 70100 with error 1317 (ER_QUERY_INTERRUPTED), or
-/// error 3024 (ER_QUERY_TIMEOUT, SQLSTATE HY000); sqlx prints a MySQL error
-/// as "<number> (<sqlstate>): <text>".
-fn timeout_code(code: Option<&str>, message: &str) -> bool {
-    matches!(code, Some("57014" | "70100"))
-        || message.starts_with("1317 ")
-        || message.starts_with("3024 ")
+/// Reads a server's "statement stopped" error. `sqlstate` and
+/// `mysql_number` are the structured codes of the driver error, never its
+/// text.
+///
+/// PostgreSQL: SQLSTATE 57014 (query_canceled). MySQL and MariaDB are never
+/// a `Timeout`: QueryWise sets no server-side limit there and its own
+/// `KILL QUERY` only goes out after it has stopped listening, so these come
+/// from somebody else. 3024 (ER_QUERY_TIMEOUT) and MariaDB's 1969
+/// (ER_STATEMENT_TIMEOUT) are the server's time limit; 1317
+/// (ER_QUERY_INTERRUPTED), or any other error with SQLSTATE 70100, is a
+/// kill.
+fn server_stop(
+    db_type: &str,
+    sqlstate: Option<&str>,
+    mysql_number: Option<u16>,
+) -> Option<ServerStop> {
+    match db_type {
+        "postgresql" if sqlstate == Some("57014") => Some(ServerStop::Timeout),
+        "mysql" => match (mysql_number, sqlstate) {
+            (Some(3024 | 1969), _) => Some(ServerStop::TimeLimit),
+            (Some(1317), _) | (_, Some("70100")) => Some(ServerStop::Killed),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `server_stop` for a driver error.
+fn server_stop_of(db_type: &str, e: &sqlx::Error) -> Option<ServerStop> {
+    let d = e.as_database_error()?;
+    let number = d
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .map(|m| m.number());
+    server_stop(db_type, d.code().as_deref(), number)
 }
 
 /// The query that returns this session's id as text: the backend pid on
@@ -917,15 +952,20 @@ impl Database {
                 }
                 // Postgres safe mode also sets `statement_timeout`; if the
                 // server stops the query first (SQLSTATE 57014), report it as
-                // the same timeout so it is not sent to the AI auto-fix.
+                // the same timeout so it is not sent to the AI auto-fix. A
+                // MySQL server that stops a query did so for its own reasons:
+                // said as that, and never as a timeout.
                 result.map_err(|e| {
-                    let server_timeout = e
+                    let stop = e
                         .downcast_ref::<sqlx::Error>()
-                        .is_some_and(is_statement_timeout);
-                    if server_timeout {
-                        QueryError::Timeout { after: timeout }.into()
-                    } else {
-                        e
+                        .and_then(|s| server_stop_of(&self.db_type, s));
+                    match stop {
+                        Some(ServerStop::Timeout) => QueryError::Timeout { after: timeout }.into(),
+                        Some(ServerStop::Killed) => QueryError::ServerStopped(SERVER_KILLED).into(),
+                        Some(ServerStop::TimeLimit) => {
+                            QueryError::ServerStopped(SERVER_TIME_LIMIT).into()
+                        }
+                        None => e,
                     }
                 })?
             }
@@ -1049,9 +1089,11 @@ impl Database {
                 // compatible server without the function): the query still
                 // runs, without a cancel. The failed statement aborted a
                 // PostgreSQL transaction, so open it again.
-                // The id read ran into the statement timeout: that is this
-                // query's timeout, not a server without session ids.
-                Err(e) if is_statement_timeout(&e) => {
+                // PostgreSQL: the id read ran into the statement timeout.
+                // That is this query's timeout, not a server without
+                // session ids. (A MySQL kill or time limit here is an
+                // ordinary database error: the branch below.)
+                Err(e) if server_stop_of(&self.db_type, &e) == Some(ServerStop::Timeout) => {
                     return (Err(QueryError::Timeout { after: timeout }.into()), false);
                 }
                 Err(e) if e.as_database_error().is_some() => {
@@ -1880,29 +1922,51 @@ pub(crate) mod tests {
 
     // ---- the server-side cancel, without a server ----
     #[test]
-    fn statement_timeouts_are_told_from_other_database_errors() {
-        assert!(timeout_code(
-            Some("57014"),
-            "canceling statement due to statement timeout"
-        ));
-        assert!(timeout_code(
-            Some("70100"),
-            "Query execution was interrupted"
-        ));
-        assert!(timeout_code(None, "3024 (HY000): Query execution was interrupted, maximum statement execution time exceeded"));
-        assert!(timeout_code(
-            None,
-            "1317 (70100): Query execution was interrupted"
-        ));
-        // A missing function is not a timeout.
-        assert!(!timeout_code(
-            Some("42883"),
-            "function pg_backend_pid() does not exist"
-        ));
-        assert!(!timeout_code(
-            Some("42000"),
-            "1305 (42000): FUNCTION CONNECTION_ID does not exist"
-        ));
+    fn only_postgres_57014_is_the_querys_own_timeout() {
+        use ServerStop::*;
+        assert_eq!(
+            server_stop("postgresql", Some("57014"), None),
+            Some(Timeout)
+        );
+        // A missing function, or any other error, is no stop at all.
+        assert_eq!(server_stop("postgresql", Some("42883"), None), None);
+        assert_eq!(server_stop("postgresql", None, None), None);
+
+        // MySQL / MariaDB: never a timeout of ours.
+        // 1317 ER_QUERY_INTERRUPTED (a DBA's KILL QUERY).
+        assert_eq!(
+            server_stop("mysql", Some("70100"), Some(1317)),
+            Some(Killed)
+        );
+        // The number is unknown: SQLSTATE 70100 alone is still a kill.
+        assert_eq!(server_stop("mysql", Some("70100"), None), Some(Killed));
+        // 3024 ER_QUERY_TIMEOUT (max_execution_time), SQLSTATE HY000.
+        assert_eq!(
+            server_stop("mysql", Some("HY000"), Some(3024)),
+            Some(TimeLimit)
+        );
+        // MariaDB 1969 ER_STATEMENT_TIMEOUT shares SQLSTATE 70100.
+        assert_eq!(
+            server_stop("mysql", Some("70100"), Some(1969)),
+            Some(TimeLimit)
+        );
+        // HY000 is the general state: without the number it says nothing.
+        assert_eq!(server_stop("mysql", Some("HY000"), None), None);
+        assert_eq!(server_stop("mysql", Some("42000"), Some(1305)), None);
+        // 57014 means nothing on MySQL, 70100 nothing on PostgreSQL.
+        assert_eq!(server_stop("mysql", Some("57014"), None), None);
+        assert_eq!(server_stop("postgresql", Some("70100"), None), None);
+        assert_eq!(server_stop("sqlite", Some("57014"), None), None);
+    }
+
+    #[test]
+    fn a_query_the_server_stopped_is_not_a_timeout() {
+        for text in [SERVER_KILLED, SERVER_TIME_LIMIT] {
+            let e: anyhow::Error = QueryError::ServerStopped(text).into();
+            assert!(!QueryError::is_timeout(&e));
+            assert_eq!(e.to_string(), text);
+            assert!(!e.to_string().contains("timed out"));
+        }
     }
 
     pub(crate) async fn fake_canceller(db_type: &str) -> Canceller {
