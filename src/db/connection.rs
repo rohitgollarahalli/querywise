@@ -238,6 +238,17 @@ enum ServerStop {
     TimeLimit,
 }
 
+impl ServerStop {
+    /// The error the run reports for this stop.
+    fn into_error(self, timeout: Duration) -> anyhow::Error {
+        match self {
+            ServerStop::Timeout => QueryError::Timeout { after: timeout }.into(),
+            ServerStop::Killed => QueryError::ServerStopped(SERVER_KILLED).into(),
+            ServerStop::TimeLimit => QueryError::ServerStopped(SERVER_TIME_LIMIT).into(),
+        }
+    }
+}
+
 /// Reads a server's "statement stopped" error. `sqlstate` and
 /// `mysql_number` are the structured codes of the driver error, never its
 /// text.
@@ -960,11 +971,7 @@ impl Database {
                         .downcast_ref::<sqlx::Error>()
                         .and_then(|s| server_stop_of(&self.db_type, s));
                     match stop {
-                        Some(ServerStop::Timeout) => QueryError::Timeout { after: timeout }.into(),
-                        Some(ServerStop::Killed) => QueryError::ServerStopped(SERVER_KILLED).into(),
-                        Some(ServerStop::TimeLimit) => {
-                            QueryError::ServerStopped(SERVER_TIME_LIMIT).into()
-                        }
+                        Some(stop) => stop.into_error(timeout),
                         None => e,
                     }
                 })?
@@ -1089,12 +1096,13 @@ impl Database {
                 // compatible server without the function): the query still
                 // runs, without a cancel. The failed statement aborted a
                 // PostgreSQL transaction, so open it again.
-                // PostgreSQL: the id read ran into the statement timeout.
-                // That is this query's timeout, not a server without
-                // session ids. (A MySQL kill or time limit here is an
-                // ordinary database error: the branch below.)
-                Err(e) if server_stop_of(&self.db_type, &e) == Some(ServerStop::Timeout) => {
-                    return (Err(QueryError::Timeout { after: timeout }.into()), false);
+                // The server stopped the id read itself: PostgreSQL's
+                // statement timeout (this query's timeout), or a MySQL kill
+                // or time limit. Reported as that, like the query itself
+                // would be, never as a server without session ids.
+                Err(e) if server_stop_of(&self.db_type, &e).is_some() => {
+                    let stop = server_stop_of(&self.db_type, &e).expect("checked by the guard");
+                    return (Err(stop.into_error(timeout)), false);
                 }
                 Err(e) if e.as_database_error().is_some() => {
                     canceller.note_once(&format!("no session id: {e}"));
@@ -1921,6 +1929,25 @@ pub(crate) mod tests {
     }
 
     // ---- the server-side cancel, without a server ----
+    #[test]
+    fn each_server_stop_reports_its_own_error() {
+        let t = Duration::from_secs(7);
+        let q = |stop: ServerStop| {
+            stop.into_error(t)
+                .downcast::<QueryError>()
+                .expect("a QueryError")
+        };
+        assert!(matches!(q(ServerStop::Timeout), QueryError::Timeout { after } if after == t));
+        assert!(matches!(
+            q(ServerStop::Killed),
+            QueryError::ServerStopped(m) if m == SERVER_KILLED
+        ));
+        assert!(matches!(
+            q(ServerStop::TimeLimit),
+            QueryError::ServerStopped(m) if m == SERVER_TIME_LIMIT
+        ));
+    }
+
     #[test]
     fn only_postgres_57014_is_the_querys_own_timeout() {
         use ServerStop::*;
