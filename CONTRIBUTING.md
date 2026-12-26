@@ -25,7 +25,7 @@ The short path. Everything below this section is detail you can read when you ne
 2. **Say you're on it.** Comment on the issue. The maintainer will assign it to you so two people don't do the same work. Please take one issue at a time (see [Etiquette](#etiquette)). If you get stuck or run out of time, say so in the issue. That's fine.
 3. **Get a working setup.** Either:
    - click **Code → Codespaces → Create codespace** on GitHub. You get Rust, clippy, rustfmt and Docker in the browser, with nothing to install; or
-   - install Rust 1.88 or later with [rustup](https://rustup.rs/), then `git clone` your fork and `cargo build`.
+   - install Rust 1.94 or later with [rustup](https://rustup.rs/), then `git clone` your fork and `cargo build`.
 
    SQLite needs no setup. If your change touches PostgreSQL or MySQL, `docker compose up -d --wait` starts both (see [Run the test suite](#run-the-test-suite)).
 4. **Run the checks** before you push:
@@ -64,7 +64,7 @@ The best place to start is the [Issues](https://github.com/rohitgollarahalli/que
 
 ### Prerequisites
 
-- **Rust 1.88 or later** (the minimum supported version, checked in CI). Install via [rustup](https://rustup.rs/): `rustup update stable`
+- **Rust 1.94 or later** (the minimum supported version, checked in CI). Install via [rustup](https://rustup.rs/): `rustup update stable`
 - **A database for testing.** SQLite works out of the box with no setup. PostgreSQL and MySQL are optional.
 - **An AI provider (optional).** Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or run [Ollama](https://ollama.ai) locally. QueryWise works without an AI provider; you just cannot use natural language queries.
 

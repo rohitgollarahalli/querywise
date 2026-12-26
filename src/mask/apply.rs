@@ -3,7 +3,7 @@
 use super::plan::{Plan, PlanMode, Seg};
 use super::rules::{MaskConfig, MaskMode};
 use crate::db::QueryResult;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::path::Path;
 
@@ -38,7 +38,7 @@ impl MaskKey {
             std::fs::create_dir_all(dir)?;
         }
         let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes)
+        getrandom::fill(&mut bytes)
             .map_err(|e| std::io::Error::other(format!("no random bytes: {e}")))?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         use std::io::Write;

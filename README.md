@@ -3,7 +3,7 @@
 **Ask your database a question in plain English. QueryWise writes the SQL, runs it read-only, and shows you both.**
 
 [![CI](https://github.com/rohitgollarahalli/querywise/actions/workflows/ci.yml/badge.svg)](https://github.com/rohitgollarahalli/querywise/actions/workflows/ci.yml)
-[![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-dea584.svg)](Cargo.toml)
+[![MSRV 1.94](https://img.shields.io/badge/MSRV-1.94-dea584.svg)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Ratatui](https://img.shields.io/badge/Built_With_Ratatui-000?logo=ratatui&logoColor=fff)](https://ratatui.rs)
 
@@ -71,7 +71,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Install
 
-You need Rust 1.88 or newer ([rustup](https://rustup.rs)).
+You need Rust 1.94 or newer ([rustup](https://rustup.rs)).
 
 ```bash
 cargo install --locked --git https://github.com/rohitgollarahalli/querywise
