@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The TUI no longer freezes while an AI request or a query runs (#80). Both run in the background: the status bar shows a spinner with the time so far, and `Esc` cancels. A second `Enter` (and `Ctrl+S`, `Ctrl+U`, `Ctrl+L`) is refused with a status message until the running one ends; what you typed stays in the box. Quitting with a query in flight cancels it first.
+- A cancelled or timed-out query is now stopped on the server too, in the TUI, `-e` and `querywise mcp`: PostgreSQL gets `pg_cancel_backend` and MySQL gets `KILL QUERY` from a second connection (SQLite was already interrupted in-process). Best effort: if the cancel cannot be sent the query may still finish. This adds one short round trip per query on PostgreSQL and MySQL, to read the session id.
+- A query cancelled in the TUI is audited like one cancelled over MCP: its `started` line gets a closing `cancelled` line with the same `id`.
+
 ## [0.1.0] - 2026-12-24
 
 First public release. QueryWise is an AI-powered terminal database client: ask a

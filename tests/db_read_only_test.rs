@@ -659,3 +659,95 @@ async fn catalog_flags_generated_columns_on_postgres() {
 async fn catalog_flags_generated_and_invisible_columns_on_mysql() {
     with_table("QW_TEST_MYSQL_URL", "gen", generated_column_checks).await;
 }
+
+/// How many other sessions are still running a statement that contains
+/// `marker`. The marker is put together in SQL, so this statement's own text
+/// does not contain it.
+async fn still_running(db: &Database, marker: &str, is_postgres: bool) -> String {
+    let (head, tail) = marker.split_at(marker.len() / 2);
+    let sql = if is_postgres {
+        format!(
+            "SELECT CAST(count(*) AS TEXT) FROM pg_stat_activity \
+             WHERE state = 'active' AND pid <> pg_backend_pid() \
+             AND query LIKE '%' || '{head}' || '{tail}' || '%'"
+        )
+    } else {
+        format!(
+            "SELECT CAST(count(*) AS CHAR) FROM information_schema.processlist \
+             WHERE id <> CONNECTION_ID() AND info LIKE CONCAT('%', '{head}', '{tail}', '%')"
+        )
+    };
+    db.execute_query(&sql).await.unwrap().rows[0][0].clone()
+}
+
+/// `still_running`, asked again for up to 5 s until it says "0".
+async fn count_after_wait(db: &Database, marker: &str, is_postgres: bool) -> String {
+    for _ in 0..50 {
+        if still_running(db, marker, is_postgres).await == "0" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    still_running(db, marker, is_postgres).await
+}
+
+/// A dropped call (Esc in the TUI, a cancel from an MCP client) and a
+/// timed-out call must stop the statement on the server, not only stop
+/// waiting for it.
+async fn check_server_side_cancel(db: Database, table: String, is_postgres: bool) {
+    use std::time::Duration;
+    // `table` is unique to this test and this process: it marks our sleeps.
+    let slow = |tag: &str| {
+        if is_postgres {
+            format!("SELECT pg_sleep(60) /* {table}_{tag} */")
+        } else {
+            format!("SELECT SLEEP(60) /* {table}_{tag} */")
+        }
+    };
+
+    // 1. Dropped by the caller.
+    let marker = format!("{table}_drop");
+    let sql = slow("drop");
+    {
+        let call = db.execute_query(&sql);
+        tokio::pin!(call);
+        // Long enough for the statement to be running on the server.
+        assert!(tokio::time::timeout(Duration::from_secs(2), &mut call)
+            .await
+            .is_err());
+        assert_eq!(still_running(&db, &marker, is_postgres).await, "1");
+    }
+    db.wait_drained().await;
+    assert_eq!(
+        count_after_wait(&db, &marker, is_postgres).await,
+        "0",
+        "a dropped query is still running on the server"
+    );
+
+    // 2. Timed out (writes allowed, so Postgres has no statement_timeout to
+    // do the work).
+    let marker = format!("{table}_timeout");
+    db.set_limits(10, Duration::from_secs(2));
+    let err = db.execute_query(&slow("timeout")).await.unwrap_err();
+    assert!(querywise::db::QueryError::is_timeout(&err), "{err}");
+    db.wait_drained().await;
+    db.set_limits(10, Duration::from_secs(30));
+    assert_eq!(
+        count_after_wait(&db, &marker, is_postgres).await,
+        "0",
+        "a timed-out query is still running on the server"
+    );
+
+    // The database still works, and so does the next query.
+    assert_eq!(count(&db, &table).await, "2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_cancel_stops_the_query_on_the_server() {
+    with_table("QW_TEST_POSTGRES_URL", "cancel", check_server_side_cancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_cancel_stops_the_query_on_the_server() {
+    with_table("QW_TEST_MYSQL_URL", "cancel", check_server_side_cancel).await;
+}

@@ -10,13 +10,18 @@ use ratatui::prelude::*;
 use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+mod job;
+use job::{Job, Running, Update};
 
 use crate::ai::{AiAgent, AiProvider};
 use crate::audit::AuditLog;
 use crate::config::AppConfig;
 use crate::db::bookmarks::BookmarkManager;
-use crate::db::explain::{explain_sql, parse_explain_output, validate_plan_input};
-use crate::db::{Database, HistoryEntry, QueryHistory, SchemaInfo};
+use crate::db::explain::validate_plan_input;
+use crate::db::{Database, QueryHistory, SchemaInfo};
 use crate::gate::Gate;
 use crate::policy::{self, DbKind};
 use crate::query_input::QueryInput;
@@ -39,9 +44,10 @@ pub struct ChatMessage {
 }
 
 pub struct App {
-    pub db: Gate,
-    pub schema: SchemaInfo,
-    pub ai_agent: Option<AiAgent>,
+    /// Shared with the job that is running (see `job`).
+    pub db: Arc<Gate>,
+    pub schema: Arc<SchemaInfo>,
+    pub ai_agent: Option<Arc<tokio::sync::Mutex<AiAgent>>>,
     pub active_panel: Panel,
     pub query_input: QueryInput,
     pub generated_sql: String,
@@ -61,7 +67,15 @@ pub struct App {
     pub query_history: QueryHistory,
     pub saved_input: String,
     pub bookmarks: BookmarkManager,
+    /// The AI call or query in flight, if any. One at a time.
+    running: Option<Running>,
+    /// Shown in the status bar while a job runs, after a key was refused.
+    busy_notice: Option<String>,
 }
+
+/// Status-bar spinner frames, one every 100 ms.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const BUSY: &str = "Still running: wait for it or press Esc to cancel";
 
 impl App {
     pub async fn new(conn_url: String, ai_provider: String) -> Result<Self> {
@@ -80,7 +94,7 @@ impl App {
         );
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
-            .map(AiAgent::new);
+            .map(|p| Arc::new(tokio::sync::Mutex::new(AiAgent::new(p))));
 
         let query_history = QueryHistory::load();
         let history_count = query_history.len();
@@ -171,8 +185,8 @@ impl App {
         }
 
         Ok(Self {
-            db,
-            schema,
+            db: Arc::new(db),
+            schema: Arc::new(schema),
             ai_agent,
             active_panel: Panel::AiChat,
             query_input: QueryInput::default(),
@@ -204,6 +218,8 @@ impl App {
             query_history,
             saved_input: String::new(),
             bookmarks,
+            running: None,
+            busy_notice: None,
         })
     }
 
@@ -255,7 +271,10 @@ impl App {
     pub async fn run(&mut self) -> Result<()> {
         // Only the interactive screen may show masked values, and only on
         // request (Ctrl+U). `-e` never calls this.
-        self.db.allow_unmask();
+        // No job has been started yet, so the gate is not shared.
+        if let Some(gate) = Arc::get_mut(&mut self.db) {
+            gate.allow_unmask();
+        }
         // Restore before the default hook prints, so the panic message is
         // readable.
         let hook = std::panic::take_hook();
@@ -265,16 +284,140 @@ impl App {
         }));
 
         enable_raw_mode()?;
-        run_then(self.event_loop(), restore_terminal).await
+        let result = run_then(self.event_loop(), restore_terminal).await;
+        // Quitting with a query in flight: stop it, and give the audit line
+        // and the server-side cancel time to go out before the process ends.
+        self.cancel_job().await;
+        self.db.wait_drained().await;
+        result
+    }
+
+    /// True while an AI call or a query is in flight.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// The status-bar text: `status`, and while a job runs a spinner, the
+    /// time so far and how to cancel.
+    pub fn status_line(&self) -> String {
+        let Some(running) = &self.running else {
+            return self.status.clone();
+        };
+        let elapsed = running.since.elapsed();
+        let frame = SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()];
+        let what = self.busy_notice.as_deref().unwrap_or(&self.status);
+        format!(
+            "{frame} {what} ({:.1} s, Esc to cancel)",
+            elapsed.as_secs_f64()
+        )
+    }
+
+    fn start_job(&mut self, job: Job) {
+        self.busy_notice = None;
+        self.running = Some(job::start(
+            self.db.clone(),
+            self.ai_agent.clone(),
+            self.schema.clone(),
+            job,
+        ));
+    }
+
+    fn apply(&mut self, update: Update) {
+        match update {
+            Update::Chat { role, content } => self.chat_messages.push(ChatMessage {
+                role: role.to_string(),
+                content,
+            }),
+            Update::Status(status) => self.status = status,
+            Update::Sql(sql) => self.generated_sql = sql,
+            Update::Rows { result, info } => {
+                self.result_truncated_cells = result.truncated_cells;
+                self.result_bytes_truncated = result.bytes_truncated;
+                self.result_columns = result.columns;
+                self.result_rows = result.rows;
+                self.result_info = info;
+                self.result_scroll = 0;
+            }
+            Update::History(entry) => {
+                self.query_history.push(entry).ok();
+            }
+        }
+    }
+
+    /// Applies what the running job has reported so far, and goes back to
+    /// idle once it has ended. Never waits for the job.
+    async fn poll_job(&mut self) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        // Asked before draining, so nothing sent just before the end is lost.
+        let finished = running.task.is_finished();
+        let mut updates = Vec::new();
+        while let Ok(update) = running.updates.try_recv() {
+            updates.push(update);
+        }
+        for update in updates {
+            self.apply(update);
+        }
+        if finished {
+            self.end_job().await;
+        }
+    }
+
+    /// Stops the running job, if any: `Esc`. Returns once the job's futures
+    /// are dropped, so the "cancelled" audit line is written and the
+    /// statement has been interrupted (SQLite) or its cancel is on the way
+    /// (PostgreSQL, MySQL).
+    async fn cancel_job(&mut self) {
+        if let Some(running) = &mut self.running {
+            running.stop();
+            self.end_job().await;
+        }
+    }
+
+    /// Collects the job (ended or stopped) and returns to idle.
+    async fn end_job(&mut self) {
+        let Some(mut running) = self.running.take() else {
+            return;
+        };
+        let outcome = (&mut running.task).await;
+        while let Ok(update) = running.updates.try_recv() {
+            self.apply(update);
+        }
+        self.busy_notice = None;
+        match outcome {
+            Ok(true) => {}
+            Ok(false) => {
+                self.info(format!(
+                    "Cancelled after {:.1} s.",
+                    running.since.elapsed().as_secs_f64()
+                ));
+                self.status = "Cancelled".to_string();
+            }
+            Err(_) => {
+                self.error("Internal error: the query task stopped unexpectedly.".to_string());
+                self.status = "Query failed".to_string();
+            }
+        }
+    }
+
+    /// Says that `key` has to wait for the running job. True if one is
+    /// running.
+    fn refuse_while_running(&mut self) -> bool {
+        if self.is_running() {
+            self.busy_notice = Some(BUSY.to_string());
+        }
+        self.is_running()
     }
 
     async fn event_loop(&mut self) -> Result<()> {
         execute!(io::stdout(), EnterAlternateScreen)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         loop {
+            self.poll_job().await;
             terminal.draw(|f| ui::render(f, self))?;
 
-            if event::poll(std::time::Duration::from_millis(100))? {
+            if event::poll(Duration::from_millis(100))? {
                 if let Event::Key(key) = event::read()? {
                     if self.handle_key(key.code, key.modifiers).await? {
                         return Ok(());
@@ -288,6 +431,14 @@ impl App {
         match (code, modifiers) {
             (KeyCode::Char('q'), KeyModifiers::CONTROL) => return Ok(true),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
+            (KeyCode::Esc, _) if self.is_running() => {
+                self.cancel_job().await;
+                return Ok(false);
+            }
+            // Both change what the running query may do or show.
+            (KeyCode::Char('s' | 'u'), KeyModifiers::CONTROL) if self.refuse_while_running() => {
+                return Ok(false);
+            }
             (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
                 self.show_bookmarks();
             }
@@ -344,9 +495,12 @@ impl App {
         match &self.active_panel {
             Panel::AiChat | Panel::QueryInput => match (code, modifiers) {
                 (KeyCode::Enter, KeyModifiers::NONE) => {
-                    self.query_history.reset_navigation();
-                    self.saved_input.clear();
-                    self.submit_query().await?;
+                    // One at a time. What was typed stays in the box.
+                    if !self.refuse_while_running() {
+                        self.query_history.reset_navigation();
+                        self.saved_input.clear();
+                        self.submit();
+                    }
                 }
                 (KeyCode::Up, _) => {
                     if !self.query_history.is_navigating() {
@@ -377,10 +531,14 @@ impl App {
                 (KeyCode::Left, _) => self.query_input.left(),
                 (KeyCode::Right, _) => self.query_input.right(),
                 (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
+                    // The running job may hold the AI context.
+                    if self.refuse_while_running() {
+                        return Ok(false);
+                    }
                     self.chat_messages.clear();
                     self.query_history.reset_navigation();
                     self.saved_input.clear();
-                    if let Some(agent) = &mut self.ai_agent {
+                    if let Some(Ok(mut agent)) = self.ai_agent.as_ref().map(|a| a.try_lock()) {
                         agent.clear_conversation();
                     }
                 }
@@ -415,228 +573,67 @@ impl App {
         Ok(false)
     }
 
-    async fn submit_query(&mut self) -> Result<()> {
+    /// Enter: runs a command at once, or starts the AI call or query as a
+    /// background job (see `job`). The caller makes sure no job is running.
+    fn submit(&mut self) {
         let input = self.query_input.text().trim().to_string();
         if input.is_empty() {
-            return Ok(());
+            return;
         }
 
         self.query_input.clear();
 
         // Handle :explain command
         if let Some(target) = command_arg(&input, ":explain") {
-            return self.handle_explain(target).await;
+            return self.handle_explain(target);
         }
 
         // Handle :plan, :bookmark, :bookmarks, :unbookmark and :run commands
         if let Some(rest) = command_arg(&input, ":plan") {
-            return self.handle_plan(rest).await;
+            return self.handle_plan(rest);
         }
-        if let Some(rest) = command_arg(&input, ":bookmarks") {
-            let _ = rest;
-            self.show_bookmarks();
-            return Ok(());
+        if command_arg(&input, ":bookmarks").is_some() {
+            return self.show_bookmarks();
         }
         if let Some(rest) = command_arg(&input, ":bookmark") {
-            self.handle_bookmark(rest);
-            return Ok(());
+            return self.handle_bookmark(rest);
         }
         if let Some(rest) = command_arg(&input, ":unbookmark") {
-            self.handle_unbookmark(rest);
-            return Ok(());
+            return self.handle_unbookmark(rest);
         }
         if let Some(rest) = command_arg(&input, ":run") {
-            self.handle_run_bookmark(rest);
-            return Ok(());
+            return self.handle_run_bookmark(rest);
         }
 
         self.chat_messages.push(ChatMessage {
             role: "user".to_string(),
             content: input.clone(),
         });
+        self.status = "Working...".to_string();
+        self.start_job(Job::Query { input });
+    }
 
-        // The natural-language request, when the SQL comes from the AI.
-        let request = if self.looks_like_sql(&input) {
-            None
-        } else {
-            Some(input.clone())
-        };
-        let sql = if self.looks_like_sql(&input) {
-            input.clone()
-        } else if let Some(agent) = &mut self.ai_agent {
-            self.status = "Generating SQL...".to_string();
-            match agent.generate_sql(&input, &self.schema).await {
-                Ok(sql) => {
-                    self.chat_messages.push(ChatMessage {
-                        role: "sql".to_string(),
-                        content: sql.clone(),
-                    });
-                    sql
-                }
-                Err(e) => {
-                    self.chat_messages.push(ChatMessage {
-                        role: "error".to_string(),
-                        content: format!("AI error: {}", e),
-                    });
-                    return Ok(());
-                }
-            }
-        } else {
-            self.chat_messages.push(ChatMessage {
-                role: "error".to_string(),
-                content: "No AI provider configured. Enter raw SQL or set ANTHROPIC_API_KEY."
-                    .to_string(),
-            });
-            return Ok(());
-        };
-
-        // Safe mode enforcement: block destructive queries
-        if let Some(reason) = self.blocked_by_safe_mode(&sql, request.as_deref()) {
-            self.generated_sql = sql.clone();
-            self.chat_messages.push(ChatMessage {
-                role: "error".to_string(),
-                content: format!("{} Safe mode is ON; toggle with Ctrl+S to allow.", reason),
-            });
-            self.status = "Query blocked (safe mode)".to_string();
-            return Ok(());
-        }
-
-        self.generated_sql = sql.clone();
-        self.status = "Executing...".to_string();
-
-        match self
-            .db
-            .query_for_request(&sql, "tui", request.as_deref())
-            .await
-        {
-            Ok(result) => {
-                let info = format!("{} in {} ms", result.rows_label(), result.execution_time_ms);
-                self.chat_messages.push(ChatMessage {
-                    role: "result".to_string(),
-                    content: info.clone(),
-                });
-                self.result_truncated_cells = result.truncated_cells;
-                self.result_bytes_truncated = result.bytes_truncated;
-                self.result_columns = result.columns;
-                self.result_rows = result.rows;
-                self.result_info = info;
-                self.result_scroll = 0;
-                self.status = format!("Query completed | {}", self.result_info);
-
-                self.query_history
-                    .push(HistoryEntry {
-                        input: input.clone(),
-                        sql: sql.clone(),
-                        success: true,
-                        row_count: result.row_count,
-                        execution_time_ms: result.execution_time_ms,
-                        timestamp: Local::now(),
-                        db_type: self.schema.db_type.clone(),
-                    })
-                    .ok();
-            }
-            Err(e) => {
-                let err = e.to_string();
-                if !should_auto_fix(&e) {
-                    self.chat_messages.push(ChatMessage {
-                        role: "error".to_string(),
-                        content: format!("Error: {}", err),
-                    });
-                    self.status = "Query failed".to_string();
-                    return Ok(());
-                }
-                if let Some(agent) = &mut self.ai_agent {
-                    self.status = "Query failed. Auto-fixing...".to_string();
-                    self.chat_messages.push(ChatMessage {
-                        role: "info".to_string(),
-                        content: format!("Query failed: {}. Attempting fix...", err),
-                    });
-
-                    match agent.fix_query(&sql, &err, &self.schema).await {
-                        Ok(fixed) => {
-                            self.chat_messages.push(ChatMessage {
-                                role: "sql".to_string(),
-                                content: format!("Fixed: {}", fixed),
-                            });
-                            self.generated_sql = fixed.clone();
-
-                            // Also enforce safe mode on the fixed query
-                            if let Some(reason) =
-                                self.blocked_by_safe_mode(&fixed, request.as_deref())
-                            {
-                                self.chat_messages.push(ChatMessage {
-                                    role: "error".to_string(),
-                                    content: format!(
-                                        "{} (auto-fixed query). Toggle safe mode with Ctrl+S.",
-                                        reason
-                                    ),
-                                });
-                                self.status = "Fix blocked (safe mode)".to_string();
-                                return Ok(());
-                            }
-
-                            match self
-                                .db
-                                .query_for_request(&fixed, "tui", request.as_deref())
-                                .await
-                            {
-                                Ok(result) => {
-                                    let info = format!(
-                                        "{} in {} ms (auto-fixed)",
-                                        result.rows_label(),
-                                        result.execution_time_ms
-                                    );
-                                    self.chat_messages.push(ChatMessage {
-                                        role: "result".to_string(),
-                                        content: info.clone(),
-                                    });
-                                    self.result_truncated_cells = result.truncated_cells;
-                                    self.result_bytes_truncated = result.bytes_truncated;
-                                    self.result_columns = result.columns;
-                                    self.result_rows = result.rows;
-                                    self.result_info = info;
-                                    self.result_scroll = 0;
-                                    self.status = "Auto-fixed and executed".to_string();
-
-                                    self.query_history
-                                        .push(HistoryEntry {
-                                            input: input.clone(),
-                                            sql: fixed.clone(),
-                                            success: true,
-                                            row_count: result.row_count,
-                                            execution_time_ms: result.execution_time_ms,
-                                            timestamp: Local::now(),
-                                            db_type: self.schema.db_type.clone(),
-                                        })
-                                        .ok();
-                                }
-                                Err(e2) => {
-                                    self.chat_messages.push(ChatMessage {
-                                        role: "error".to_string(),
-                                        content: format!("Fix also failed: {}", e2),
-                                    });
-                                    self.status = "Query failed".to_string();
-                                }
-                            }
-                        }
-                        Err(e2) => {
-                            self.chat_messages.push(ChatMessage {
-                                role: "error".to_string(),
-                                content: format!("Could not auto-fix: {}", e2),
-                            });
-                            self.status = "Query failed".to_string();
-                        }
-                    }
-                } else {
-                    self.chat_messages.push(ChatMessage {
-                        role: "error".to_string(),
-                        content: format!("Error: {}", err),
-                    });
-                    self.status = "Query failed".to_string();
-                }
-            }
-        }
+    /// `submit`, then waits for the job it started.
+    #[cfg(test)]
+    async fn submit_query(&mut self) -> Result<()> {
+        self.submit();
+        self.finish_job().await;
         Ok(())
+    }
+
+    /// Waits for the running job to end, applying its updates.
+    #[cfg(test)]
+    async fn finish_job(&mut self) {
+        while self.is_running() {
+            self.poll_job().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The gate, for test setup. Only while no job holds it.
+    #[cfg(test)]
+    fn gate_mut(&mut self) -> &mut Gate {
+        Arc::get_mut(&mut self.db).expect("no job is running")
     }
 
     fn info(&mut self, content: String) {
@@ -655,7 +652,7 @@ impl App {
 
     /// `:plan [sql]` shows the database's execution plan. Plain EXPLAIN only,
     /// never EXPLAIN ANALYZE, because ANALYZE would run the statement.
-    async fn handle_plan(&mut self, target: &str) -> Result<()> {
+    fn handle_plan(&mut self, target: &str) {
         let sql = if target.is_empty() {
             self.generated_sql.clone()
         } else {
@@ -663,14 +660,14 @@ impl App {
         };
         if sql.is_empty() {
             self.error("Nothing to plan. Provide SQL or run a query first.".to_string());
-            return Ok(());
+            return;
         }
         // Applies to the saved query too, since `:plan` alone plans `generated_sql`.
         let sql = match validate_plan_input(&sql) {
             Ok(sql) => sql,
             Err(msg) => {
                 self.error(msg);
-                return Ok(());
+                return;
             }
         };
         if let Some(reason) = self.blocked_by_safe_mode(&sql, None) {
@@ -678,27 +675,14 @@ impl App {
                 "{} Safe mode is ON; toggle with Ctrl+S to allow.",
                 reason
             ));
-            return Ok(());
+            return;
         }
         self.chat_messages.push(ChatMessage {
             role: "user".to_string(),
             content: format!(":plan {}", sql),
         });
 
-        let explain = explain_sql(&sql, self.db.db_type(), false);
-        match self.db.query(&explain, "tui").await {
-            Ok(result) => {
-                let plan =
-                    parse_explain_output(result.rows, result.columns, &sql, self.db.db_type());
-                self.info(plan.formatted_lines().join("\n"));
-                self.status = "Plan ready".to_string();
-            }
-            Err(e) => {
-                self.error(format!("Plan error: {}", e));
-                self.status = "Plan failed".to_string();
-            }
-        }
-        Ok(())
+        self.start_job(Job::Plan { sql });
     }
 
     fn show_bookmarks(&mut self) {
@@ -749,88 +733,23 @@ impl App {
         }
     }
 
-    async fn handle_explain(&mut self, target: &str) -> Result<()> {
-        if target.is_empty() {
-            // Explain the last generated SQL
+    /// `:explain [sql or question]` asks the AI to explain a query in plain
+    /// English; alone, it explains the last one.
+    fn handle_explain(&mut self, target: &str) {
+        let (target, is_sql) = if target.is_empty() {
             if self.generated_sql.is_empty() {
-                self.chat_messages.push(ChatMessage {
-                    role: "error".to_string(),
-                    content: "Nothing to explain. Provide SQL or run a query first.".to_string(),
-                });
-                return Ok(());
+                self.error("Nothing to explain. Provide SQL or run a query first.".to_string());
+                return;
             }
-            self.chat_messages.push(ChatMessage {
-                role: "user".to_string(),
-                content: format!(":explain {}", self.generated_sql),
-            });
-            let sql_to_explain = self.generated_sql.clone();
-            return self.do_explain(&sql_to_explain).await;
-        }
-
+            (self.generated_sql.clone(), true)
+        } else {
+            (target.to_string(), false)
+        };
         self.chat_messages.push(ChatMessage {
             role: "user".to_string(),
             content: format!(":explain {}", target),
         });
-
-        // If target looks like SQL, explain it directly
-        if self.looks_like_sql(target) {
-            return self.do_explain(target).await;
-        }
-
-        // Otherwise, generate SQL first then explain it
-        if let Some(agent) = &mut self.ai_agent {
-            self.status = "Generating SQL...".to_string();
-            match agent.generate_sql(target, &self.schema).await {
-                Ok(sql) => {
-                    self.chat_messages.push(ChatMessage {
-                        role: "sql".to_string(),
-                        content: sql.clone(),
-                    });
-                    self.generated_sql = sql.clone();
-                    return self.do_explain(&sql).await;
-                }
-                Err(e) => {
-                    self.chat_messages.push(ChatMessage {
-                        role: "error".to_string(),
-                        content: format!("AI error: {}", e),
-                    });
-                }
-            }
-        } else {
-            self.chat_messages.push(ChatMessage {
-                role: "error".to_string(),
-                content: "No AI provider configured for explain.".to_string(),
-            });
-        }
-        Ok(())
-    }
-
-    async fn do_explain(&mut self, sql: &str) -> Result<()> {
-        if let Some(agent) = &self.ai_agent {
-            self.status = "Explaining query...".to_string();
-            match agent.explain_query(sql).await {
-                Ok(explanation) => {
-                    self.chat_messages.push(ChatMessage {
-                        role: "info".to_string(),
-                        content: explanation,
-                    });
-                    self.status = "Explanation ready".to_string();
-                }
-                Err(e) => {
-                    self.chat_messages.push(ChatMessage {
-                        role: "error".to_string(),
-                        content: format!("Explain error: {}", e),
-                    });
-                    self.status = "Explain failed".to_string();
-                }
-            }
-        } else {
-            self.chat_messages.push(ChatMessage {
-                role: "error".to_string(),
-                content: "No AI provider configured for explain.".to_string(),
-            });
-        }
-        Ok(())
+        self.start_job(Job::Explain { target, is_sql });
     }
 
     /// While safe mode is on, returns why `sql` is refused (None if allowed
@@ -838,14 +757,7 @@ impl App {
     /// policy; checking here first keeps a refused query from being sent to
     /// the AI auto-fix loop as if it were a database error.
     fn blocked_by_safe_mode(&self, sql: &str, request: Option<&str>) -> Option<String> {
-        if !self.safe_mode() {
-            return None;
-        }
-        match self.db.refusal(sql, "tui", request) {
-            Ok(reason) => reason,
-            // Still a refusal; say that the record could not be written.
-            Err(e) => Some(format!("blocked; {}.", e)),
-        }
+        blocked_by_safe_mode(&self.db, sql, request)
     }
 
     /// Ctrl+U: shows real values to the person at the keyboard, or hides
@@ -922,10 +834,6 @@ impl App {
         });
     }
 
-    fn looks_like_sql(&self, input: &str) -> bool {
-        DbKind::from_db_type(self.db.db_type()).is_some_and(|kind| looks_like_sql(input, kind))
-    }
-
     fn cycle_panel(&mut self) {
         self.active_panel = match self.active_panel {
             Panel::Schema => Panel::AiChat,
@@ -934,6 +842,18 @@ impl App {
             Panel::Results => Panel::Schema,
             Panel::QueryInput => Panel::AiChat,
         };
+    }
+}
+
+/// See `App::blocked_by_safe_mode`; shared with the background job.
+fn blocked_by_safe_mode(db: &Gate, sql: &str, request: Option<&str>) -> Option<String> {
+    if !db.is_read_only() {
+        return None;
+    }
+    match db.refusal(sql, "tui", request) {
+        Ok(reason) => reason,
+        // Still a refusal; say that the record could not be written.
+        Err(e) => Some(format!("blocked; {}.", e)),
     }
 }
 
@@ -1048,6 +968,7 @@ fn export_status(rows: usize, filename: &str, cut_cells: usize, bytes_cut: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::HistoryEntry;
 
     #[test]
     fn export_status_warns_about_cut_data() {
@@ -1266,7 +1187,7 @@ mod tests {
         let mut app = test_app().await;
         let log = temp_log("tui");
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
-        app.db.set_audit(Some(AuditLog::new(log.clone())));
+        app.gate_mut().set_audit(Some(AuditLog::new(log.clone())));
         for q in ["SELECT 1", "DELETE FROM t", ":plan SELECT * FROM t"] {
             app.query_input.set_text(q);
             app.submit_query().await.unwrap();
@@ -1299,14 +1220,14 @@ mod tests {
         let blocker = dir.join("file");
         std::fs::write(&blocker, "x").unwrap();
         app.set_safe_mode(false);
-        app.db
+        app.gate_mut()
             .set_audit(Some(AuditLog::new(blocker.join("audit.jsonl"))));
         app.query_input.set_text("DROP TABLE t");
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
         assert!(last.content.contains("audit log"), "{}", last.content);
-        app.db.set_audit(None);
+        app.gate_mut().set_audit(None);
         assert!(table_exists(&app).await);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1319,7 +1240,7 @@ mod tests {
         let blocker = dir.join("file");
         std::fs::write(&blocker, "x").unwrap();
         let bad = blocker.join("audit.jsonl");
-        app.db.set_audit(Some(AuditLog::new(bad.clone())));
+        app.gate_mut().set_audit(Some(AuditLog::new(bad.clone())));
         app.query_input.set_text("DELETE FROM t");
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
@@ -1332,7 +1253,7 @@ mod tests {
             "{}",
             last.content
         );
-        app.db.set_audit(None);
+        app.gate_mut().set_audit(None);
         assert!(table_exists(&app).await);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1340,7 +1261,7 @@ mod tests {
     #[tokio::test]
     async fn tui_blocks_queries_when_the_config_is_locked() {
         let mut app = test_app().await;
-        app.db.lock("config.toml is broken".to_string());
+        app.gate_mut().lock("config.toml is broken".to_string());
         for q in ["SELECT 1", "DELETE FROM t"] {
             app.query_input.set_text(q);
             app.submit_query().await.unwrap();
@@ -1355,7 +1276,7 @@ mod tests {
         app.set_safe_mode(false);
         app.query_input.set_text("DROP TABLE t");
         app.submit_query().await.unwrap();
-        app.db.unlock();
+        app.gate_mut().unlock();
         assert!(table_exists(&app).await);
     }
 
@@ -1427,8 +1348,8 @@ mod tests {
         app.set_safe_mode(true);
         let cfg: AppConfig =
             toml::from_str("[[mask]]\ntable = \"t\"\ncolumns = [\"name\"]\n").unwrap();
-        app.db.set_masks(cfg.resolved_masks().unwrap());
-        app.db.allow_unmask();
+        app.gate_mut().set_masks(cfg.resolved_masks().unwrap());
+        app.gate_mut().allow_unmask();
         app.db.schema().await.unwrap();
         app
     }
@@ -1520,6 +1441,202 @@ mod tests {
         }
         assert_eq!(app.query_input.text(), "");
         let _ = std::fs::remove_file(&path);
+    }
+
+    const RUNAWAY: &str =
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c) SELECT count(*) FROM c";
+
+    async fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(code, KeyModifiers::NONE).await.unwrap();
+    }
+
+    /// Types `text` into the chat box and presses Enter, without waiting.
+    async fn enter(app: &mut App, text: &str) {
+        app.query_input.set_text(text.to_string());
+        press(app, KeyCode::Enter).await;
+    }
+
+    fn audit_lines(log: &std::path::Path) -> Vec<crate::audit::AuditRecord> {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("every audit line is whole JSON"))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_runs_in_the_background_and_its_result_arrives() {
+        let mut app = test_app().await;
+        assert!(!app.is_running());
+        enter(&mut app, "SELECT 41 + 1 AS answer").await;
+        // Enter returns at once; the job is in flight and the bar says so.
+        assert!(app.is_running());
+        assert!(
+            app.status_line().contains("Esc to cancel"),
+            "{}",
+            app.status_line()
+        );
+        assert!(app.result_rows.is_empty());
+        app.finish_job().await;
+        assert!(!app.is_running());
+        assert_eq!(app.result_columns, ["answer"]);
+        assert_eq!(app.result_rows, [["42"]]);
+        assert_eq!(app.generated_sql, "SELECT 41 + 1 AS answer");
+        assert!(app.status.starts_with("Query completed"), "{}", app.status);
+        assert_eq!(app.status_line(), app.status);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_returns_to_idle_with_the_message() {
+        let mut app = test_app().await;
+        enter(&mut app, "SELECT * FROM no_such_table").await;
+        assert!(app.is_running());
+        app.finish_job().await;
+        assert!(!app.is_running());
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert!(last.content.contains("no_such_table"), "{}", last.content);
+        assert_eq!(app.status, "Query failed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_submit_is_refused_while_one_runs() {
+        let mut app = test_app().await;
+        enter(&mut app, RUNAWAY).await;
+        assert!(app.is_running());
+        let chat = app.chat_messages.len();
+
+        enter(&mut app, "SELECT 2").await;
+        // Not started, not lost: the text stays in the box.
+        assert_eq!(app.query_input.text(), "SELECT 2");
+        assert_eq!(app.chat_messages.len(), chat);
+        assert!(app.status_line().contains(BUSY), "{}", app.status_line());
+
+        // Safe mode and masks cannot change under a running query either.
+        app.handle_key(KeyCode::Char('s'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+        assert!(app.safe_mode());
+        // Typing and moving around still work.
+        press(&mut app, KeyCode::Char('2')).await;
+        assert_eq!(app.query_input.text(), "SELECT 22");
+        press(&mut app, KeyCode::F(4)).await;
+        assert_eq!(app.active_panel, Panel::Results);
+
+        press(&mut app, KeyCode::Esc).await;
+        assert!(!app.is_running());
+        assert!(app.result_rows.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn esc_cancels_a_running_sqlite_query_and_the_audit_log_says_so() {
+        let dir = temp_log("cancel").parent().unwrap().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("audit.jsonl");
+        let url = format!("sqlite:{}?mode=rwc", dir.join("cancel.db").display());
+        let mut app = App::new(url, "none".to_string()).await.unwrap();
+        app.bookmarks = BookmarkManager::in_memory();
+        app.gate_mut().set_audit(Some(AuditLog::new(log.clone())));
+
+        enter(&mut app, RUNAWAY).await;
+        // Wait for the started line, then let the statement get going.
+        for _ in 0..500 {
+            if std::fs::read_to_string(&log).is_ok_and(|t| t.ends_with('\n')) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        app.poll_job().await;
+        assert!(app.is_running());
+        assert_eq!(audit_lines(&log).len(), 1, "only the started line so far");
+
+        let pressed = std::time::Instant::now();
+        press(&mut app, KeyCode::Esc).await;
+        assert!(pressed.elapsed() < Duration::from_secs(2));
+        // Idle again, and it says what happened.
+        assert!(!app.is_running());
+        assert_eq!(app.status, "Cancelled");
+        let last = app.chat_messages.last().unwrap();
+        assert!(
+            last.content.starts_with("Cancelled after"),
+            "{}",
+            last.content
+        );
+        assert!(app.result_rows.is_empty());
+        // The cancelled line is on disk by the time Esc returns.
+        let recs = audit_lines(&log);
+        let decisions: Vec<&str> = recs.iter().map(|r| r.decision.as_str()).collect();
+        assert_eq!(decisions, ["started", "cancelled"]);
+        assert_eq!(recs[0].id, recs[1].id);
+        assert_eq!(recs[1].sql, RUNAWAY);
+
+        // The statement really stopped, and the next query runs.
+        let waited = std::time::Instant::now();
+        app.db.wait_drained().await;
+        assert!(waited.elapsed() < Duration::from_secs(3));
+        enter(&mut app, "SELECT 7").await;
+        app.finish_job().await;
+        assert_eq!(app.result_rows, [["7"]]);
+        let decisions: Vec<String> = audit_lines(&log).into_iter().map(|r| r.decision).collect();
+        assert_eq!(decisions, ["started", "cancelled", "started", "ran"]);
+        // Esc with nothing running does nothing.
+        press(&mut app, KeyCode::Esc).await;
+        assert_eq!(app.result_rows, [["7"]]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_query_is_still_refused_in_the_background() {
+        let mut app = test_app().await;
+        enter(&mut app, "DELETE FROM t").await;
+        app.finish_job().await;
+        assert_eq!(app.status, "Query blocked (safe mode)");
+        assert!(app.result_columns.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn esc_drops_a_slow_ai_request() {
+        use tokio::io::AsyncReadExt;
+        // An "AI" that accepts the request and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut app = test_app().await;
+        app.ai_agent = Some(Arc::new(tokio::sync::Mutex::new(AiAgent::new(
+            AiProvider::Ollama {
+                url,
+                model: "none".to_string(),
+            },
+        ))));
+
+        enter(&mut app, "how many rows are in t?").await;
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the AI request is sent")
+            .unwrap();
+        app.poll_job().await;
+        assert!(app.is_running());
+        assert!(
+            app.status_line().contains("Generating SQL..."),
+            "{}",
+            app.status_line()
+        );
+
+        press(&mut app, KeyCode::Esc).await;
+        assert!(!app.is_running());
+        assert_eq!(app.status, "Cancelled");
+        // The request is gone: the server sees the connection close.
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = [0u8; 4096];
+            while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        })
+        .await;
+        assert!(closed.is_ok(), "the AI request is still open");
+        // No SQL was generated, so nothing ran.
+        assert!(app.generated_sql.is_empty());
+        assert!(app.result_columns.is_empty());
     }
 
     #[tokio::test]

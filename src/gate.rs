@@ -383,8 +383,8 @@ impl Gate {
         }
     }
 
-    /// Waits until every timed-out or cancelled SQLite statement has really
-    /// stopped (at most 10 s). See `Database::wait_drained`.
+    /// Waits (at most 10 s) until every timed-out or cancelled statement has
+    /// been dealt with. See `Database::wait_drained`.
     pub async fn wait_drained(&self) {
         self.db.wait_drained().await;
     }
@@ -483,7 +483,7 @@ impl Closing {
     fn new(writer: crate::audit::AuditWriter, started: &AuditRecord) -> Self {
         let rec = AuditRecord::result_of(started).with_reason(
             "cancelled",
-            "the caller cancelled the call; a running SQLite statement was interrupted, other databases may finish it",
+            "the caller cancelled the call; the database was asked to stop a running statement (best effort)",
         );
         Self {
             writer,

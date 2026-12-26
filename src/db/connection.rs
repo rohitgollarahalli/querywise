@@ -31,7 +31,8 @@ pub const DEFAULT_MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 /// They travel inside `anyhow::Error`; use `downcast_ref::<QueryError>()`.
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
-    /// QueryWise stopped waiting. The database may still finish the query.
+    /// QueryWise stopped waiting and asked the database to stop the query.
+    /// That is best effort, so the database may still finish it.
     #[error(
         "query timed out after {}; the database may still finish it, so a write may still be applied",
         format_timeout(*.after)
@@ -73,6 +74,47 @@ struct ReadOnlyGuard<DB: sqlx::Database> {
     interrupt: Option<SqliteInterrupt>,
     /// Counts connections whose interrupted statement has not yet stopped.
     draining: Arc<AtomicUsize>,
+    /// PostgreSQL and MySQL: asks the server to stop the statement this
+    /// connection is running (see `server_cancel`). Used when the run is
+    /// dropped or timed out while `running` is set.
+    cancel: Option<ServerCancel>,
+    /// A statement may still be running on the server.
+    running: bool,
+}
+
+/// Sends the cancel for one connection's statement. Boxed, because `Drop`
+/// cannot name the trait bounds the query needs.
+type ServerCancel =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+/// The longest a server-side cancel may take (a side connection plus one
+/// statement). After that the connection is closed without it.
+const SERVER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The statement that stops what session `id` is running, leaving the
+/// session itself alone. `None` for SQLite, which is interrupted in-process.
+fn cancel_sql(db_type: &str, id: u64) -> Option<String> {
+    match db_type {
+        "postgresql" => Some(format!("SELECT pg_cancel_backend({id})")),
+        "mysql" => Some(format!("KILL QUERY {id}")),
+        _ => None,
+    }
+}
+
+/// Runs `sql` (from `cancel_sql`) on another connection of `pool`. Errors
+/// are ignored: the cancel is best effort and nobody is waiting for it.
+async fn send_cancel(pool: AnyPool, sql: String) {
+    let _ = sqlx::raw_sql(&sql).execute(&pool).await;
+}
+
+/// The query that returns this session's id as text: the backend pid on
+/// PostgreSQL, the connection id on MySQL.
+fn session_id_sql(db_type: &str) -> Option<&'static str> {
+    match db_type {
+        "postgresql" => Some("SELECT CAST(pg_backend_pid() AS TEXT)"),
+        "mysql" => Some("SELECT CAST(CONNECTION_ID() AS CHAR)"),
+        _ => None,
+    }
 }
 
 /// The raw SQLite connection handle, used for nothing but
@@ -108,6 +150,8 @@ impl<DB: sqlx::Database> ReadOnlyGuard<DB> {
             close_on_drop,
             interrupt: None,
             draining,
+            cancel: None,
+            running: false,
         }
     }
     fn conn(&mut self) -> &mut DB::Connection {
@@ -128,6 +172,23 @@ impl<DB: sqlx::Database> Drop for ReadOnlyGuard<DB> {
         }
         if self.close_on_drop {
             c.close_on_drop();
+        }
+        // PostgreSQL and MySQL keep running a statement whose client went
+        // away (a sleeping or CPU-bound query does not look at the socket).
+        // Ask the server to stop it from a second connection, and only then
+        // close this one: while it is open its session id cannot be given to
+        // another session, so the cancel cannot hit a stranger. The token
+        // lets `wait_drained` wait until the cancel has been sent.
+        if let (true, Some(cancel)) = (self.running, self.cancel.take()) {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let token = DrainToken::new(self.draining.clone());
+                rt.spawn(async move {
+                    let _ = tokio::time::timeout(SERVER_CANCEL_TIMEOUT, cancel()).await;
+                    drop(c);
+                    drop(token);
+                });
+            }
+            return;
         }
         // A SQLite statement does not stop when the future that awaits it is
         // dropped: it keeps stepping on sqlx's worker thread. Interrupt it,
@@ -494,9 +555,11 @@ impl Database {
             .store(max_result_bytes.max(1), Ordering::SeqCst);
     }
 
-    /// Waits (at most 10 s) until every SQLite statement that was timed out
-    /// or dropped has really stopped. After a timeout or a cancel the call
-    /// returns at once; this is for callers that count real work.
+    /// Waits (at most 10 s) until every statement that was timed out or
+    /// dropped has been dealt with: a SQLite statement has really stopped, a
+    /// PostgreSQL or MySQL one has had its cancel sent. After a timeout or a
+    /// cancel the call returns at once; this is for callers that count real
+    /// work, or that are about to exit.
     pub async fn wait_drained(&self) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.draining.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
@@ -618,13 +681,20 @@ impl Database {
         })?;
         let mut guard = ReadOnlyGuard::new(conn, !self.in_memory, self.draining.clone());
         guard.interrupt = sqlite_interrupt_of(guard.conn()).await;
+        guard.cancel = self.server_cancel(pool, guard.conn(), timeout).await;
         // If the timeout fires, the inner future is dropped and the guard
-        // stays armed, so the connection is closed instead of pooled.
+        // stays armed, so the connection is closed instead of pooled. The
+        // same happens when the caller drops this call (a cancel); either
+        // way `running` is still set and the guard stops the statement.
+        guard.running = true;
         let fetched = tokio::time::timeout(
             timeout,
             self.run_on::<DB>(guard.conn(), sql, binds, read_only, limits, timeout),
         )
         .await;
+        if fetched.is_ok() {
+            guard.running = false;
+        }
         let collected = match fetched {
             Ok((result, clean)) => {
                 if clean {
@@ -660,6 +730,37 @@ impl Database {
             truncated_cells: collected.truncated_cells,
             masked_columns: Vec::new(),
         })
+    }
+
+    /// PostgreSQL and MySQL: reads the session id of `conn` (one short round
+    /// trip) and returns what cancels its statement later, from another
+    /// connection of the same pool. `None` for SQLite, or when the id cannot
+    /// be read: the run then goes on without a server-side cancel.
+    async fn server_cancel<DB>(
+        &self,
+        pool: &sqlx::Pool<DB>,
+        conn: &mut DB::Connection,
+        timeout: Duration,
+    ) -> Option<ServerCancel>
+    where
+        DB: sqlx::Database,
+        DB::Row: CellText,
+        for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    {
+        let ask = session_id_sql(&self.db_type)?;
+        let row = tokio::time::timeout(timeout, sqlx::raw_sql(ask).fetch_one(&mut *conn))
+            .await
+            .ok()?
+            .ok()?;
+        // Parsed as a number, so nothing else can reach the cancel statement.
+        let id: u64 = row.full_cell_text(0).trim().parse().ok()?;
+        let sql = cancel_sql(&self.db_type, id)?;
+        // Only the Any pool (PostgreSQL, MySQL) gets here; naming its type
+        // keeps the boxed future free of this function's generic bounds.
+        let pool = (pool as &dyn std::any::Any)
+            .downcast_ref::<AnyPool>()?
+            .clone();
+        Some(Box::new(move || Box::pin(send_cancel(pool, sql))))
     }
 
     /// Runs one query on `conn`. In read-only mode it first switches the

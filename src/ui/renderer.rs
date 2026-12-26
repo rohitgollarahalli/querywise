@@ -381,7 +381,7 @@ fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         safe,
         mask,
         Span::styled(
-            format!(" {} ", app.status),
+            format!(" {} ", app.status_line()),
             Style::default().fg(Color::Gray),
         ),
         hist,
