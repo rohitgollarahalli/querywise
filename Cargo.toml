@@ -43,7 +43,7 @@ tui-textarea = "0.7"
 unicode-width = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7"
-toml = "0.8"
+toml = "1.2"
 csv = "1"
 arboard = "3"
 # Pinned: the masking analyser matches every AST node by hand, so a new
