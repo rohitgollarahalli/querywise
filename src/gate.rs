@@ -389,6 +389,27 @@ impl Gate {
         self.db.wait_drained().await;
     }
 
+    /// Server-side cancels that could not be sent since the last call (see
+    /// `Database::take_cancel_failures`), as messages to show. Each one also
+    /// gets an audit line of its own (decision "error"), so the log does not
+    /// leave a "cancelled" line standing as if the server had been told. Ask
+    /// after `wait_drained`.
+    pub fn report_cancel_failures(&self, who: &str) -> Vec<String> {
+        let failures = self.db.take_cancel_failures();
+        for f in &failures {
+            if let Err(e) = self.audit_event(who, "(server-side cancel)", "error", f) {
+                eprintln!("audit log error: {e}");
+            }
+        }
+        failures
+    }
+
+    /// The database behind the gate, for test setup.
+    #[cfg(test)]
+    pub(crate) fn database(&self) -> &Database {
+        &self.db
+    }
+
     /// `wait_drained` for a plain thread (see `Database::wait_drained_blocking`).
     pub fn wait_drained_blocking(&self) {
         self.db.wait_drained_blocking();
@@ -470,8 +491,9 @@ impl Gate {
 /// Owns the audit writer of a call that is running. If the call's future is
 /// dropped before it finishes (the caller cancelled it), the drop writes the
 /// closing line with decision "cancelled", so a running call never leaves
-/// only a "started" line behind. A failed write here goes to stderr: a drop
-/// has nobody to return it to.
+/// only a "started" line behind. If it is dropped by a panic instead, the
+/// line says "error". A failed write here goes to stderr: a drop has nobody
+/// to return it to.
 struct Closing {
     writer: crate::audit::AuditWriter,
     /// The record to write if the call is dropped.
@@ -483,7 +505,7 @@ impl Closing {
     fn new(writer: crate::audit::AuditWriter, started: &AuditRecord) -> Self {
         let rec = AuditRecord::result_of(started).with_reason(
             "cancelled",
-            "the caller cancelled the call; the database was asked to stop a running statement (best effort)",
+            "the caller cancelled the call; a cancel that cannot be sent to the server gets an error line of its own",
         );
         Self {
             writer,
@@ -502,6 +524,10 @@ impl Closing {
 impl Drop for Closing {
     fn drop(&mut self) {
         if let Some(mut rec) = self.cancelled.take() {
+            if std::thread::panicking() {
+                // Nobody cancelled anything: the call died.
+                rec = rec.with_reason("error", "internal error: the call panicked");
+            }
             rec.duration_ms = self.since.elapsed().as_millis() as u64;
             if let Err(e) = self.writer.write(&rec) {
                 eprintln!("audit log error: {e}");
@@ -550,5 +576,54 @@ fn scrub_error(e: anyhow::Error, plan: &Plan, db_type: &str) -> anyhow::Error {
             "database error (detail hidden: the query reads masked columns), SQLSTATE {c}"
         ),
         _ => anyhow::anyhow!("database error (detail hidden: the query reads masked columns)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The closing line a dropped call leaves: "cancelled" when the caller
+    /// dropped it, "error" when a panic did.
+    #[test]
+    fn a_dropped_call_is_closed_as_cancelled_and_a_panicked_one_as_error() {
+        let dir = std::env::temp_dir().join(format!("qw-closing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = AuditLog::new(dir.join("audit.jsonl"));
+        let open = |sql: &str| {
+            let mut writer = log.open().unwrap();
+            let started = AuditRecord::new("test", None, sql).started();
+            writer.write_started(&started).unwrap();
+            Closing::new(writer, &started)
+        };
+
+        drop(open("SELECT 1"));
+        let closing = std::panic::AssertUnwindSafe(open("SELECT 2"));
+        let caught = std::panic::catch_unwind(move || {
+            let _closing = closing;
+            panic!("made to fail");
+        });
+        assert!(caught.is_err());
+
+        let text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        let recs: Vec<AuditRecord> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let got: Vec<(&str, &str)> = recs
+            .iter()
+            .map(|r| (r.sql.as_str(), r.decision.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("SELECT 1", "started"),
+                ("SELECT 1", "cancelled"),
+                ("SELECT 2", "started"),
+                ("SELECT 2", "error"),
+            ]
+        );
+        assert!(recs[3].reason.as_deref().unwrap().contains("panicked"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Local;
+use futures_util::FutureExt;
+use std::panic::AssertUnwindSafe;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
@@ -43,6 +45,9 @@ pub(super) enum Job {
     Explain { target: String, is_sql: bool },
     /// `:plan` with SQL that already passed `validate_plan_input`.
     Plan { sql: String },
+    /// A job that panics.
+    #[cfg(test)]
+    Panic,
 }
 
 /// What a job may use. Everything is shared, never borrowed from the `App`.
@@ -98,6 +103,23 @@ pub(super) fn start(
                     Job::Query { input } => ctx.query(input).await,
                     Job::Explain { target, is_sql } => ctx.explain(target, is_sql).await,
                     Job::Plan { sql } => ctx.plan(sql).await,
+                    #[cfg(test)]
+                    Job::Panic => panic!("made to fail"),
+                }
+            };
+            // A panic in the job ends the job, not the screen: it becomes
+            // an error in the chat. (Unwinding drops the job's futures, so
+            // a running statement is stopped and its audit line is closed
+            // as an error, as for any dropped call.)
+            let work = async {
+                if let Err(panic) = AssertUnwindSafe(work).catch_unwind().await {
+                    let what = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "no message".to_string());
+                    ctx.chat("error", format!("Internal error: {what}"));
+                    ctx.status("Internal error");
                 }
             };
             // Biased: a job stopped before it began does not start at all.

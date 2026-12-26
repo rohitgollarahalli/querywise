@@ -246,7 +246,14 @@ impl App {
         for w in self.db.mask_warnings() {
             eprintln!("warning: mask rule matches nothing: {w}");
         }
-        let result = self.db.query(query, "cli").await?;
+        let result = self.db.query(query, "cli").await;
+        // Before the process can exit: a query that timed out is still being
+        // stopped (SQLite), or its cancel is still on its way to the server.
+        self.db.wait_drained().await;
+        for failure in self.db.report_cancel_failures("cli") {
+            eprintln!("warning: {failure}");
+        }
+        let result = result?;
         println!("{}", result.columns.join("\t"));
         for row in &result.rows {
             println!("{}", row.join("\t"));
@@ -277,10 +284,17 @@ impl App {
         }
         // Restore before the default hook prints, so the panic message is
         // readable.
+        // Only for this thread, which draws the screen. A panic on another
+        // thread (a job) must not switch the terminal back under a screen
+        // that keeps running, nor print over it: the job reports its own
+        // panic as an error in the chat (see `job::start`).
+        let ui = std::thread::current().id();
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            restore_terminal();
-            hook(info);
+            if std::thread::current().id() == ui {
+                restore_terminal();
+                hook(info);
+            }
         }));
 
         enable_raw_mode()?;
@@ -289,6 +303,9 @@ impl App {
         // and the server-side cancel time to go out before the process ends.
         self.cancel_job().await;
         self.db.wait_drained().await;
+        for failure in self.db.report_cancel_failures("tui") {
+            eprintln!("warning: {failure}");
+        }
         result
     }
 
@@ -347,6 +364,10 @@ impl App {
     /// Applies what the running job has reported so far, and goes back to
     /// idle once it has ended. Never waits for the job.
     async fn poll_job(&mut self) {
+        // A cancel is sent after Esc has returned; say so if it failed.
+        for failure in self.db.report_cancel_failures("tui") {
+            self.error(format!("Warning: {failure}"));
+        }
         let Some(running) = &mut self.running else {
             return;
         };
@@ -367,7 +388,7 @@ impl App {
     /// Stops the running job, if any: `Esc`. Returns once the job's futures
     /// are dropped, so the "cancelled" audit line is written and the
     /// statement has been interrupted (SQLite) or its cancel is on the way
-    /// (PostgreSQL, MySQL).
+    /// (PostgreSQL and MySQL, in safe mode only).
     async fn cancel_job(&mut self) {
         if let Some(running) = &mut self.running {
             running.stop();
@@ -388,15 +409,24 @@ impl App {
         match outcome {
             Ok(true) => {}
             Ok(false) => {
+                // Without safe mode there is no transaction to tie a
+                // server-side cancel to (see `ReadOnlyGuard`).
+                let note = if self.safe_mode() || self.db.db_type() == "sqlite" {
+                    ""
+                } else {
+                    " Safe mode is off, so the database was not asked to stop: a query that \
+                     was already running may still finish there."
+                };
                 self.info(format!(
-                    "Cancelled after {:.1} s.",
+                    "Cancelled after {:.1} s.{note}",
                     running.since.elapsed().as_secs_f64()
                 ));
                 self.status = "Cancelled".to_string();
             }
+            // The job catches its own panics; this is the thread itself.
             Err(_) => {
                 self.error("Internal error: the query task stopped unexpectedly.".to_string());
-                self.status = "Query failed".to_string();
+                self.status = "Internal error".to_string();
             }
         }
     }
@@ -502,6 +532,9 @@ impl App {
                         self.submit();
                     }
                 }
+                // History would replace what is being typed for the next
+                // query, which cannot be run yet anyway.
+                (KeyCode::Up | KeyCode::Down, _) if self.refuse_while_running() => {}
                 (KeyCode::Up, _) => {
                     if !self.query_history.is_navigating() {
                         self.saved_input = self.query_input.text().to_string();
@@ -1584,6 +1617,57 @@ mod tests {
         // Esc with nothing running does nothing.
         press(&mut app, KeyCode::Esc).await;
         assert_eq!(app.result_rows, [["7"]]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_keys_leave_the_typed_text_alone_while_a_job_runs() {
+        let mut app = test_app().await;
+        enter(&mut app, "SELECT 1").await;
+        app.finish_job().await;
+        enter(&mut app, RUNAWAY).await;
+        app.query_input.set_text("next one".to_string());
+        press(&mut app, KeyCode::Up).await;
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.text(), "next one");
+        assert!(app.status_line().contains(BUSY), "{}", app.status_line());
+        press(&mut app, KeyCode::Esc).await;
+        // Idle again: Up brings back the last query.
+        press(&mut app, KeyCode::Up).await;
+        assert_ne!(app.query_input.text(), "next one");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_in_a_job_is_an_error_in_the_chat_and_the_app_goes_on() {
+        let mut app = test_app().await;
+        app.start_job(Job::Panic);
+        app.finish_job().await;
+        assert!(!app.is_running());
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert_eq!(last.content, "Internal error: made to fail");
+        assert_eq!(app.status, "Internal error");
+        enter(&mut app, "SELECT 5").await;
+        app.finish_job().await;
+        assert_eq!(app.result_rows, [["5"]]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_flag_waits_until_a_timed_out_query_has_stopped() {
+        let dir = temp_log("drain").parent().unwrap().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite:{}?mode=rwc", dir.join("drain.db").display());
+        let app = App::new(url, "none".to_string()).await.unwrap();
+        let db = app.db.database();
+        db.set_limits(10, Duration::from_millis(200));
+        for _ in 0..5 {
+            let err = app.execute_and_print(RUNAWAY).await.unwrap_err();
+            assert!(crate::db::QueryError::is_timeout(&err), "{err}");
+            // Nothing is left running when `-e` returns and the process ends.
+            assert_eq!(db.draining(), 0);
+        }
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

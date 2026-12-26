@@ -693,7 +693,9 @@ async fn count_after_wait(db: &Database, marker: &str, is_postgres: bool) -> Str
 
 /// A dropped call (Esc in the TUI, a cancel from an MCP client) and a
 /// timed-out call must stop the statement on the server, not only stop
-/// waiting for it.
+/// waiting for it. Read-only runs, as in safe mode and the MCP server: the
+/// session id for the cancel is read inside their transaction. The policy
+/// is skipped because it refuses the sleep functions.
 async fn check_server_side_cancel(db: Database, table: String, is_postgres: bool) {
     use std::time::Duration;
     // `table` is unique to this test and this process: it marks our sleeps.
@@ -709,7 +711,7 @@ async fn check_server_side_cancel(db: Database, table: String, is_postgres: bool
     let marker = format!("{table}_drop");
     let sql = slow("drop");
     {
-        let call = db.execute_query(&sql);
+        let call = db.execute_read_only_unchecked(&sql);
         tokio::pin!(call);
         // Long enough for the statement to be running on the server.
         assert!(tokio::time::timeout(Duration::from_secs(2), &mut call)
@@ -724,13 +726,17 @@ async fn check_server_side_cancel(db: Database, table: String, is_postgres: bool
         "a dropped query is still running on the server"
     );
 
-    // 2. Timed out (writes allowed, so Postgres has no statement_timeout to
-    // do the work).
+    // 2. Timed out. (Postgres also stops it by itself here, through the
+    // statement_timeout of a read-only run; MySQL has only the cancel.)
     let marker = format!("{table}_timeout");
     db.set_limits(10, Duration::from_secs(2));
-    let err = db.execute_query(&slow("timeout")).await.unwrap_err();
+    let err = db
+        .execute_read_only_unchecked(&slow("timeout"))
+        .await
+        .unwrap_err();
     assert!(querywise::db::QueryError::is_timeout(&err), "{err}");
     db.wait_drained().await;
+    assert_eq!(db.take_cancel_failures(), Vec::<String>::new());
     db.set_limits(10, Duration::from_secs(30));
     assert_eq!(
         count_after_wait(&db, &marker, is_postgres).await,
