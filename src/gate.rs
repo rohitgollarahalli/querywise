@@ -678,4 +678,45 @@ mod tests {
         assert_eq!(gate.take_warnings("test"), ["audit log error: disk full"]);
         assert!(gate.take_warnings("test").is_empty());
     }
+
+    /// Failure lines go to the audit log with the query SQL (or the
+    /// connection note), warnings come out once, and an unwritable log adds
+    /// exactly one more message each.
+    #[tokio::test]
+    async fn take_warnings_audits_each_failure_once() {
+        let dir = std::env::temp_dir().join(format!("qw-warnings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("audit.jsonl");
+        let mut db = Database::connect("sqlite::memory:").await.unwrap();
+        let c = crate::db::connection::tests::fake_canceller("postgresql").await;
+        c.failed("SELECT 42", "boom");
+        c.note_once("no id");
+        db.test_set_canceller(c.clone());
+        let mut gate = Gate::new(db, Some(AuditLog::new(path.clone())));
+        gate.defer_errors();
+        let w = gate.take_warnings("tui");
+        assert_eq!(w.len(), 2, "{w:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let recs: Vec<AuditRecord> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let got: Vec<(&str, &str)> = recs
+            .iter()
+            .map(|r| (r.sql.as_str(), r.decision.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("SELECT 42", "error"), ("(server-side cancel)", "error")]
+        );
+        assert!(gate.take_warnings("tui").is_empty());
+        // unwritable log: replace file by a directory
+        c.failed("SELECT 43", "boom2");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let w = gate.take_warnings("tui");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("audit log error"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -5,7 +5,7 @@ pub mod bookmarks;
 pub mod catalog;
 #[cfg(not(feature = "test-db-layer"))]
 pub(crate) mod catalog;
-mod connection;
+pub(crate) mod connection;
 pub mod explain;
 pub(crate) mod fsutil;
 pub mod history;
