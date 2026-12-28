@@ -413,3 +413,35 @@ async fn cached_calls_are_audited_like_uncached_ones() {
     assert!(lines.iter().all(|l| l["decision"] == "ran"), "{text}");
     let _ = std::fs::remove_file(&log);
 }
+
+#[tokio::test]
+async fn calls_that_wait_on_a_cold_cache_share_the_one_read_even_when_it_fails() {
+    let url = db_url("cache-share");
+    seed_db(&url).await;
+    // A 1 ms limit: the schema read normally times out; if the machine is
+    // fast enough for it to finish, the calls must still share it.
+    let db = Database::connect(&url).await.unwrap();
+    db.set_limits(5, Duration::from_millis(1));
+    let gate = Arc::new(Gate::new(db, None));
+    let base = gate.schema_reads();
+    let mut calls = Vec::new();
+    for _ in 0..6 {
+        let g = gate.clone();
+        calls.push(tokio::spawn(async move {
+            g.schema_cached_as("t", Duration::from_secs(60)).await
+        }));
+    }
+    let mut ok = 0;
+    let mut failed = 0;
+    for c in calls {
+        match c.await.unwrap() {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                assert!(querywise::db::QueryError::is_timeout(&e), "{e:#}");
+                failed += 1;
+            }
+        }
+    }
+    assert_eq!(gate.schema_reads() - base, 1, "{ok} ok, {failed} failed");
+    assert!(ok == 6 || failed == 6, "{ok} ok, {failed} failed");
+}

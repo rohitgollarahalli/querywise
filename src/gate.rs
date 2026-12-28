@@ -20,6 +20,47 @@ use crate::db::{Database, QueryError, QueryResult, SchemaInfo};
 use crate::mask::{self, MaskConfig, MaskKey, MaskMode, Outcome, Plan};
 use crate::policy::{check_read_only, DbKind, PolicyError};
 
+/// What `Gate::schema_cached_as` keeps between calls.
+#[derive(Default)]
+struct SchemaCache {
+    /// The last good read: when it started, and the schema.
+    entry: Option<(Instant, Instant, Arc<SchemaInfo>)>,
+    /// The last read that failed, and when it ended.
+    failed: Option<(Instant, SharedFailure)>,
+}
+
+/// A failed read, kept so that calls that waited for it get the same answer
+/// instead of each starting a read of their own.
+#[derive(Clone)]
+enum SharedFailure {
+    Timeout(Duration),
+    Other(String),
+}
+
+impl SharedFailure {
+    fn of(e: &anyhow::Error) -> Self {
+        match e.downcast_ref::<QueryError>() {
+            Some(QueryError::Timeout { after }) => Self::Timeout(*after),
+            _ => Self::Other(format!("{e:#}")),
+        }
+    }
+    fn error(&self) -> anyhow::Error {
+        match self {
+            Self::Timeout(after) => QueryError::Timeout { after: *after }.into(),
+            Self::Other(m) => anyhow::anyhow!("{m}"),
+        }
+    }
+}
+
+/// How `Gate::schema_with` may use the cache.
+#[derive(Clone, Copy)]
+enum Read {
+    /// A read made less than this long ago will do.
+    Cached(Duration),
+    /// Ask the database now, and keep the answer for later cached reads.
+    Fresh,
+}
+
 pub struct Gate {
     db: Database,
     pub(crate) audit: Option<AuditLog>,
@@ -32,10 +73,11 @@ pub struct Gate {
     /// The schema as last read: masking needs it to know what a name means.
     /// `None` until `schema()` has succeeded, and then everything is masked.
     catalog: Mutex<Option<Arc<SchemaInfo>>>,
-    /// The schema as the database returned it (before masks are marked) and
-    /// when, for `schema_cached_as`. The async lock is held across the read,
-    /// so concurrent calls on a cold cache read the schema once.
-    schema_cache: tokio::sync::Mutex<Option<(Instant, Arc<SchemaInfo>)>>,
+    /// The schema as the database returned it (before masks are marked), for
+    /// `schema_cached_as`. The async lock is held across the read, so
+    /// concurrent calls on a cold cache read the schema once and share its
+    /// result, a failure included.
+    schema_cache: tokio::sync::Mutex<SchemaCache>,
     /// How many times the database was asked for the schema.
     schema_reads: AtomicUsize,
     /// Rules that matched nothing in the schema as last read.
@@ -63,7 +105,7 @@ impl Gate {
             locked: None,
             masks: MaskConfig::default(),
             catalog: Mutex::new(None),
-            schema_cache: tokio::sync::Mutex::new(None),
+            schema_cache: tokio::sync::Mutex::new(SchemaCache::default()),
             schema_reads: AtomicUsize::new(0),
             mask_warnings: Mutex::new(Vec::new()),
             mask_key_path: None,
@@ -270,6 +312,10 @@ impl Gate {
     /// so they always come from the gate's current rules. A failed read is
     /// not cached.
     pub async fn schema_cached_as(&self, who: &str, max_age: Duration) -> Result<SchemaInfo> {
+        self.schema_with(who, Read::Cached(max_age)).await
+    }
+
+    async fn schema_with(&self, who: &str, how: Read) -> Result<SchemaInfo> {
         self.check_unlocked()?;
         let mut writer = match &self.audit {
             Some(log) => Some(log.open()?),
@@ -280,7 +326,7 @@ impl Gate {
             let started = AuditRecord::new(who, None, "(schema read: tables and columns)");
             self.closing(w, &started)
         });
-        let mut outcome = self.read_schema(max_age).await;
+        let mut outcome = self.read_schema(how).await;
         if let Ok(schema) = outcome.as_mut() {
             self.mark_masked(schema);
             if let Ok(mut w) = self.mask_warnings.lock() {
@@ -302,22 +348,49 @@ impl Gate {
         outcome
     }
 
-    async fn read_schema(&self, max_age: Duration) -> Result<SchemaInfo> {
-        if max_age.is_zero() {
-            self.schema_reads.fetch_add(1, Ordering::SeqCst);
-            return self.db.introspect().await;
-        }
+    async fn read_schema(&self, how: Read) -> Result<SchemaInfo> {
+        let max_age = match how {
+            Read::Cached(a) if a.is_zero() => {
+                self.schema_reads.fetch_add(1, Ordering::SeqCst);
+                return self.db.introspect().await;
+            }
+            Read::Cached(a) => a,
+            Read::Fresh => Duration::ZERO,
+        };
+        let asked = Instant::now();
         let mut cache = self.schema_cache.lock().await;
-        if let Some((at, schema)) = cache.as_ref() {
-            if at.elapsed() < max_age {
+        // Whoever held the lock may have read for us while we waited.
+        if let Some((started, at, schema)) = cache.entry.as_ref() {
+            let fresh = match how {
+                Read::Cached(_) => at.elapsed() < max_age,
+                // Only a read that began after the caller saw the mismatch.
+                Read::Fresh => *started >= asked,
+            };
+            if fresh {
                 return Ok(SchemaInfo::clone(schema));
             }
         }
-        *cache = None;
+        // The read we waited for failed: that is our answer too. A chain of
+        // reads that each wait out their own timeout would not help anyone.
+        if let (Read::Cached(_), Some((at, failure))) = (how, cache.failed.as_ref()) {
+            if *at >= asked {
+                return Err(failure.error());
+            }
+        }
+        cache.entry = None;
         self.schema_reads.fetch_add(1, Ordering::SeqCst);
-        let schema = self.db.introspect().await?;
-        *cache = Some((Instant::now(), Arc::new(schema.clone())));
-        Ok(schema)
+        let started = Instant::now();
+        match self.db.introspect().await {
+            Ok(schema) => {
+                cache.failed = None;
+                cache.entry = Some((started, Instant::now(), Arc::new(schema.clone())));
+                Ok(schema)
+            }
+            Err(e) => {
+                cache.failed = Some((Instant::now(), SharedFailure::of(&e)));
+                Err(e)
+            }
+        }
     }
 
     /// How many times the database was asked for its schema. Cached reads
@@ -371,7 +444,8 @@ impl Gate {
             }
             let outcome = self.db.execute_query_limited(sql, row_limit).await;
             return self
-                .finish_masked(outcome, plan.as_ref(), enforce)
+                .finish_masked(sql, who, outcome, plan, enforce)
+                .await
                 .map(|(r, _)| r);
         };
         let mut writer = log.open()?;
@@ -391,7 +465,7 @@ impl Gate {
         let start = Instant::now();
         let mut closing = self.closing(writer, &started);
         let outcome = self.db.execute_query_limited(sql, row_limit).await;
-        let outcome = self.finish_masked(outcome, plan.as_ref(), enforce);
+        let outcome = self.finish_masked(sql, who, outcome, plan, enforce).await;
         let mut rec = AuditRecord::result_of(&started);
         rec.duration_ms = start.elapsed().as_millis() as u64;
         match &outcome {
@@ -410,13 +484,56 @@ impl Gate {
 
     /// Masks a finished result, or hides the detail of a database error that
     /// could echo a masked value. Returns how many columns were masked.
-    fn finish_masked(
+    ///
+    /// The plan comes from the gate's picture of the schema, which can be
+    /// out of date (the table changed since the last read, perhaps inside the
+    /// MCP schema cache window). When the columns that came back do not fit
+    /// the plan, the schema is read afresh, the query planned again and the
+    /// result masked by the new plan. If it still does not fit, the result
+    /// is dropped: a mask is never applied from a picture that is known to
+    /// be wrong.
+    async fn finish_masked(
         &self,
+        sql: &str,
+        who: &str,
         outcome: Result<QueryResult>,
-        plan: Option<&Plan>,
+        plan: Option<Plan>,
         enforce: bool,
     ) -> Result<(QueryResult, usize)> {
-        let Some(plan) = plan else {
+        let mut plan = plan;
+        if let (true, Some(p), Ok(r)) = (enforce, plan.as_ref(), outcome.as_ref()) {
+            if !mask::fits(p, &self.masks, &r.columns) {
+                let read = self.schema_with(who, Read::Fresh).await;
+                let replanned = if read.is_ok() {
+                    self.mask_plan(sql)
+                } else {
+                    None
+                };
+                match replanned {
+                    Some(p) if mask::fits(&p, &self.masks, &r.columns) => {
+                        if let Some(m) = p.refusal() {
+                            return Err(QueryError::MaskedColumn(m.to_string()).into());
+                        }
+                        plan = Some(p);
+                    }
+                    _ => {
+                        let why = match read {
+                            Ok(_) => {
+                                "the table no longer looks the way QueryWise last read it \
+                                      (it changed while the query ran, or in between)"
+                            }
+                            Err(_) => "the schema changed and QueryWise could not read it again",
+                        };
+                        return Err(QueryError::MaskedColumn(format!(
+                            "blocked: QueryWise cannot tell which columns of this result are \
+                             masked, because {why}. The result was not returned. Try again."
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+        let Some(plan) = plan.as_ref() else {
             return outcome.map(|r| (r, 0));
         };
         match outcome {

@@ -9,6 +9,6 @@ pub(crate) mod special;
 #[cfg(test)]
 mod plan_tests;
 
-pub use apply::{apply, MaskKey, Outcome};
+pub use apply::{apply, fits, MaskKey, Outcome};
 pub use plan::{plan, Plan};
 pub use rules::{MaskConfig, MaskFilters, MaskMode};

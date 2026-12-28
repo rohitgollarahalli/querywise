@@ -1061,6 +1061,20 @@ impl Database {
             if let Err(e) = set_sqlite_authorizer(&mut *conn, false, is_sqlite).await {
                 return (Err(e), false);
             }
+            // Another process may have changed the schema since this pooled
+            // connection last looked. SQLite notices only when a statement
+            // steps, but sqlx has by then read the column names and count
+            // from the statement as prepared against the old schema: the
+            // headers would be stale (or a row longer than its header
+            // would panic the driver). Stepping a statement that reads the
+            // schema first makes SQLite drop the old schema, so the query
+            // is prepared against the current one.
+            if let Err(e) = sqlx::raw_sql("SELECT 1 FROM sqlite_master LIMIT 1")
+                .execute(&mut *conn)
+                .await
+            {
+                return (Err(e.into()), false);
+            }
         }
         if !read_only {
             if self.in_memory {

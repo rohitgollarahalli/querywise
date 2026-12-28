@@ -273,7 +273,7 @@ async fn masks_back_on_even_if_the_audit_log_is_unwritable() {
 }
 
 #[tokio::test]
-async fn stale_schema_masks_all() {
+async fn a_stale_schema_is_read_again_and_the_result_masked_by_the_new_one() {
     let d = Dir::new("stale");
     let g = gate(&d, RULES, false).await;
     g.schema().await.unwrap();
@@ -284,10 +284,11 @@ async fn stale_schema_masks_all() {
     g.set_read_only(true);
     let r = g.query("SELECT * FROM users", "t").await.unwrap();
     assert!(!flat(&r).contains(CANARY));
-    assert!(
-        r.rows.iter().all(|row| row.iter().all(|c| c == "***")),
-        "{r:?}"
-    );
+    // The new column is seen, and the rules still apply to the old ones.
+    assert_eq!(r.columns.len(), 5, "{r:?}");
+    assert_eq!(r.rows[0][1], "Bob");
+    assert_eq!(r.rows[0][2], "***");
+    assert!(r.rows[0][3].starts_with("h:"), "{r:?}");
 }
 
 #[tokio::test]
@@ -1685,4 +1686,97 @@ async fn a_table_named_like_a_shadow_table_does_not_unmask_an_fts_table() {
         let r = g.query(sql, "t").await.unwrap();
         assert_eq!(r.rows[0][0], "open text", "{sql}: {r:?}");
     }
+}
+
+// A schema change while the schema cache still holds the old picture (issue
+// #120): the mask must come from what the query really returns.
+
+const SECRET: &str = "SECRET@x";
+
+struct Live {
+    gate: Gate,
+    writer: Gate,
+}
+
+async fn live(dir: &Dir, create: &str, insert: &str) -> Live {
+    let url = format!("sqlite:{}?mode=rwc", dir.p("live.db").display());
+    let writer = Gate::new(Database::connect(&url).await.unwrap(), None);
+    writer.set_read_only(false);
+    writer.query(create, "setup").await.unwrap();
+    writer.query(insert, "setup").await.unwrap();
+    let mut gate = Gate::new(Database::connect(&url).await.unwrap(), None);
+    let cfg: AppConfig =
+        toml::from_str("[[mask]]\ntable = \"t\"\ncolumns = [\"email\"]\n").unwrap();
+    gate.set_masks(cfg.resolved_masks().unwrap());
+    gate.set_mask_key_path(dir.p("mask.key"));
+    // The picture the cache will hold for the whole window.
+    gate.schema_cached_as("t", std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    Live { gate, writer }
+}
+
+impl Live {
+    async fn change(&self, sql: &str) {
+        self.writer.query(sql, "change").await.unwrap();
+    }
+    async fn star(&self) -> querywise::db::QueryResult {
+        self.gate.query("SELECT * FROM t", "t").await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_table_recreated_with_the_columns_in_another_order_is_still_masked() {
+    let d = Dir::new("reorder");
+    let l = live(
+        &d,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+        &format!("INSERT INTO t VALUES (1, 'n1', '{SECRET}')"),
+    )
+    .await;
+    l.change("DROP TABLE t").await;
+    l.change("CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT, name TEXT)")
+        .await;
+    l.change(&format!("INSERT INTO t VALUES (1, '{SECRET}', 'n1')"))
+        .await;
+    // Fixed argument order: email now comes second.
+    let r = l.star().await;
+    assert!(!flat(&r).contains(SECRET), "{r:?}");
+    assert_eq!(r.columns, vec!["id", "email", "name"]);
+    assert_eq!(r.rows[0], vec!["1", "***", "n1"]);
+}
+
+#[tokio::test]
+async fn a_masked_column_added_inside_the_window_is_masked_and_the_rows_are_right() {
+    let d = Dir::new("addcol");
+    let l = live(
+        &d,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO t VALUES (1, 'n1')",
+    )
+    .await;
+    l.change("ALTER TABLE t ADD COLUMN email TEXT").await;
+    l.change(&format!("UPDATE t SET email = '{SECRET}'")).await;
+    let r = l.star().await;
+    assert!(!flat(&r).contains(SECRET), "{r:?}");
+    assert_eq!(r.columns, vec!["id", "name", "email"]);
+    assert_eq!(r.rows.len(), 1, "{r:?}");
+    assert_eq!(r.rows[0][2], "***");
+}
+
+#[tokio::test]
+async fn a_column_renamed_to_a_masked_name_is_masked() {
+    let d = Dir::new("rename");
+    let l = live(
+        &d,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, contact TEXT, name TEXT)",
+        &format!("INSERT INTO t VALUES (1, '{SECRET}', 'n1')"),
+    )
+    .await;
+    l.change("ALTER TABLE t RENAME COLUMN contact TO email")
+        .await;
+    let r = l.star().await;
+    assert!(!flat(&r).contains(SECRET), "{r:?}");
+    assert_eq!(r.columns, vec!["id", "email", "name"]);
+    assert_eq!(r.rows[0], vec!["1", "***", "n1"]);
 }
