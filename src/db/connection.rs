@@ -49,6 +49,12 @@ pub enum QueryError {
     /// account (it sets no server-side limit there). Not a timeout.
     #[error("{0}")]
     ServerStopped(&'static str),
+    /// SQLite: the schema changed while the query ran, so its column names
+    /// and its rows may come from two different layouts. Nothing is returned.
+    #[error(
+        "the database schema changed while the query ran, so the result was dropped; try again"
+    )]
+    SchemaChanged,
 }
 
 impl QueryError {
@@ -730,7 +736,13 @@ impl Database {
                 SqlitePoolOptions::new()
                     .max_connections(max_connections)
                     .acquire_timeout(acquire_timeout)
-                    .connect(url)
+                    // No statement cache: a cached statement keeps the column
+                    // names it was first prepared with, even when SQLite later
+                    // prepares it again against a changed schema.
+                    .connect_with(
+                        <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(url)?
+                            .statement_cache_capacity(0),
+                    )
                     .await?,
             )
         } else {
@@ -1059,6 +1071,34 @@ impl Database {
         <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
         for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
+        let read_only = options.read_only;
+        let sqlite = self.db_type == "sqlite";
+        let first = self
+            .run_once::<DB>(&mut *conn, sql, binds, options.clone())
+            .await;
+        match after_first_run(read_only, sqlite, first) {
+            FirstRun::Done(r) => r,
+            FirstRun::Again => {
+                let again = self.run_once::<DB>(conn, sql, binds, options).await;
+                after_second_run(sqlite, again)
+            }
+        }
+    }
+
+    async fn run_once<DB>(
+        &self,
+        conn: &mut DB::Connection,
+        sql: &str,
+        binds: &[String],
+        options: RunOptions<'_>,
+    ) -> (Result<Collected>, bool)
+    where
+        DB: sqlx::Database,
+        DB::Row: CellText,
+        for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+        <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
+        for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    {
         let RunOptions {
             read_only,
             limits,
@@ -1067,11 +1107,39 @@ impl Database {
             canceller,
         } = options;
         let is_sqlite = self.db_type == "sqlite";
+        let mut schema_before = None;
         if is_sqlite {
             // A cancelled safe-mode run on the single in-memory connection can
             // leave the authorizer installed; start every run without it.
             if let Err(e) = set_sqlite_authorizer(&mut *conn, false, is_sqlite).await {
                 return (Err(e), false);
+            }
+            // The schema version, read on this same connection before
+            // anything else about the schema. It is read again once the
+            // rows are in (`schema_stable`): a change by another process
+            // anywhere in between bumps it. Column names come from the
+            // statement as prepared and the rows from when it steps, and
+            // SQLite prepares again at step time when the schema moved, so
+            // across a change they could come from two layouts.
+            match sqlite_schema_version::<DB>(&mut *conn).await {
+                Ok(v) => schema_before = Some(v),
+                Err(e) => return (Err(e), false),
+            }
+            // This pooled connection may still hold the schema it loaded
+            // earlier: a statement is prepared against that, and SQLite
+            // notices the change only when it steps. Stepping a statement
+            // that reads the schema first makes SQLite drop the old one, so
+            // the query is prepared against the current one. (Reading the
+            // version does not do that, and must come first: read after
+            // this it could already show the newer schema while the query
+            // is still prepared against the older.) Connections keep no
+            // statement cache (see `connect`), because a cached statement
+            // keeps the column names it was first prepared with.
+            if let Err(e) = sqlx::raw_sql("SELECT 1 FROM sqlite_master LIMIT 1")
+                .execute(&mut *conn)
+                .await
+            {
+                return (Err(e.into()), false);
             }
         }
         if !read_only {
@@ -1086,7 +1154,8 @@ impl Database {
                     return (Err(e.into()), false);
                 }
             }
-            let result = collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
+            let result =
+                collect_checked::<DB>(&mut *conn, sql, binds, limits, schema_before, false).await;
             // Same reasoning as below: a cut-short stream on Postgres/MySQL
             // leaves the rest of the result in flight, so close the connection.
             let clean = is_sqlite || !result.as_ref().is_ok_and(Collected::cut_short);
@@ -1176,7 +1245,8 @@ impl Database {
         }
         // The stream is dropped inside `collect_capped`, before the reset below
         // runs on the same connection.
-        let result = collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
+        let result =
+            collect_checked::<DB>(&mut *conn, sql, binds, limits, schema_before, true).await;
         if is_sqlite
             && set_sqlite_authorizer(&mut *conn, false, is_sqlite)
                 .await
@@ -1243,6 +1313,210 @@ where
     sqlx::raw_sql(end).execute(&mut *conn).await.is_ok()
 }
 
+/// SQLite's schema cookie, read on `conn`. It changes whenever any process
+/// changes the schema.
+async fn sqlite_schema_version<DB>(conn: &mut DB::Connection) -> Result<i64>
+where
+    DB: sqlx::Database,
+    DB::Row: CellText,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+{
+    let row = sqlx::raw_sql("PRAGMA schema_version")
+        .fetch_one(&mut *conn)
+        .await?;
+    row.full_cell_text(0)
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| anyhow::anyhow!("could not read the SQLite schema version"))
+}
+
+/// Whether a result that has rows may be kept: `before` is the schema
+/// version read before the query was prepared and `after` the one read
+/// when its rows were in. An empty result has no values to give away.
+fn keep_result(before: Option<i64>, after: i64, has_rows: bool) -> bool {
+    !has_rows || before.is_none_or(|b| b == after)
+}
+
+/// Whether a driver error is of the kind a changed schema causes: a column
+/// that is not there or does not decode as expected, a table or column that
+/// no longer exists, or SQLite's own "schema has changed" (SQLITE_SCHEMA,
+/// code 17). Overflow, syntax, constraint and interrupt errors are not.
+fn looks_like_schema_error(e: &anyhow::Error) -> bool {
+    use sqlx::Error as E;
+    match e.downcast_ref::<E>() {
+        Some(
+            E::ColumnIndexOutOfBounds { .. }
+            | E::ColumnNotFound(_)
+            | E::ColumnDecode { .. }
+            | E::Decode(_),
+        ) => true,
+        Some(E::Database(d)) => {
+            is_sqlite_schema_code(e)
+                || d.message().starts_with("no such column")
+                || d.message().starts_with("no such table")
+        }
+        _ => false,
+    }
+}
+
+/// SQLITE_SCHEMA: it can only mean the schema changed, whatever the version
+/// read afterwards says.
+fn is_sqlite_schema_code(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<sqlx::Error>(),
+        Some(sqlx::Error::Database(d)) if d.code().is_some_and(|c| c == "17")
+    )
+}
+
+/// SQLITE_SCHEMA from any statement of a run (also the ones that set it up)
+/// is reported as a schema change. Only on SQLite: code "17" means
+/// something else on other databases.
+fn name_schema_code<T>(sqlite: bool, r: Result<T>) -> Result<T> {
+    match r {
+        Err(e) if sqlite && is_sqlite_schema_code(&e) => Err(QueryError::SchemaChanged.into()),
+        r => r,
+    }
+}
+
+/// What `run_on` does after the first run of a query.
+enum FirstRun<T> {
+    /// This is the answer.
+    Done((Result<T>, bool)),
+    /// Run it once more.
+    Again,
+}
+
+/// Maps the first run's result and decides about the one retry: only a
+/// read, only after a schema change, and only on a connection that came
+/// back clean. A code 17 from a setup step (the schema refresh, the version
+/// read, `query_only`) is reported as a schema change but not retried,
+/// because those steps leave the connection unclean.
+fn after_first_run<T>(read_only: bool, sqlite: bool, first: (Result<T>, bool)) -> FirstRun<T> {
+    let first = (name_schema_code(sqlite, first.0), first.1);
+    if retry_wanted(read_only, &first.0, first.1) {
+        FirstRun::Again
+    } else {
+        FirstRun::Done(first)
+    }
+}
+
+/// The retry is the last run: its result is only mapped.
+fn after_second_run<T>(sqlite: bool, again: (Result<T>, bool)) -> (Result<T>, bool) {
+    (name_schema_code(sqlite, again.0), again.1)
+}
+
+/// A schema-like error stays what it is unless the schema version moved
+/// during the run (or it is SQLITE_SCHEMA), in which case it is reported as
+/// a schema change.
+fn remap_failure(e: anyhow::Error, before: i64, after: Option<i64>) -> anyhow::Error {
+    if is_sqlite_schema_code(&e) || schema_moved(before, after) {
+        QueryError::SchemaChanged.into()
+    } else {
+        e
+    }
+}
+
+/// Whether a finished run is run again: only a read, only after
+/// `SchemaChanged`, only when its connection came back clean. `run_on`
+/// calls this once, on the first run, so there is at most one more run.
+fn retry_wanted<T>(read_only: bool, first: &Result<T>, clean: bool) -> bool {
+    read_only
+        && clean
+        && matches!(
+            first,
+            Err(e) if matches!(e.downcast_ref::<QueryError>(), Some(QueryError::SchemaChanged))
+        )
+}
+
+/// Whether the schema version read after a failed run differs from the one
+/// read before it.
+fn schema_moved(before: i64, after: Option<i64>) -> bool {
+    after.is_some_and(|a| a != before)
+}
+
+/// Runs one query and collects its rows. On SQLite (`before` is set) a
+/// panic, or an error that looks like a schema or shape mismatch
+/// (`looks_like_schema_error`), while the schema changed under the query is
+/// reported as `SchemaChanged` (a read-only run only: `settle` is true
+/// there), and a result is dropped if the schema moved while it was read
+/// (`schema_stable`). Only schema-like errors and panics are remapped: any
+/// other error, and a panic or error with the schema unchanged, stays what
+/// it was. SQLITE_SCHEMA (code 17) is always a schema change.
+async fn collect_checked<DB>(
+    conn: &mut DB::Connection,
+    sql: &str,
+    binds: &[String],
+    limits: Limits,
+    before: Option<i64>,
+    settle: bool,
+) -> Result<Collected>
+where
+    DB: sqlx::Database,
+    DB::Row: CellText,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
+    for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+{
+    use futures_util::FutureExt;
+    let Some(b) = before else {
+        return collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
+    };
+    let ran = std::panic::AssertUnwindSafe(collect_capped(
+        bound::<DB>(sql, binds).fetch(&mut *conn),
+        limits,
+    ))
+    .catch_unwind()
+    .await;
+    match ran {
+        Ok(Ok(c)) => schema_stable::<DB>(&mut *conn, before, Ok(c)).await,
+        Ok(Err(e)) => {
+            if settle && looks_like_schema_error(&e) {
+                let after = sqlite_schema_version::<DB>(&mut *conn).await.ok();
+                return Err(remap_failure(e, b, after));
+            }
+            Err(e)
+        }
+        Err(panic) => {
+            let after = if settle {
+                sqlite_schema_version::<DB>(&mut *conn).await.ok()
+            } else {
+                None
+            };
+            if schema_moved(b, after) {
+                Err(QueryError::SchemaChanged.into())
+            } else {
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+}
+
+/// SQLite: drops a result whose schema changed during the query (see
+/// `keep_result`). Only results with rows are checked, so the user's own
+/// DDL in write mode, which returns none, is not undone by this.
+async fn schema_stable<DB>(
+    conn: &mut DB::Connection,
+    before: Option<i64>,
+    result: Result<Collected>,
+) -> Result<Collected>
+where
+    DB: sqlx::Database,
+    DB::Row: CellText,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+{
+    let Some(b) = before else { return result };
+    let Ok(c) = result else { return result };
+    if c.rows.is_empty() {
+        return Ok(c);
+    }
+    let after = sqlite_schema_version::<DB>(&mut *conn).await?;
+    if keep_result(Some(b), after, true) {
+        Ok(c)
+    } else {
+        Err(QueryError::SchemaChanged.into())
+    }
+}
+
 fn bound<'q, DB>(
     sql: &'q str,
     binds: &[String],
@@ -1271,6 +1545,7 @@ struct Limits {
 
 /// What `collect_capped` kept, already as display text.
 /// How `run_on` runs one query.
+#[derive(Clone)]
 struct RunOptions<'a> {
     read_only: bool,
     limits: Limits,
@@ -2266,5 +2541,263 @@ pub(crate) mod tests {
         assert!(f[0].message.contains("no runtime"));
         drop(rt);
         let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn a_result_with_rows_is_kept_only_if_the_schema_version_did_not_move() {
+        assert!(keep_result(Some(3), 3, true));
+        assert!(!keep_result(Some(3), 4, true));
+        // Nothing to give away in an empty result; not SQLite: no version.
+        assert!(keep_result(Some(3), 4, false));
+        assert!(keep_result(None, 4, true));
+    }
+
+    #[tokio::test]
+    async fn a_schema_change_during_the_query_drops_the_result() {
+        let (path, url) = temp_db_url("schema-moved");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        let other = Database::connect(&url).await.unwrap();
+        let mut conn = sqlite_pool(&db).acquire().await.unwrap();
+        let rows = || Collected {
+            columns: vec!["id".into()],
+            rows: vec![vec!["1".into()]],
+            rows_cut: false,
+            bytes_cut: false,
+            truncated_cells: 0,
+        };
+        let before = sqlite_schema_version::<sqlx::Sqlite>(&mut conn)
+            .await
+            .unwrap();
+        // Unchanged: kept.
+        let kept = schema_stable::<sqlx::Sqlite>(&mut conn, Some(before), Ok(rows())).await;
+        assert!(kept.is_ok());
+        // Another connection changes the schema "during the query".
+        other
+            .execute_query("ALTER TABLE t ADD COLUMN extra TEXT")
+            .await
+            .unwrap();
+        let moved = schema_stable::<sqlx::Sqlite>(&mut conn, Some(before), Ok(rows())).await;
+        let e = moved.err().expect("result dropped");
+        assert!(matches!(
+            e.downcast_ref::<QueryError>(),
+            Some(QueryError::SchemaChanged)
+        ));
+        // An empty result passes whatever happened.
+        let empty = Collected {
+            rows: vec![],
+            ..rows()
+        };
+        assert!(
+            schema_stable::<sqlx::Sqlite>(&mut conn, Some(before), Ok(empty))
+                .await
+                .is_ok()
+        );
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_failure_counts_as_a_schema_change_only_if_the_version_moved() {
+        assert!(schema_moved(3, Some(4)));
+        assert!(!schema_moved(3, Some(3)));
+        assert!(!schema_moved(3, None));
+    }
+
+    fn changed() -> Result<Collected> {
+        Err(QueryError::SchemaChanged.into())
+    }
+
+    #[test]
+    fn only_a_clean_read_that_met_a_schema_change_is_run_again() {
+        assert!(retry_wanted(true, &changed(), true));
+        // Never a write, never on a connection that is not clean.
+        assert!(!retry_wanted(false, &changed(), true));
+        assert!(!retry_wanted(true, &changed(), false));
+        // Other errors and results are not run again.
+        assert!(!retry_wanted::<u8>(
+            true,
+            &Err(QueryError::Busy.into()),
+            true
+        ));
+        assert!(!retry_wanted::<u8>(true, &Err(anyhow::anyhow!("x")), true));
+    }
+
+    #[test]
+    fn only_schema_like_errors_are_remapped_and_only_if_the_version_moved() {
+        let shape: anyhow::Error = sqlx::Error::ColumnIndexOutOfBounds { index: 4, len: 4 }.into();
+        assert!(looks_like_schema_error(&shape));
+        let other: anyhow::Error = sqlx::Error::Protocol("integer overflow".into()).into();
+        assert!(!looks_like_schema_error(&other));
+        assert!(!looks_like_schema_error(&anyhow::anyhow!("boom")));
+        // Moved: reported as a schema change. Not moved: its own error.
+        let e = remap_failure(shape, 3, Some(4));
+        assert!(matches!(
+            e.downcast_ref::<QueryError>(),
+            Some(QueryError::SchemaChanged)
+        ));
+        let e = remap_failure(other, 3, Some(3));
+        assert!(e.downcast_ref::<QueryError>().is_none());
+        assert!(e.downcast_ref::<sqlx::Error>().is_some());
+    }
+
+    #[derive(Debug)]
+    struct Stub(&'static str, Option<&'static str>);
+    impl std::fmt::Display for Stub {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Stub {}
+    impl sqlx::error::DatabaseError for Stub {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.1.map(Into::into)
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+    fn db_err(msg: &'static str, code: Option<&'static str>) -> anyhow::Error {
+        sqlx::Error::Database(Box::new(Stub(msg, code))).into()
+    }
+
+    #[test]
+    fn each_kind_of_schema_error_is_recognised_and_others_are_not() {
+        let boxed = || -> Box<dyn std::error::Error + Send + Sync> { "x".into() };
+        assert!(looks_like_schema_error(
+            &sqlx::Error::Decode(boxed()).into()
+        ));
+        assert!(looks_like_schema_error(
+            &sqlx::Error::ColumnDecode {
+                index: "0".into(),
+                source: boxed()
+            }
+            .into()
+        ));
+        assert!(looks_like_schema_error(
+            &sqlx::Error::ColumnNotFound("a".into()).into()
+        ));
+        assert!(looks_like_schema_error(&db_err("x", Some("17"))));
+        assert!(!looks_like_schema_error(&db_err("x", Some("18"))));
+        assert!(looks_like_schema_error(&db_err(
+            "no such table: u",
+            Some("1")
+        )));
+        assert!(looks_like_schema_error(&db_err(
+            "no such column: n",
+            Some("1")
+        )));
+        assert!(!looks_like_schema_error(&db_err(
+            "integer overflow",
+            Some("1")
+        )));
+        assert!(!looks_like_schema_error(&db_err("syntax error", None)));
+    }
+
+    #[tokio::test]
+    async fn real_sqlite_missing_table_and_column_errors_are_recognised() {
+        let (path, url) = temp_db_url("noexist");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER)")
+            .await
+            .unwrap();
+        let e = db.execute_query("SELECT * FROM nope").await.unwrap_err();
+        assert!(looks_like_schema_error(&e), "{e:#}");
+        let e = db.execute_query("SELECT zzz FROM t").await.unwrap_err();
+        assert!(looks_like_schema_error(&e), "{e:#}");
+        let e = db.execute_query("SELEC 1").await.unwrap_err();
+        assert!(!looks_like_schema_error(&e), "{e:#}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sqlite_schema_code_is_a_schema_change_even_if_the_version_did_not_move() {
+        for after in [Some(3), None, Some(4)] {
+            let e = remap_failure(db_err("database schema has changed", Some("17")), 3, after);
+            assert!(matches!(
+                e.downcast_ref::<QueryError>(),
+                Some(QueryError::SchemaChanged)
+            ));
+        }
+        let e = remap_failure(db_err("integer overflow", Some("1")), 3, Some(3));
+        assert!(e.downcast_ref::<QueryError>().is_none());
+    }
+
+    #[test]
+    fn sqlite_schema_code_from_any_statement_becomes_a_schema_change() {
+        let r: Result<()> = Err(db_err("database schema has changed", Some("17")));
+        let e = name_schema_code(true, r).unwrap_err();
+        assert!(matches!(
+            e.downcast_ref::<QueryError>(),
+            Some(QueryError::SchemaChanged)
+        ));
+        let r: Result<()> = Err(db_err("integer overflow", Some("1")));
+        assert!(name_schema_code(true, r)
+            .unwrap_err()
+            .downcast_ref::<QueryError>()
+            .is_none());
+        assert!(name_schema_code(true, Ok(1)).is_ok());
+    }
+
+    fn is_changed<T>(r: &Result<T>) -> bool {
+        matches!(
+            r.as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<QueryError>()),
+            Some(QueryError::SchemaChanged)
+        )
+    }
+    fn raw17() -> Result<u8> {
+        Err(db_err("database schema has changed", Some("17")))
+    }
+
+    #[test]
+    fn run_on_maps_a_raw_code_17_from_the_first_run_and_retries_a_clean_read() {
+        // A clean read: mapped, and run again.
+        assert!(matches!(
+            after_first_run(true, true, (raw17(), true)),
+            FirstRun::Again
+        ));
+        // Setup steps leave the connection unclean: mapped, not retried.
+        match after_first_run(true, true, (raw17(), false)) {
+            FirstRun::Done((r, clean)) => assert!(is_changed(&r) && !clean),
+            FirstRun::Again => panic!("retried an unclean connection"),
+        }
+        // A write: mapped, never retried.
+        match after_first_run(false, true, (raw17(), true)) {
+            FirstRun::Done((r, _)) => assert!(is_changed(&r)),
+            FirstRun::Again => panic!("retried a write"),
+        }
+        // Not SQLite: code 17 is not ours to map.
+        match after_first_run(true, false, (raw17(), true)) {
+            FirstRun::Done((r, _)) => assert!(!is_changed(&r)),
+            FirstRun::Again => panic!("retried a non-SQLite error"),
+        }
+        // Success is left alone.
+        assert!(matches!(
+            after_first_run(true, true, (Ok(1u8), true)),
+            FirstRun::Done((Ok(1), true))
+        ));
+    }
+
+    #[test]
+    fn run_on_maps_a_raw_code_17_from_the_retry_too() {
+        let (r, clean) = after_second_run(true, (raw17(), true));
+        assert!(is_changed(&r) && clean);
+        let (r, _) = after_second_run(true, (Ok(2u8), true));
+        assert!(r.is_ok());
     }
 }

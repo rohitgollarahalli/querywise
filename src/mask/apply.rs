@@ -134,6 +134,16 @@ pub enum Outcome {
     Mismatch,
 }
 
+/// Whether `plan` can be applied to a result with these column names: the
+/// number and the names of the plain columns are what the plan expects. When
+/// not, the schema the plan came from is out of date.
+pub fn fits(plan: &Plan, cfg: &MaskConfig, columns: &[String]) -> bool {
+    match &plan.mode {
+        PlanMode::Segs(segs) => per_column(segs, cfg, columns).is_some(),
+        _ => true,
+    }
+}
+
 /// Masks `result` in place as `plan` says.
 pub fn apply(
     plan: &Plan,

@@ -29,6 +29,9 @@ pub const DEFAULT_MCP_MAX_CELL_BYTES: usize = 8 * 1024;
 /// Most bytes of cell text one result keeps, and of any tool reply.
 pub const DEFAULT_MCP_MAX_RESULT_BYTES: usize = 128 * 1024;
 
+/// Seconds a schema read is reused by default.
+pub const DEFAULT_MCP_SCHEMA_CACHE_SECS: u64 = 60;
+
 /// Highest values `[mcp]` accepts. A config above them is refused at start,
 /// so a typo cannot turn the caps off.
 pub const MAX_MCP_MAX_ROWS: usize = 10_000;
@@ -174,5 +177,9 @@ async fn build(conn_url: &str, secrets: Vec<String>) -> Result<QwServer> {
         max_reply_bytes: config.resolved_mcp_max_result_bytes(),
         timeout,
     };
-    Ok(QwServer::new(Arc::new(gate), limits, secrets))
+    Ok(
+        QwServer::new(Arc::new(gate), limits, secrets).with_schema_cache(
+            std::time::Duration::from_secs(config.resolved_mcp_schema_cache_secs()),
+        ),
+    )
 }

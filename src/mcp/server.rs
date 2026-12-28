@@ -166,6 +166,9 @@ pub struct QwServer {
     waiting: Arc<Semaphore>,
     limits: Limits,
     secrets: Arc<Vec<String>>,
+    /// How long a schema read is reused by `list_tables` and
+    /// `describe_table`. Zero: every call reads the schema.
+    schema_cache: Duration,
     /// Turns true when the client closed stdin: calls still running are
     /// cancelled, since nobody can read their replies.
     input_closed: Option<tokio::sync::watch::Receiver<bool>>,
@@ -208,8 +211,16 @@ impl QwServer {
             waiting: Arc::new(Semaphore::new(WAITING)),
             limits,
             secrets: Arc::new(secrets),
+            schema_cache: Duration::ZERO,
             input_closed: None,
         }
+    }
+
+    /// Reuses a schema read for `window` (`[mcp] schema_cache_secs`). Zero
+    /// turns the cache off, which is also the default of `new`.
+    pub fn with_schema_cache(mut self, window: Duration) -> Self {
+        self.schema_cache = window;
+        self
     }
 
     /// Cancels calls (as if the client had cancelled them) once `closed`
@@ -326,12 +337,10 @@ impl QwServer {
     ) -> Result<SchemaInfo, ToolFail> {
         let gate = self.gate.clone();
         let g = gate.clone();
-        let out = Task::spawn(
-            slot,
-            gate,
-            text,
-            move || async move { g.schema_as(WHO).await },
-        )
+        let max_age = self.schema_cache;
+        let out = Task::spawn(slot, gate, text, move || async move {
+            g.schema_cached_as(WHO, max_age).await
+        })
         .await;
         out.map_err(|e| self.fail(&e))
     }
