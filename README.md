@@ -150,6 +150,9 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 | `:bookmarks` | List bookmarks |
 | `:run <label or number>` | Load a bookmark into the input box |
 | `:unbookmark <label>` | Remove a bookmark |
+| `:export <path>` | Write the result on screen to a file; the format comes from the extension: `.csv`, `.json` or `.tsv`. `~` is expanded. Refuses to overwrite an existing file; `:export! <path>` replaces it |
+
+`:export` writes exactly what the Results panel shows: masked columns stay masked, and it is refused while masks are off (`Ctrl+U`), like `Ctrl+E`. New files are created with mode 0600 on Unix. CSV and TSV follow the `-e --format` rules (NULL is an empty CSV field); JSON is an array of objects keyed by column name, with every value a string (or `null`) so big numbers stay exact, and it refuses duplicate column names. Nothing goes to the AI provider. Errors show in the status line.
 
 Follow-up questions build on your earlier questions and the SQL they produced ("now only the ones from Canada").
 

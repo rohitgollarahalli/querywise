@@ -82,6 +82,8 @@ pub struct App {
     pub result_truncated_cells: usize,
     /// The last result was cut by `max_result_bytes`.
     pub result_bytes_truncated: bool,
+    /// Which result cells are SQL NULL (see `QueryResult::null_cells`); kept for `:export`.
+    pub result_null_cells: Vec<Vec<bool>>,
     pub chat_messages: Vec<ChatMessage>,
     pub selected_table: usize,
     pub result_scroll: usize,
@@ -229,6 +231,7 @@ impl App {
             result_info: String::new(),
             result_truncated_cells: 0,
             result_bytes_truncated: false,
+            result_null_cells: Vec::new(),
             chat_messages,
             selected_table: 0,
             result_scroll: 0,
@@ -452,6 +455,7 @@ impl App {
                 self.result_bytes_truncated = result.bytes_truncated;
                 self.result_columns = result.columns;
                 self.result_rows = result.rows;
+                self.result_null_cells = result.null_cells;
                 self.result_info = info;
                 self.result_scroll = 0;
             }
@@ -970,6 +974,15 @@ impl App {
             return self.handle_explain(target);
         }
 
+        // :export! must be tried first only for clarity; `command_arg` already
+        // keeps `:export!` apart from `:export`.
+        if let Some(rest) = command_arg(&input, ":export!") {
+            return self.handle_export(rest, true);
+        }
+        if let Some(rest) = command_arg(&input, ":export") {
+            return self.handle_export(rest, false);
+        }
+
         // Handle :plan, :bookmark, :bookmarks, :unbookmark and :run commands
         if let Some(rest) = command_arg(&input, ":plan") {
             return self.handle_plan(rest);
@@ -1158,6 +1171,7 @@ impl App {
                 self.result_scroll = 0;
                 self.result_truncated_cells = 0;
                 self.result_bytes_truncated = false;
+                self.result_null_cells.clear();
                 self.status = format!("Masks {}", if off { "OFF" } else { "ON" });
                 let note = if off {
                     "Masks OFF: you see real values. They are still hidden from the AI \
@@ -1208,7 +1222,7 @@ impl App {
 
         self.status = export_status(
             self.result_rows.len(),
-            &filename,
+            &format!("~/{filename}"),
             self.result_truncated_cells,
             self.result_bytes_truncated,
         );
@@ -1216,6 +1230,72 @@ impl App {
             role: "info".to_string(),
             content: format!("Exported to {}", path.display()),
         });
+    }
+
+    /// `:export <path>` / `:export! <path>`: writes the result on screen to a
+    /// file. The format comes from the extension (.csv, .json, .tsv). Errors
+    /// go to the status line and the chat, never a panic.
+    fn handle_export(&mut self, arg: &str, overwrite: bool) {
+        if let Err(msg) = self.export_to(arg, overwrite) {
+            self.status = msg.clone();
+            self.error(msg);
+        } else {
+            let status = self.status.clone();
+            self.info(status);
+        }
+    }
+
+    fn export_to(&mut self, arg: &str, overwrite: bool) -> std::result::Result<(), String> {
+        let cmd = if overwrite { ":export!" } else { ":export" };
+        if arg.is_empty() {
+            return Err(format!("Usage: {cmd} <path>.csv|.json|.tsv"));
+        }
+        let format = export_format(arg).ok_or_else(|| {
+            format!("Cannot export to {arg}: the extension must be .csv, .json or .tsv")
+        })?;
+        if self.result_columns.is_empty() {
+            return Err("Nothing to export".to_string());
+        }
+        if self.db.masks_off() {
+            return Err(
+                "Export refused: masks are off, so the result holds real values. Press Ctrl+U \
+                 to turn masks on, run the query again, then export."
+                    .to_string(),
+            );
+        }
+        let path = expand_tilde(arg);
+        let result = crate::db::QueryResult {
+            columns: self.result_columns.clone(),
+            rows: self.result_rows.clone(),
+            row_count: self.result_rows.len(),
+            execution_time_ms: 0,
+            truncated: false,
+            bytes_truncated: self.result_bytes_truncated,
+            truncated_cells: self.result_truncated_cells,
+            masked_columns: Vec::new(),
+            null_cells: self.result_null_cells.clone(),
+        };
+        // Render first, so a refused result (duplicate JSON keys) leaves no
+        // empty file behind.
+        let body =
+            crate::output::render(&result, format).map_err(|e| format!("Export failed: {e}"))?;
+        write_export_file(&path, &body, overwrite).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} already exists; use :export! {arg} to overwrite it",
+                    path.display()
+                )
+            } else {
+                format!("Export to {} failed: {e}", path.display())
+            }
+        })?;
+        self.status = export_status(
+            self.result_rows.len(),
+            &path.display().to_string(),
+            self.result_truncated_cells,
+            self.result_bytes_truncated,
+        );
+        Ok(())
     }
 
     fn cycle_panel(&mut self) {
@@ -1283,6 +1363,54 @@ fn command_arg<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+/// The export format for `path`, from its extension (any letter case).
+fn export_format(path: &str) -> Option<crate::output::OutputFormat> {
+    use crate::output::OutputFormat;
+    match Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "csv" => Some(OutputFormat::Csv),
+        "json" => Some(OutputFormat::Json),
+        "tsv" => Some(OutputFormat::Tsv),
+        _ => None,
+    }
+}
+
+/// Expands a leading `~` (alone or before `/`) to the home directory.
+fn expand_tilde(path: &str) -> std::path::PathBuf {
+    let home = dirs::home_dir();
+    match (path, home) {
+        ("~", Some(h)) => h,
+        (p, Some(h)) if p.starts_with("~/") => h.join(&p[2..]),
+        (p, _) => std::path::PathBuf::from(p),
+    }
+}
+
+/// Writes `body` to `path`. Without `overwrite` it fails with `AlreadyExists`
+/// if the file is there (checked atomically). A new file gets mode 0600 on
+/// unix: the result may hold sensitive data.
+fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(body.as_bytes())?;
+    f.flush()
 }
 
 fn write_csv(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<()> {
@@ -1360,8 +1488,8 @@ fn redact_url(url: &str) -> String {
 /// The status line after a CSV export. It says so when the export holds
 /// shortened cells or a result cut at the size cap, so nobody takes it for
 /// the full data.
-fn export_status(rows: usize, filename: &str, cut_cells: usize, bytes_cut: bool) -> String {
-    let mut s = format!("Exported {rows} rows to ~/{filename}");
+fn export_status(rows: usize, location: &str, cut_cells: usize, bytes_cut: bool) -> String {
+    let mut s = format!("Exported {rows} rows to {location}");
     if cut_cells > 0 {
         s.push_str(&format!(
             " ({cut_cells} {} shortened by max_cell_bytes; raise it to export full values)",
@@ -1448,16 +1576,16 @@ mod tests {
     #[test]
     fn export_status_warns_about_cut_data() {
         assert_eq!(
-            export_status(3, "a.csv", 0, false),
+            export_status(3, "~/a.csv", 0, false),
             "Exported 3 rows to ~/a.csv"
         );
-        let s = export_status(3, "a.csv", 2, false);
+        let s = export_status(3, "~/a.csv", 2, false);
         assert!(
             s.contains("2 cells were shortened by max_cell_bytes"),
             "{s}"
         );
-        assert!(export_status(3, "a.csv", 1, false).contains("1 cell was shortened"));
-        assert!(export_status(3, "a.csv", 0, true).contains("max_result_bytes"));
+        assert!(export_status(3, "~/a.csv", 1, false).contains("1 cell was shortened"));
+        assert!(export_status(3, "~/a.csv", 0, true).contains("max_result_bytes"));
     }
 
     #[tokio::test]
@@ -1908,6 +2036,171 @@ mod tests {
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
         assert!(last.content.starts_with("Export to "), "{}", last.content);
+    }
+
+    fn export_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("qw-81-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    async fn export_app() -> App {
+        let mut app = test_app().await;
+        app.result_columns = vec!["id".to_string(), "full name".to_string()];
+        app.result_rows = vec![
+            vec!["1".to_string(), "Ann, \"A\"".to_string()],
+            vec!["2".to_string(), "NULL".to_string()],
+        ];
+        app.result_null_cells = vec![vec![false, false], vec![false, true]];
+        app
+    }
+
+    #[tokio::test]
+    async fn export_command_picks_format_by_extension() {
+        let dir = export_dir("fmt");
+        let mut app = export_app().await;
+        let csv = dir.join("a.CSV");
+        app.query_input
+            .set_text(format!(":export {}", csv.display()));
+        app.submit();
+        assert!(
+            app.status.starts_with("Exported 2 rows to "),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            std::fs::read_to_string(&csv).unwrap(),
+            "id,full name\n1,\"Ann, \"\"A\"\"\"\n2,\n"
+        );
+        let json = dir.join("a.json");
+        app.query_input
+            .set_text(format!(":export {}", json.display()));
+        app.submit();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert_eq!(v[0]["full name"], "Ann, \"A\"");
+        assert!(v[1]["full name"].is_null());
+        let tsv = dir.join("a.tsv");
+        app.query_input
+            .set_text(format!(":export {}", tsv.display()));
+        app.submit();
+        assert!(std::fs::read_to_string(&tsv)
+            .unwrap()
+            .starts_with("id\tfull name\n1\t"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_command_errors_stay_in_the_status_line() {
+        let dir = export_dir("err");
+        let mut app = export_app().await;
+        for (input, want) in [
+            (":export".to_string(), "Usage"),
+            (format!(":export {}/a.txt", dir.display()), "extension"),
+            (format!(":export {}/noext", dir.display()), "extension"),
+            (
+                format!(":export {}/no/such/dir/a.csv", dir.display()),
+                "failed",
+            ),
+        ] {
+            app.query_input.set_text(&input);
+            app.submit();
+            assert!(app.status.contains(want), "{input}: {}", app.status);
+            assert_eq!(app.chat_messages.last().unwrap().role, "error");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let mut empty = test_app().await;
+        empty
+            .query_input
+            .set_text(format!(":export {}/a.csv", dir.display()));
+        empty.submit();
+        assert_eq!(empty.status, "Nothing to export");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_refuses_to_overwrite_unless_bang() {
+        let dir = export_dir("ow");
+        let mut app = export_app().await;
+        let f = dir.join("a.csv");
+        std::fs::write(&f, "keep").unwrap();
+        app.query_input.set_text(format!(":export {}", f.display()));
+        app.submit();
+        assert!(app.status.contains("already exists"), "{}", app.status);
+        assert!(app.status.contains(":export!"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "keep");
+        app.query_input
+            .set_text(format!(":export! {}", f.display()));
+        app.submit();
+        assert!(app.status.starts_with("Exported 2 rows"), "{}", app.status);
+        assert!(std::fs::read_to_string(&f).unwrap().starts_with("id,"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_creates_the_file_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = export_dir("perm");
+        let mut app = export_app().await;
+        let f = dir.join("a.json");
+        app.query_input.set_text(format!(":export {}", f.display()));
+        app.submit();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_json_with_duplicate_columns_leaves_no_file() {
+        let dir = export_dir("dup");
+        let mut app = export_app().await;
+        app.result_columns = vec!["a".to_string(), "a".to_string()];
+        let f = dir.join("a.json");
+        app.query_input.set_text(format!(":export {}", f.display()));
+        app.submit();
+        assert!(app.status.contains("duplicate column"), "{}", app.status);
+        assert!(!f.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expand_tilde_only_at_the_start() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~/x.csv"), home.join("x.csv"));
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(
+            expand_tilde("a/~/x.csv"),
+            std::path::PathBuf::from("a/~/x.csv")
+        );
+        assert_eq!(expand_tilde("~bob/x"), std::path::PathBuf::from("~bob/x"));
+    }
+
+    #[tokio::test]
+    async fn export_command_keeps_masks_and_refuses_when_masks_off() {
+        let dir = export_dir("mask");
+        let mut app = masked_app().await;
+        app.query_input.set_text("SELECT id, name FROM t");
+        app.submit_query().await.unwrap();
+        let f = dir.join("m.csv");
+        app.query_input.set_text(format!(":export {}", f.display()));
+        app.submit();
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            text.contains("***") && !text.contains("secret-name"),
+            "{text}"
+        );
+        app.toggle_masks();
+        app.query_input.set_text("SELECT id, name FROM t");
+        app.submit_query().await.unwrap();
+        let g = dir.join("g.csv");
+        app.query_input.set_text(format!(":export {}", g.display()));
+        app.submit();
+        assert!(app.status.contains("refused"), "{}", app.status);
+        assert!(!g.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
