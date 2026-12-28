@@ -4,7 +4,7 @@
 //! config directory so they can quickly reconnect without retyping URLs.
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,9 +19,9 @@ pub struct SavedConnection {
     /// Database type inferred from the URL scheme
     pub db_type: String,
     /// When this connection was first saved
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When this connection was last used
-    pub last_used: Option<DateTime<Utc>>,
+    pub last_used: Option<Timestamp>,
     /// Number of times this connection has been used
     pub use_count: u64,
 }
@@ -55,7 +55,7 @@ impl ConnectionManager {
                 name: name.to_string(),
                 url: url.to_string(),
                 db_type: db_type.clone(),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 last_used: None,
                 use_count: 0,
             });
@@ -67,7 +67,7 @@ impl ConnectionManager {
     /// Record that a connection was used (updates last_used and use_count).
     pub fn record_use(&mut self, name: &str) -> Result<()> {
         if let Some(conn) = self.connections.get_mut(name) {
-            conn.last_used = Some(Utc::now());
+            conn.last_used = Some(Timestamp::now());
             conn.use_count += 1;
             self.persist()?;
         }

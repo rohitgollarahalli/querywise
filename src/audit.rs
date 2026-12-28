@@ -2,7 +2,7 @@
 //! refusal. The record has no field for result values, so a value can never
 //! reach the file.
 
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -113,6 +113,13 @@ pub fn new_id() -> String {
     )
 }
 
+/// Now as UTC RFC 3339 with milliseconds, e.g. `2026-12-28T19:53:10.521Z`.
+fn rfc3339_millis_now() -> String {
+    Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
 impl AuditRecord {
     /// A record for a statement that has not run yet (decision "ran" until
     /// changed), with a fresh `id`.
@@ -126,7 +133,7 @@ impl AuditRecord {
             None => (None, false),
         };
         Self {
-            ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            ts: rfc3339_millis_now(),
             id: new_id(),
             who: who.to_string(),
             request,
@@ -154,7 +161,7 @@ impl AuditRecord {
     /// request and sql, fresh time, decision "ran" until changed.
     pub fn result_of(started: &AuditRecord) -> Self {
         let mut rec = started.clone();
-        rec.ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        rec.ts = rfc3339_millis_now();
         rec.decision = "ran".to_string();
         rec
     }
@@ -586,6 +593,18 @@ pub fn format_line(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ts_keeps_the_millisecond_utc_format() {
+        let ts = rfc3339_millis_now();
+        let b = ts.as_bytes();
+        assert_eq!(ts.len(), 24, "{ts}");
+        assert!(
+            ts.ends_with('Z') && b[4] == b'-' && b[10] == b'T' && b[19] == b'.',
+            "{ts}"
+        );
+        assert!(ts.parse::<Timestamp>().is_ok());
+    }
+
     use super::*;
     use std::sync::{Arc, Mutex};
 

@@ -1,5 +1,4 @@
 use anyhow::Result;
-use chrono::Local;
 use crossterm::{
     cursor::Show,
     event::{self, Event, KeyCode, KeyModifiers},
@@ -887,7 +886,9 @@ impl App {
 
         let filename = format!(
             "querywise_export_{}.csv",
-            Local::now().format("%Y%m%d_%H%M%S")
+            jiff::Timestamp::now()
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y%m%d_%H%M%S")
         );
         let path = dir.join(&filename);
 
@@ -1522,7 +1523,7 @@ mod tests {
                 success: true,
                 row_count: 1,
                 execution_time_ms: 0,
-                timestamp: Local::now(),
+                timestamp: jiff::Timestamp::now(),
                 db_type: "sqlite".to_string(),
             })
             .unwrap();

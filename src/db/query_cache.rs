@@ -4,7 +4,7 @@
 /// Cache file never grows without bound.
 /// Atomic writes (temp -> rename) prevent corruption.
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,14 +18,14 @@ pub struct CacheEntry {
     pub rows: Vec<Vec<String>>,
     pub row_count: usize,
     pub execution_time_ms: u64,
-    pub cached_at: DateTime<Utc>,
+    pub cached_at: Timestamp,
     pub ttl_seconds: i64,
 }
 
 impl CacheEntry {
     pub fn is_expired(&self) -> bool {
-        let age = Utc::now().signed_duration_since(self.cached_at);
-        age > Duration::seconds(self.ttl_seconds)
+        let age = Timestamp::now().duration_since(self.cached_at);
+        age > SignedDuration::from_secs(self.ttl_seconds)
     }
 }
 
@@ -104,7 +104,7 @@ impl QueryCache {
                 rows,
                 row_count,
                 execution_time_ms,
-                cached_at: Utc::now(),
+                cached_at: Timestamp::now(),
                 ttl_seconds: self.ttl_seconds,
             },
         );

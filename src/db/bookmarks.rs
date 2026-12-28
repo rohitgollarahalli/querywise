@@ -7,7 +7,7 @@
 // Addresses GitHub issue #6.
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -25,11 +25,11 @@ pub struct Bookmark {
     /// Optional database/connection identifier
     pub database: Option<String>,
     /// When the bookmark was created
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// How many times the bookmark has been used
     pub use_count: u64,
     /// When it was last used
-    pub last_used: Option<DateTime<Utc>>,
+    pub last_used: Option<Timestamp>,
 }
 
 impl Bookmark {
@@ -38,7 +38,7 @@ impl Bookmark {
             label,
             query,
             database,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             use_count: 0,
             last_used: None,
         }
@@ -47,7 +47,7 @@ impl Bookmark {
     /// Record a use of this bookmark.
     pub fn record_use(&mut self) {
         self.use_count += 1;
-        self.last_used = Some(Utc::now());
+        self.last_used = Some(Timestamp::now());
     }
 }
 
@@ -92,7 +92,7 @@ impl BookmarkManager {
             match serde_json::from_str::<Vec<Bookmark>>(&data) {
                 Ok(saved) => manager.bookmarks = saved,
                 Err(e) => {
-                    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+                    let stamp = Timestamp::now().strftime("%Y%m%d%H%M%S");
                     // Never reuse a name: a second corrupt file in the same
                     // second must not replace the first backup.
                     let mut backup = PathBuf::new();
@@ -493,5 +493,31 @@ mod persistence_tests {
     fn empty_hint_names_the_real_command() {
         let lines = BookmarkManager::in_memory().format_list();
         assert!(lines[0].contains(":bookmark <label>"));
+    }
+
+    // Compatibility guard: bookmarks written by earlier releases keep loading
+    // and are written back in a format those releases can read.
+    #[test]
+    fn old_bookmarks_file_loads_and_resaves_same_instants() {
+        let dir = std::env::temp_dir().join(format!("qw-bm-compat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bookmarks.json");
+        let old = r#"[{"label":"a","query":"SELECT 1","database":null,
+            "created_at":"2026-03-01T04:00:15.123456789Z","use_count":2,
+            "last_used":"2026-03-02T10:00:00Z"}]"#;
+        std::fs::write(&path, old).unwrap();
+        let (mut mgr, warning) = BookmarkManager::load_from(path.clone()).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(mgr.count(), 1);
+        mgr.add("b".into(), "SELECT 2".into(), None).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let first = &raw[0];
+        let created = first["created_at"].as_str().unwrap();
+        assert_eq!(created, "2026-03-01T04:00:15.123456789Z");
+        assert_eq!(first["last_used"].as_str().unwrap(), "2026-03-02T10:00:00Z");
+        assert!(raw[1]["created_at"].as_str().unwrap().ends_with('Z'));
+        assert!(raw[1]["last_used"].is_null());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

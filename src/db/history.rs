@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Local};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ pub struct HistoryEntry {
     /// Execution time in milliseconds
     pub execution_time_ms: u64,
     /// Timestamp of execution
-    pub timestamp: DateTime<Local>,
+    pub timestamp: Timestamp,
     /// Database type this was run against
     pub db_type: String,
 }
@@ -239,7 +239,6 @@ impl QueryHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Local;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn temp_history_path(name: &str) -> PathBuf {
@@ -261,7 +260,7 @@ mod tests {
             success,
             row_count: 0,
             execution_time_ms: 10,
-            timestamp: Local::now(),
+            timestamp: Timestamp::now(),
             db_type: "sqlite".to_string(),
         }
     }
@@ -409,5 +408,49 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].input, "show users");
         assert_eq!(recent[0].sql, "SELECT * FROM users");
+    }
+
+    // Compatibility guard: history.json files written by earlier releases
+    // (timestamps from the old date library) must still load with the same
+    // instants, and what we write back must stay readable by those releases.
+    const FIXTURE: &str = include_str!("../../tests/fixtures/history_chrono.json");
+
+    fn instant_nanos(e: &HistoryEntry) -> i128 {
+        e.timestamp.as_nanosecond()
+    }
+
+    fn parse_nanos(s: &str) -> i128 {
+        s.parse::<Timestamp>().unwrap().as_nanosecond()
+    }
+
+    #[test]
+    fn old_history_file_loads_with_same_instants() {
+        let path = temp_history_path("compat");
+        std::fs::write(&path, FIXTURE).unwrap();
+        let h = QueryHistory::load_from(path);
+        assert_eq!(h.len(), 5, "every fixture entry must load");
+        let got: Vec<i128> = h.entries.iter().map(instant_nanos).collect();
+        assert_eq!(got[0], got[1]);
+        assert_eq!(got[1], got[2]);
+        assert_eq!(got[0], 1_772_337_615_123_456_789);
+        assert_eq!(got[3], 1_772_357_415_000_000_000);
+        assert_eq!(got[4] % 1_000_000_000, 699_361_478);
+    }
+
+    #[test]
+    fn resaved_history_is_still_rfc3339_with_same_instants() {
+        let path = temp_history_path("compat-resave");
+        std::fs::write(&path, FIXTURE).unwrap();
+        let mut h = QueryHistory::load_from(path.clone());
+        h.push(make_entry("one more", "SELECT 99", true)).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        for (new, old) in raw.as_array().unwrap().iter().zip(orig.as_array().unwrap()) {
+            let n = new["timestamp"].as_str().unwrap();
+            let o = old["timestamp"].as_str().unwrap();
+            assert_eq!(parse_nanos(n), parse_nanos(o), "{n} vs {o}");
+        }
+        assert_eq!(raw.as_array().unwrap().len(), 6);
     }
 }
