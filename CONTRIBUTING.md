@@ -99,6 +99,8 @@ cargo test                                 # all tests
 
 All three must pass before you open a PR. CI runs them automatically, plus a minimum-Rust-version build, `cargo deny`, and read-only tests against real PostgreSQL and MySQL.
 
+Hosted macOS runners sometimes wait in GitHub's queue until the job is cancelled, so CI also runs in full on `main` every Monday at 06:17 UTC. That run can go red without a code change when a new RustSec advisory lands.
+
 The PostgreSQL and MySQL tests skip unless you point them at a server you do not mind creating a table in. The quickest way is the `compose.yaml` in the repo root, which starts the same throwaway servers CI uses (needs Docker):
 
 ```bash

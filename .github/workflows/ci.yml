@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly full run on main (Monday 06:17 UTC): catches a macOS break that slipped in while a PR's
+  # macOS job was cancelled in the runner queue, and new RustSec advisories or gitleaks rules.
+  schedule:
+    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
