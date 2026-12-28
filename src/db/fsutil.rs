@@ -80,8 +80,10 @@ pub(crate) fn set_aside_corrupt(path: &Path, expected: &[u8]) -> Result<SetAside
 /// Identity of a file, to tell whether `path` was replaced.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 struct FileId {
+    /// dev+ino, plus size and mtime so a freed inode reused by a new file
+    /// does not compare equal.
     #[cfg(unix)]
-    dev_ino: (u64, u64),
+    dev_ino: (u64, u64, u64, i64, i64),
     #[cfg(not(unix))]
     len_mtime: (u64, Option<std::time::SystemTime>),
 }
@@ -92,7 +94,13 @@ impl FileId {
         {
             use std::os::unix::fs::MetadataExt;
             Self {
-                dev_ino: (meta.dev(), meta.ino()),
+                dev_ino: (
+                    meta.dev(),
+                    meta.ino(),
+                    meta.size(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                ),
             }
         }
         #[cfg(not(unix))]
