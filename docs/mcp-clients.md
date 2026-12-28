@@ -2,15 +2,15 @@
 
 `querywise mcp` is a normal MCP server that talks over stdin and stdout, so any client that can start a local command can use it. This page shows the config for Claude Desktop, Cursor, VS Code, Zed, Codex and Windsurf. For what the server does and what it refuses, see the [MCP server section of the README](../README.md#mcp-server).
 
-Every example below does the same thing: start `querywise mcp` and hand it a database. Swap in your own database, and read [Use a read-only role](#use-a-read-only-role) before you point it at anything you care about.
+Each example starts `querywise mcp` and hands it a database. Read [Use a read-only role](#use-a-read-only-role) before you point it at anything you care about.
 
 ## Before you start
 
 1. Install QueryWise (see [Install](../README.md#install)) and check that `querywise --version` works in a terminal.
-2. Run the server by hand once, to see that it starts: `querywise mcp --file /absolute/path/to/data.db`. It prints nothing and waits for a client. Press Ctrl+C to stop it.
+2. Run the server by hand once, to see that it starts: `querywise mcp --file /absolute/path/to/data.db`. It waits for a client and prints nothing to stdout (it may print config or mask warnings to stderr). Press Ctrl+C to stop it.
 3. Use absolute paths. A client does not start the server from your project folder, so `./data.db` may not resolve.
 
-If your database needs a password, put the URL in the `QUERYWISE_URL` environment variable instead of the arguments. A command-line argument shows up in the process list and in the client's config. Every example below uses `--file` to stay short; the `env` variant is shown once for each file format.
+If your database needs a password, put the URL in the `QUERYWISE_URL` environment variable instead of the arguments. That keeps the password out of the process list, but not out of the client's config file: an `env` value there is still plain text. The real protection is a read-only role with its own password (see [Use a read-only role](#use-a-read-only-role)), and not committing config files that hold a password. The examples below use `--file` to stay short, and each client section says how to pass `QUERYWISE_URL`.
 
 ## Claude Desktop
 
@@ -47,9 +47,31 @@ With a URL in the environment:
 
 Quit Claude Desktop completely and start it again after you save.
 
+Docs: https://modelcontextprotocol.io/quickstart/user
+
 ## Cursor
 
-Cursor reads `~/.cursor/mcp.json` for every project, or `.cursor/mcp.json` inside one project. If a server name is in both, the project file wins. The format is the same as Claude Desktop:
+Cursor reads `~/.cursor/mcp.json` for every project, or `.cursor/mcp.json` inside one project. Per Cursor's docs, the project file wins if a server name is in both. The format is the same as Claude Desktop, with `"type": "stdio"` added:
+
+```json
+{
+  "mcpServers": {
+    "mydb": {
+      "type": "stdio",
+      "command": "querywise",
+      "args": ["mcp", "--file", "/path/to/data.db"]
+    }
+  }
+}
+```
+
+For a URL, add `"env": { "QUERYWISE_URL": "postgres://..." }` to the server and drop `--file`. Do not commit a `.cursor/mcp.json` that holds a password.
+
+Docs: https://cursor.com/docs/mcp
+
+## VS Code
+
+For new setups, VS Code's docs say to use the Copilot files: `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mcp-config.json` if you set that variable) for every project, or `.mcp.json` in the workspace root for one project. Both use the `mcpServers` key:
 
 ```json
 {
@@ -62,25 +84,11 @@ Cursor reads `~/.cursor/mcp.json` for every project, or `.cursor/mcp.json` insid
 }
 ```
 
-Put the database URL in `env` as shown for Claude Desktop. Do not commit a `.cursor/mcp.json` that holds a password.
+For a URL, add `"env": { "QUERYWISE_URL": "postgres://..." }` as in the Claude Desktop example. If you add a server with MCP: Add Server and want it written to the workspace-root `.mcp.json`, turn on the experimental `chat.mcp.workspaceRootConfig.enabled` setting first. A `.mcp.json` you write by hand is picked up without it.
 
-## VS Code
+`.vscode/mcp.json` and the user-profile `mcp.json` (top-level key `servers`) are the older, editor-managed formats, and VS Code's docs mark them deprecated. Only those two support `inputs` (prompt for the password at start) and `envFile` (read variables from a file); the Copilot files support neither.
 
-VS Code (with Copilot Chat) reads `.vscode/mcp.json` in a workspace. Note that the top-level key is `servers`, not `mcpServers`, and that it wants a `type`:
-
-```json
-{
-  "servers": {
-    "mydb": {
-      "type": "stdio",
-      "command": "querywise",
-      "args": ["mcp", "--file", "/path/to/data.db"]
-    }
-  }
-}
-```
-
-There is also a user-profile `mcp.json` that works across workspaces; VS Code's docs do not give its exact path on the page this guide was checked against, so look for it through the MCP entries in the command palette. VS Code's docs mark this `servers` format as the older one and point newer setups to `.mcp.json` at the workspace root with an `mcpServers` key, so if one format is not picked up in your version, try the other.
+Docs: https://code.visualstudio.com/docs/agents/reference/mcp-configuration
 
 ## Zed
 
@@ -98,7 +106,9 @@ Zed calls MCP servers "context servers". Open the settings file with the `zed: o
 }
 ```
 
-To check it, open Settings, then AI, then MCP Servers. A green dot next to the name means the server is running. Put `QUERYWISE_URL` in `env` for a URL.
+To check it, open Settings, then AI, then MCP Servers. A green dot next to the name means the server is running. For a URL, put `QUERYWISE_URL` in `env` and drop `--file`.
+
+Docs: https://zed.dev/docs/ai/mcp
 
 ## Codex
 
@@ -125,12 +135,21 @@ You can also add the server from the command line:
 
 ```bash
 codex mcp add mydb -- querywise mcp --file /path/to/data.db
+codex mcp add mydb --env QUERYWISE_URL=postgres://... -- querywise mcp
 codex mcp list
 ```
 
+Docs: https://learn.chatgpt.com/docs/extend/mcp?surface=cli
+
 ## Windsurf
 
-Windsurf uses the Claude Desktop format. Its docs name two places for the config file, so the safest way is to use the "Open MCP config file" action in Cascade, which opens the file your install actually reads. Currently the docs list `~/.config/devin/mcp_config.json` on macOS and Linux and `%AppData%/devin/mcp_config.json` on Windows, with `~/.codeium/windsurf/mcp_config.json` for the editor's own discovery.
+Windsurf's MCP docs now live at docs.devin.ai. The config files are:
+
+- `~/.config/devin/mcp_config.json` for your user
+- `.devin/mcp_config.json` in a project (meant to be checked in, so keep passwords out of it)
+- `.devin/mcp_config.local.json` for a local override that is gitignored
+
+To open the file from the app, go to Customize, then MCPs, find the server under "This computer" and open its config file. The format is `mcpServers`, with `env` for environment variables:
 
 ```json
 {
@@ -143,9 +162,13 @@ Windsurf uses the Claude Desktop format. Its docs name two places for the config
 }
 ```
 
+For a URL, add `"env": { "QUERYWISE_URL": "postgres://..." }`, which is the right place for it in the gitignored local file.
+
+Docs: https://docs.devin.ai/desktop/cascade/mcp
+
 ## Use a read-only role
 
-QueryWise's MCP server never writes, and it checks every statement before it runs. Still, the README is clear that a read-only database role is the real boundary and the server's checks are a second layer. Give the agent a role that cannot write in the first place.
+QueryWise's MCP server never writes, and it checks every statement before it runs. The README is clear that a read-only database role is the real boundary and the server's checks are a second layer. Give the agent a role that cannot write in the first place. These are short examples; `'change-me'` is a placeholder, so pick your own password (typing it here puts it in your shell or SQL history).
 
 PostgreSQL:
 
@@ -154,17 +177,21 @@ CREATE ROLE querywise_ro LOGIN PASSWORD 'change-me';
 GRANT CONNECT ON DATABASE mydb TO querywise_ro;
 GRANT USAGE ON SCHEMA public TO querywise_ro;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO querywise_ro;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO querywise_ro;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA public GRANT SELECT ON TABLES TO querywise_ro;
 ```
+
+Replace `app_owner` with the role that creates your tables. The default-privileges line only covers tables created by that role. Other schemas need their own `USAGE` and `SELECT` grants. As an extra layer you can add `ALTER ROLE querywise_ro SET default_transaction_read_only = on;`, but a session can switch it back, so it does not replace the grants above.
 
 MySQL and MariaDB:
 
 ```sql
-CREATE USER 'querywise_ro'@'%' IDENTIFIED BY 'change-me';
-GRANT SELECT ON mydb.* TO 'querywise_ro'@'%';
+CREATE USER 'querywise_ro'@'localhost' IDENTIFIED BY 'change-me';
+GRANT SELECT ON mydb.* TO 'querywise_ro'@'localhost';
 ```
 
-SQLite has no roles. Make a copy of the file and point the server at the copy, or put the file somewhere the client's user cannot write to.
+Use `'localhost'` when the database runs on the same machine, or the specific host or address QueryWise connects from. `'%'` allows any host, so use it only when the database is behind a firewall and the connecting address changes.
+
+SQLite has no roles, and QueryWise runs as the same OS user as your client, so putting the file where the client "can't write" does not work. Either make the file read-only with OS permissions (`chmod 444 data.db`), or point the server at a copy. A copy goes stale, and if the database uses WAL mode, copy the `-wal` and `-shm` files with it. In JSON, write Windows paths with doubled backslashes: `"C:\\data\\app.db"`.
 
 Then use that role in the URL: `postgres://querywise_ro:change-me@localhost/mydb`. Masking rules and row caps are set in `config.toml`, not in the client config (see [Masking sensitive columns](../README.md#masking-sensitive-columns) and [Configuration](../README.md#configuration)).
 
@@ -178,8 +205,8 @@ Then use that role in the URL: `postgres://querywise_ro:change-me@localhost/mydb
 
 - Claude Desktop writes it to `mcp-server-<name>.log` (plus a general `mcp.log`) in `~/Library/Logs/Claude` on macOS, `%APPDATA%\Claude\logs` on Windows and `~/.config/Claude/logs` on Linux.
 - VS Code: run MCP: List Servers, pick the server, then Show Output.
-- For the other clients, check their MCP settings page for a server status or log view; this guide does not list a path for them.
+- For the other clients, check their MCP settings page for a server status or log view.
 
-**The server exits right away.** It refuses to start, with the reason on stderr, when `config.toml` cannot be used, the URL is not postgres, mysql or sqlite, the connection fails, or the audit log cannot be opened. Run the same command in a terminal to read the message. Do not pass `--allow-writes`: the MCP server has no such flag.
+**The server exits right away.** It refuses to start, with the reason on stderr. For example: `config.toml` cannot be used, the mask rules do not resolve, the URL is not postgres, mysql or sqlite, the connection fails, the audit log cannot be opened, or the schema cannot be read. Run the same command in a terminal to read the message. Do not pass `--allow-writes`: the MCP server has no such flag.
 
-**What did the agent ask?** The server keeps an audit log by default. Read it with `querywise audit tail`.
+**What did the agent ask?** The server keeps an audit log by default, in `audit.jsonl` under a `querywise` folder in your user data directory. Read it with `querywise audit tail`. If you set `audit_log` in `config.toml`, use an absolute path: a relative one is resolved against the folder the client starts the server from.
