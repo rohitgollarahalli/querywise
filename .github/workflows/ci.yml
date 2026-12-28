@@ -42,6 +42,8 @@ jobs:
         run: cargo test --verbose
       - name: Run the SQLite interrupt test (needs the test-db-layer feature)
         run: cargo test --verbose --test sqlite_interrupt_test --features test-db-layer
+      - name: Run the tests with the aws-iam feature
+        run: cargo test --verbose --features aws-iam
 
   clippy:
     runs-on: ubuntu-latest
@@ -57,6 +59,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy with the aws-iam feature
+        run: cargo clippy --all-targets --features aws-iam -- -D warnings
 
   fmt:
     runs-on: ubuntu-latest

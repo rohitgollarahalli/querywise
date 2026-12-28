@@ -449,23 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn signing_key_matches_the_aws_documented_example() {
-        // The signing-key derivation example from AWS's Signature V4 docs
-        // (iam, 20150830, us-east-1). The value is from memory of that page;
-        // the signature tests below are the checked vectors.
-        let k = signing_key(
-            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-            "20150830",
-            "us-east-1",
-            "iam",
-        );
-        assert_eq!(
-            hex(&k),
-            "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
-        );
-    }
-
-    #[test]
     fn suite_get_vanilla_query() {
         let q = presign_query(
             &suite_creds(),

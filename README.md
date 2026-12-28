@@ -87,6 +87,8 @@ cargo build --release
 # binary at ./target/release/querywise
 ```
 
+AWS RDS and Aurora IAM database authentication (PostgreSQL) is not in the default build. Add `--features aws-iam` to either command to get it; the setup is in [docs/aws-iam.md](docs/aws-iam.md).
+
 ## Quick start
 
 Set an API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), or use Ollama with no key at all.

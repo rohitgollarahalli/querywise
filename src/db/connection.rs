@@ -709,6 +709,32 @@ impl Drop for IamRefresh {
     }
 }
 
+/// Every `renew_every`, asks `mint` for fresh connect options and gives them
+/// to each pool; when `mint` returns `None`, tries again after `retry_after`.
+/// Runs until aborted. `mint` reads the clock and the credentials, so tests can
+/// pass a fake one.
+#[cfg(feature = "aws-iam")]
+async fn iam_refresh_loop(
+    pools: Vec<AnyPool>,
+    renew_every: Duration,
+    retry_after: Duration,
+    mint: impl Fn() -> Option<sqlx::any::AnyConnectOptions>,
+) {
+    let mut wait = renew_every;
+    loop {
+        tokio::time::sleep(wait).await;
+        match mint() {
+            Some(opts) => {
+                for p in &pools {
+                    p.set_connect_options(opts.clone());
+                }
+                wait = renew_every;
+            }
+            None => wait = retry_after,
+        }
+    }
+}
+
 /// Tokens last 15 minutes; renew well before that so a connection opened late
 /// in the window still has time to authenticate.
 #[cfg(feature = "aws-iam")]
@@ -761,31 +787,20 @@ impl Database {
             (Pool::Any(p), None) => vec![p.clone()],
             _ => Vec::new(),
         };
-        let handle = tokio::spawn(async move {
-            let mut wait = IAM_RENEW_EVERY;
-            loop {
-                tokio::time::sleep(wait).await;
-                let renewed = Credentials::load()
+        let handle = tokio::spawn(iam_refresh_loop(
+            pools,
+            IAM_RENEW_EVERY,
+            IAM_RETRY_AFTER,
+            move || {
+                let creds = Credentials::load().ok()?;
+                let token = target.token(&creds, jiff::Timestamp::now());
+                target
+                    .connect_url(&token)
+                    .expose()
+                    .parse::<sqlx::any::AnyConnectOptions>()
                     .ok()
-                    .map(|c| target.token(&c, jiff::Timestamp::now()))
-                    .and_then(|t| {
-                        target
-                            .connect_url(&t)
-                            .expose()
-                            .parse::<sqlx::any::AnyConnectOptions>()
-                            .ok()
-                    });
-                match renewed {
-                    Some(opts) => {
-                        for p in &pools {
-                            p.set_connect_options(opts.clone());
-                        }
-                        wait = IAM_RENEW_EVERY;
-                    }
-                    None => wait = IAM_RETRY_AFTER,
-                }
-            }
-        });
+            },
+        ));
         db._iam_refresh = Some(IamRefresh(handle));
         Ok(db)
     }
@@ -2149,6 +2164,60 @@ pub(crate) mod tests {
             assert_eq!(e.to_string(), text);
             assert!(!e.to_string().contains("timed out"));
         }
+    }
+
+    #[cfg(feature = "aws-iam")]
+    #[tokio::test]
+    async fn iam_refresh_puts_a_new_token_into_the_pool_after_the_interval() {
+        use std::sync::atomic::AtomicU32;
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .connect_lazy("postgres://u:token0@h/db")
+            .unwrap();
+        let password = |p: &AnyPool| {
+            p.connect_options()
+                .database_url
+                .password()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(password(&pool), "token0");
+        let n = Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        let handle = tokio::spawn(iam_refresh_loop(
+            vec![pool.clone()],
+            Duration::from_millis(60),
+            Duration::from_millis(10),
+            move || {
+                let i = n2.fetch_add(1, Ordering::SeqCst) + 1;
+                // The second try fails (credentials gone): the old token stays
+                // until the retry works.
+                if i == 2 {
+                    return None;
+                }
+                format!("postgres://u:token{i}@h/db").parse().ok()
+            },
+        ));
+        // Before the first interval nothing changes.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(password(&pool), "token0");
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(password(&pool), "token1");
+        // The failed renewal (call 2) leaves token1 in place; the retry (call
+        // 3) replaces it. Poll instead of guessing the timing.
+        let mut seen = vec![];
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let p = password(&pool);
+            if seen.last() != Some(&p) {
+                seen.push(p);
+            }
+            if seen.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(seen, ["token1", "token3"], "token2 is never installed");
+        handle.abort();
     }
 
     pub(crate) async fn fake_canceller(db_type: &str) -> Canceller {
