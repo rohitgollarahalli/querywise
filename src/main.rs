@@ -209,13 +209,13 @@ async fn main() -> Result<()> {
     // After --allow-writes is applied: the advice is for safe mode only.
     let role_notice = app.role_notice().await;
     if let Some(query) = &cli.execute {
-        if let Some(notice) = role_notice {
+        if let Some((_, notice)) = role_notice {
             eprintln!("warning: {notice}");
         }
         app.execute_and_print(query).await?;
     } else {
-        if let Some(notice) = role_notice {
-            app.show_role_notice(notice);
+        if let Some((can_write, notice)) = role_notice {
+            app.show_role_notice(can_write, notice);
         }
         app.run().await?;
     }

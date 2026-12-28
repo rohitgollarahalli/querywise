@@ -4,7 +4,7 @@
 //! session could do and says so once.
 //!
 //! PostgreSQL only for now. The check is one read-only SELECT over the
-//! catalogs, run under the statement timeout. It never changes the session and
+//! catalogs, run under its own 5 second limit. It never changes the session and
 //! never fails startup: if it cannot run, the answer is `Unchecked`.
 
 use super::Database;
@@ -12,6 +12,9 @@ use super::Database;
 /// Where to read about setting up a role that cannot write.
 pub const READ_ONLY_ROLE_GUIDE: &str =
     "https://github.com/rohitgollarahalli/querywise/blob/main/docs/mcp-clients.md#use-a-read-only-role";
+
+/// How long startup waits for the role check.
+const ROLE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What the check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,51 +46,55 @@ impl RoleCheck {
 }
 
 /// One catalog query, one row, every column text. Columns, in order:
-/// 0 superuser, 1 bypassrls, 2 member of pg_write_all_data (inherited),
-/// 3-6 INSERT / UPDATE / DELETE / TRUNCATE on some visible table,
-/// 7 CREATE on the database, 8 CREATE on some schema, 9 up to three example
+/// 0 superuser, 1 member of pg_write_all_data (inherited),
+/// 2-5 INSERT / UPDATE / DELETE / TRUNCATE on some visible table,
+/// 6 CREATE on the database, 7 CREATE on some schema, 8 up to three example
 /// tables.
+///
+/// BYPASSRLS is not asked: it only widens what a SELECT can read, it writes
+/// nothing.
 ///
 /// Both `current_user` and `session_user` count for the role attributes, so a
 /// session that did `SET ROLE` to a weaker role (or the reverse) is not
 /// fooled. Table and schema privileges are those of `current_user`, which is
 /// what the server enforces and includes privileges inherited through role
-/// membership. A table counts only if its schema is usable too. System,
-/// toast and temporary schemas are skipped.
+/// membership. INSERT and UPDATE use `has_any_column_privilege`, true for a
+/// table-level grant or a grant on any single column. A table counts only if
+/// its schema is usable too. System, toast and temporary schemas are skipped.
+/// Each privilege is one EXISTS, so the planner stops at the first hit.
 const POSTGRES_ROLE_SQL: &str = "\
-SELECT \
- CAST(COALESCE((SELECT bool_or(rolsuper) FROM pg_roles WHERE rolname IN (current_user, session_user)), false) \
-   OR current_setting('is_superuser') = 'on' AS TEXT), \
- CAST(COALESCE((SELECT bool_or(rolbypassrls) FROM pg_roles WHERE rolname IN (current_user, session_user)), false) AS TEXT), \
- CAST(COALESCE((SELECT bool_or(pg_has_role(u.rolname, w.oid, 'USAGE')) \
-   FROM pg_roles w, pg_roles u \
-   WHERE w.rolname = 'pg_write_all_data' AND u.rolname IN (current_user, session_user)), false) AS TEXT), \
- CAST(t.i AS TEXT), CAST(t.u AS TEXT), CAST(t.d AS TEXT), CAST(t.tr AS TEXT), \
- CAST(has_database_privilege(current_database(), 'CREATE') AS TEXT), \
- CAST(COALESCE((SELECT bool_or(has_schema_privilege(n.oid, 'CREATE')) FROM pg_namespace n \
-   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
-     AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
-     AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%'), false) AS TEXT), \
- COALESCE(t.ex, '') \
-FROM (SELECT \
-  COALESCE(bool_or(has_table_privilege(c.oid, 'INSERT')), false) AS i, \
-  COALESCE(bool_or(has_table_privilege(c.oid, 'UPDATE')), false) AS u, \
-  COALESCE(bool_or(has_table_privilege(c.oid, 'DELETE')), false) AS d, \
-  COALESCE(bool_or(has_table_privilege(c.oid, 'TRUNCATE')), false) AS tr, \
-  array_to_string((array_agg(n.nspname || '.' || c.relname ORDER BY n.nspname, c.relname) \
-    FILTER (WHERE has_table_privilege(c.oid, 'INSERT') OR has_table_privilege(c.oid, 'UPDATE') \
-      OR has_table_privilege(c.oid, 'DELETE') OR has_table_privilege(c.oid, 'TRUNCATE')))[1:3], ', ') AS ex \
+WITH vis AS (SELECT c.oid AS oid, n.nspname AS sch, c.relname AS rel \
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
   WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') \
     AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
     AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
     AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
-    AND has_schema_privilege(n.oid, 'USAGE')) t";
+    AND has_schema_privilege(n.oid, 'USAGE')) \
+SELECT \
+ CAST(COALESCE((SELECT bool_or(rolsuper) FROM pg_roles WHERE rolname IN (current_user, session_user)), false) \
+   OR current_setting('is_superuser') = 'on' AS TEXT), \
+ CAST(COALESCE((SELECT bool_or(pg_has_role(u.rolname, w.oid, 'USAGE')) \
+   FROM pg_roles w, pg_roles u \
+   WHERE w.rolname = 'pg_write_all_data' AND u.rolname IN (current_user, session_user)), false) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_any_column_privilege(oid, 'INSERT')) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_any_column_privilege(oid, 'UPDATE')) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_table_privilege(oid, 'DELETE')) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_table_privilege(oid, 'TRUNCATE')) AS TEXT), \
+ CAST(has_database_privilege(current_database(), 'CREATE') AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM pg_namespace n \
+   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+     AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
+     AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
+     AND has_schema_privilege(n.oid, 'CREATE')) AS TEXT), \
+ COALESCE((SELECT string_agg(x, ', ') FROM (SELECT sch || '.' || rel AS x FROM vis \
+   WHERE has_any_column_privilege(oid, 'INSERT') OR has_any_column_privilege(oid, 'UPDATE') \
+     OR has_table_privilege(oid, 'DELETE') OR has_table_privilege(oid, 'TRUNCATE') \
+   LIMIT 3) e), '')";
 
 /// Turns the one result row into a verdict. `None` if the row is not the
 /// shape the query returns (then the caller says `Unchecked`).
 pub(crate) fn decide(row: &[String]) -> Option<RoleCheck> {
-    if row.len() != 10 {
+    if row.len() != 9 {
         return None;
     }
     let flag = |i: usize| -> Option<bool> {
@@ -97,18 +104,15 @@ pub(crate) fn decide(row: &[String]) -> Option<RoleCheck> {
             _ => None,
         }
     };
-    let mut flags = [false; 9];
+    let mut flags = [false; 8];
     for (i, f) in flags.iter_mut().enumerate() {
         *f = flag(i)?;
     }
-    let [superuser, bypassrls, write_all, ins, upd, del, trunc, db_create, schema_create] = flags;
+    let [superuser, write_all, ins, upd, del, trunc, db_create, schema_create] = flags;
 
     let mut reasons = Vec::new();
     if superuser {
         reasons.push("superuser".to_string());
-    }
-    if bypassrls && !superuser {
-        reasons.push("BYPASSRLS, so row-level security does not apply".to_string());
     }
     if write_all {
         reasons.push("member of pg_write_all_data".to_string());
@@ -124,7 +128,7 @@ pub(crate) fn decide(row: &[String]) -> Option<RoleCheck> {
     .map(|(_, name)| *name)
     .collect();
     if !tables.is_empty() {
-        let examples = clean(&row[9]);
+        let examples = clean(&row[8]);
         let mut s = format!("{} on tables", tables.join("/"));
         if !examples.is_empty() {
             s.push_str(&format!(" such as {examples}"));
@@ -145,10 +149,18 @@ pub(crate) fn decide(row: &[String]) -> Option<RoleCheck> {
 }
 
 /// Table names are data from the server and the message goes to a terminal:
-/// drop control characters (escape sequences) and cap the length.
+/// drop control characters (escape sequences), bidi controls, zero-width and
+/// other format characters, and cap the length.
 fn clean(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c,
+                    '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}')
+        })
         .take(200)
         .collect::<String>()
 }
@@ -164,8 +176,14 @@ impl Database {
         if self.db_type != "postgresql" {
             return RoleCheck::NotApplicable;
         }
-        match self.run_catalog(POSTGRES_ROLE_SQL, &[]).await {
-            Ok(result) if result.rows.len() == 1 => {
+        // Its own short limit, apart from the user's statement timeout, so a
+        // slow catalog never holds startup. When it fires the run is dropped
+        // and the connection guard stops the statement and closes the
+        // connection.
+        match tokio::time::timeout(ROLE_CHECK_TIMEOUT, self.run_catalog(POSTGRES_ROLE_SQL, &[]))
+            .await
+        {
+            Ok(Ok(result)) if result.rows.len() == 1 => {
                 decide(&result.rows[0]).unwrap_or(RoleCheck::Unchecked)
             }
             _ => RoleCheck::Unchecked,
@@ -177,11 +195,11 @@ impl Database {
 mod tests {
     use super::*;
 
-    fn row(v: [&str; 10]) -> Vec<String> {
+    fn row(v: [&str; 9]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
-    const NONE: [&str; 10] = [
-        "false", "false", "false", "false", "false", "false", "false", "false", "false", "",
+    const NONE: [&str; 9] = [
+        "false", "false", "false", "false", "false", "false", "false", "false", "",
     ];
 
     #[test]
@@ -194,14 +212,13 @@ mod tests {
     fn each_power_is_named() {
         for (idx, word) in [
             (0, "superuser"),
-            (1, "BYPASSRLS"),
-            (2, "pg_write_all_data"),
-            (3, "INSERT"),
-            (4, "UPDATE"),
-            (5, "DELETE"),
-            (6, "TRUNCATE"),
-            (7, "CREATE on the database"),
-            (8, "CREATE on a schema"),
+            (1, "pg_write_all_data"),
+            (2, "INSERT"),
+            (3, "UPDATE"),
+            (4, "DELETE"),
+            (5, "TRUNCATE"),
+            (6, "CREATE on the database"),
+            (7, "CREATE on a schema"),
         ] {
             let mut r = NONE;
             r[idx] = "true";
@@ -215,22 +232,11 @@ mod tests {
     }
 
     #[test]
-    fn superuser_does_not_also_report_bypassrls() {
-        let mut r = NONE;
-        r[0] = "true";
-        r[1] = "true";
-        let Some(RoleCheck::CanWrite(reasons)) = decide(&row(r)) else {
-            panic!()
-        };
-        assert_eq!(reasons, vec!["superuser".to_string()]);
-    }
-
-    #[test]
     fn table_privileges_are_grouped_with_examples() {
         let mut r = NONE;
-        r[3] = "true";
-        r[6] = "true";
-        r[9] = "public.a, public.b";
+        r[2] = "true";
+        r[5] = "true";
+        r[8] = "public.a, public.b";
         let Some(RoleCheck::CanWrite(reasons)) = decide(&row(r)) else {
             panic!()
         };
@@ -243,7 +249,7 @@ mod tests {
     #[test]
     fn an_unexpected_row_is_not_a_verdict() {
         assert_eq!(decide(&[]), None);
-        assert_eq!(decide(&row(NONE)[..9]), None);
+        assert_eq!(decide(&row(NONE)[..8]), None);
         let mut r = NONE;
         r[0] = "maybe";
         assert_eq!(decide(&row(r)), None);
@@ -252,10 +258,16 @@ mod tests {
     #[test]
     fn hostile_table_names_cannot_inject_control_characters() {
         let mut r = NONE;
-        r[3] = "true";
-        r[9] = "public.\u{1b}[2Jevil\n";
+        r[2] = "true";
+        r[8] = "public.\u{1b}[2Jevil\n";
         let msg = decide(&row(r)).unwrap().message().unwrap();
         assert!(!msg.contains('\u{1b}') && !msg.contains('\n'), "{msg:?}");
+    }
+
+    #[test]
+    fn clean_strips_bidi_and_zero_width_characters() {
+        let dirty = "pub\u{202E}lic\u{200B}.a\u{2066}b\u{2069}\u{200F}\u{FEFF}c\u{202A}";
+        assert_eq!(clean(dirty), "public.abc");
     }
 
     #[test]

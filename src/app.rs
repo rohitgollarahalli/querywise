@@ -248,17 +248,18 @@ impl App {
     /// While safe mode is on, asks the server whether the role can write
     /// (PostgreSQL only) and returns the line to show, if any. Advice only:
     /// it never fails and never stops a session.
-    pub async fn role_notice(&self) -> Option<String> {
+    pub async fn role_notice(&self) -> Option<(bool, String)> {
         if !self.safe_mode() {
             return None;
         }
-        self.db.check_role_privileges().await.message()
+        let check = self.db.check_role_privileges().await;
+        let can_write = matches!(check, crate::db::RoleCheck::CanWrite(_));
+        check.message().map(|m| (can_write, m))
     }
 
     /// Shows a role notice in the TUI: a chat line, and the status bar until
     /// the next status change.
-    pub fn show_role_notice(&mut self, notice: String) {
-        let can_write = notice != "could not check role privileges";
+    pub fn show_role_notice(&mut self, can_write: bool, notice: String) {
         if can_write {
             self.status = "WARNING: this database role can write (see chat)".to_string();
         }

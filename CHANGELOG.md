@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- QueryWise warns when the PostgreSQL role it connected with can write (#122): superuser, `BYPASSRLS`, `pg_write_all_data`, `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` on a table (also inherited through role membership), or `CREATE` on the database or a schema. One warning in the TUI (chat and status bar) or on stderr (`-e`, `querywise mcp`), pointing to the read-only role guide. It is advice only: it never stops a session, never prints the connection URL, and a failed check just says "could not check role privileges". MySQL and SQLite are not checked yet.
+- QueryWise warns when the PostgreSQL role it connected with can write tables or create objects (#122): superuser, `pg_write_all_data`, `INSERT`/`UPDATE` (also on a single column), `DELETE`/`TRUNCATE` on a table (also inherited through role membership), or `CREATE` on the database or a schema. One warning in the TUI (chat and status bar) or on stderr (`-e`, `querywise mcp`), pointing to the read-only role guide. It is advice only: it never stops a session, never prints the connection URL, and a failed check just says "could not check role privileges". The check is limited to 5 seconds. It does not check `pg_write_server_files` or `pg_execute_server_program`, sequence `setval`, `SECURITY DEFINER` functions, or a `NOINHERIT` role that can `SET ROLE` to a stronger one. On PostgreSQL below 15 every role may `CREATE` in the `public` schema by default, so the check warns there until you revoke it. MySQL and SQLite are not checked yet.
 
 ### Changed
 

@@ -884,8 +884,101 @@ async fn postgres_warns_for_superuser_and_stays_quiet_for_a_read_only_role() {
 async fn role_check_is_not_applicable_on_mysql() {
     let url = match std::env::var("QW_TEST_MYSQL_URL") {
         Ok(u) if !u.is_empty() => u,
-        _ => return,
+        _ => {
+            if std::env::var("QW_REQUIRE_DB").as_deref() == Ok("1") {
+                panic!("QW_TEST_MYSQL_URL is not set but QW_REQUIRE_DB=1");
+            }
+            println!("skipping: QW_TEST_MYSQL_URL is not set");
+            return;
+        }
     };
     let db = Database::connect(&url).await.unwrap();
     assert_eq!(db.check_role_privileges().await, RoleCheck::NotApplicable);
+}
+
+/// A column-level grant and BYPASSRLS: the first can write, the second only
+/// reads wider and must stay quiet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_warns_for_a_column_grant_and_ignores_bypassrls() {
+    let Some(url) = postgres_url().await else {
+        return;
+    };
+    let admin = Database::connect(&url).await.unwrap();
+    let pid = std::process::id();
+    let col = format!("qw_col_role_{pid}");
+    let byp = format!("qw_byp_role_{pid}");
+    let table = format!("qw_col_tbl_{pid}");
+    for role in [&col, &byp] {
+        let exists = admin
+            .execute_query(&format!("SELECT 1 FROM pg_roles WHERE rolname = '{role}'"))
+            .await
+            .unwrap();
+        if !exists.rows.is_empty() {
+            admin
+                .execute_query(&format!("DROP OWNED BY {role}"))
+                .await
+                .unwrap();
+            admin
+                .execute_query(&format!("DROP ROLE {role}"))
+                .await
+                .unwrap();
+        }
+    }
+    admin
+        .execute_query(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .unwrap();
+    admin
+        .execute_query(&format!("CREATE TABLE {table} (id INT, note TEXT)"))
+        .await
+        .unwrap();
+    let db_name = admin
+        .execute_query("SELECT current_database()")
+        .await
+        .unwrap()
+        .rows[0][0]
+        .clone();
+    for sql in [
+        format!("CREATE ROLE {col} LOGIN PASSWORD 'qwpass'"),
+        format!("GRANT CONNECT ON DATABASE \"{db_name}\" TO {col}"),
+        format!("GRANT USAGE ON SCHEMA public TO {col}"),
+        format!("GRANT SELECT ON {table} TO {col}"),
+        format!("GRANT UPDATE (note) ON {table} TO {col}"),
+        format!("CREATE ROLE {byp} LOGIN BYPASSRLS PASSWORD 'qwpass'"),
+        format!("GRANT CONNECT ON DATABASE \"{db_name}\" TO {byp}"),
+        format!("GRANT USAGE ON SCHEMA public TO {byp}"),
+        format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {byp}"),
+    ] {
+        admin.execute_query(&sql).await.unwrap();
+    }
+
+    let col_db = Database::connect(&url_as(&url, &col)).await.unwrap();
+    let col_check = col_db.check_role_privileges().await;
+    let byp_db = Database::connect(&url_as(&url, &byp)).await.unwrap();
+    let byp_check = byp_db.check_role_privileges().await;
+
+    drop(col_db);
+    drop(byp_db);
+    for role in [&col, &byp] {
+        admin
+            .execute_query(&format!("DROP OWNED BY {role}"))
+            .await
+            .unwrap();
+        admin
+            .execute_query(&format!("DROP ROLE IF EXISTS {role}"))
+            .await
+            .unwrap();
+    }
+    admin
+        .execute_query(&format!("DROP TABLE IF EXISTS {table}"))
+        .await
+        .unwrap();
+
+    let msg = reasons(&col_check);
+    assert!(msg.contains("UPDATE") && msg.contains(&table), "{msg}");
+    assert_eq!(
+        byp_check,
+        RoleCheck::ReadOnly,
+        "BYPASSRLS with SELECT only must stay quiet"
+    );
 }
