@@ -176,7 +176,7 @@ querywise mcp --url "sqlite:/abs/path/data.db?mode=ro"
 
 The same recipes work on managed databases. What changes is which account you start from and how you connect. QueryWise connects with a normal URL (host, user, password), over TLS when the server asks for it. That matters below.
 
-The admin or "master" account these services give you is not a read-only account. Create the read-only role with the SQL above, and give QueryWise only that one.
+The admin or "master" account these services give you is not a read-only account. Create the read-only role with the SQL above, and give QueryWise only that one. On PostgreSQL services the admin is not a superuser, so see the `GRANT app_owner TO your_admin;` note in the PostgreSQL section.
 
 ### AWS RDS and Aurora
 
