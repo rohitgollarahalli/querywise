@@ -329,11 +329,16 @@ impl App {
                 eprintln!("{note}");
             }
         } else {
-            print!("{body}");
-            println!("\n{summary}");
+            // tsv keeps its summary and hints on stdout, after the rows. They
+            // go through the same write path so a closed pipe or a failing
+            // stdout behaves exactly as it does for csv and json.
+            let mut text = format!("{body}\n{summary}\n");
             for note in notes {
-                println!("{note}");
+                text.push_str(&note);
+                text.push('\n');
             }
+            write_data(&mut std::io::stdout().lock(), &text)
+                .context("could not write the result to stdout")?;
         }
         Ok(())
     }

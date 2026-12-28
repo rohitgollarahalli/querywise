@@ -298,3 +298,66 @@ fn a_failing_stdout_makes_the_exit_code_non_zero() {
         assert!(err(&o).contains("stdout"), "{}", err(&o));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tsv_to_a_full_disk_fails_cleanly_without_a_panic() {
+    let d = seeded("tsvfull", "");
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_querywise"))
+        .arg("-f")
+        .arg(d.p("x.db"))
+        .args(["--format", "tsv", "-e", "SELECT id FROM t"])
+        .env("XDG_CONFIG_HOME", d.p("cfg"))
+        .env("XDG_DATA_HOME", d.p("data"))
+        .env("HOME", d.p("home"))
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "exit 0 on a full disk");
+    assert_ne!(o.status.code(), Some(101), "{}", err(&o));
+    assert!(!err(&o).contains("panicked"), "{}", err(&o));
+    assert!(err(&o).contains("stdout"), "{}", err(&o));
+}
+
+#[cfg(unix)]
+#[test]
+fn tsv_into_a_pipe_closed_early_exits_zero_without_a_panic() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let d = seeded("tsvpipe", "max_rows = 100000\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_querywise"))
+        .arg("-f")
+        .arg(d.p("x.db"))
+        .args([
+            "--format",
+            "tsv",
+            "-e",
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000) \
+             SELECT x, 'padding padding padding' FROM c",
+        ])
+        .env("XDG_CONFIG_HOME", d.p("cfg"))
+        .env("XDG_DATA_HOME", d.p("data"))
+        .env("HOME", d.p("home"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut one = [0u8; 1];
+    stdout.read_exact(&mut one).unwrap();
+    drop(stdout);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(status.success(), "{status:?} {stderr}");
+}
