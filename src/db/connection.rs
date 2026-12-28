@@ -1063,10 +1063,12 @@ impl Database {
         let first = self
             .run_once::<DB>(&mut *conn, sql, binds, options.clone())
             .await;
+        let first = (name_schema_code(first.0), first.1);
         // A read that met a schema change gets one more try, once: a read
         // changes nothing, so running it again is safe. Never a write.
         if retry_wanted(read_only, &first.0, first.1) {
-            return self.run_once::<DB>(conn, sql, binds, options).await;
+            let again = self.run_once::<DB>(conn, sql, binds, options).await;
+            return (name_schema_code(again.0), again.1);
         }
         first
     }
@@ -1337,7 +1339,7 @@ fn looks_like_schema_error(e: &anyhow::Error) -> bool {
             | E::Decode(_),
         ) => true,
         Some(E::Database(d)) => {
-            d.code().is_some_and(|c| c == "17")
+            is_sqlite_schema_code(e)
                 || d.message().starts_with("no such column")
                 || d.message().starts_with("no such table")
         }
@@ -1345,10 +1347,29 @@ fn looks_like_schema_error(e: &anyhow::Error) -> bool {
     }
 }
 
+/// SQLITE_SCHEMA: it can only mean the schema changed, whatever the version
+/// read afterwards says.
+fn is_sqlite_schema_code(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<sqlx::Error>(),
+        Some(sqlx::Error::Database(d)) if d.code().is_some_and(|c| c == "17")
+    )
+}
+
+/// SQLITE_SCHEMA from any statement of a run (also the ones that set it up)
+/// is reported as a schema change.
+fn name_schema_code<T>(r: Result<T>) -> Result<T> {
+    match r {
+        Err(e) if is_sqlite_schema_code(&e) => Err(QueryError::SchemaChanged.into()),
+        r => r,
+    }
+}
+
 /// A schema-like error stays what it is unless the schema version moved
-/// during the run, in which case it is reported as a schema change.
+/// during the run (or it is SQLITE_SCHEMA), in which case it is reported as
+/// a schema change.
 fn remap_failure(e: anyhow::Error, before: i64, after: Option<i64>) -> anyhow::Error {
-    if schema_moved(before, after) {
+    if is_sqlite_schema_code(&e) || schema_moved(before, after) {
         QueryError::SchemaChanged.into()
     } else {
         e
@@ -1374,11 +1395,13 @@ fn schema_moved(before: i64, after: Option<i64>) -> bool {
 }
 
 /// Runs one query and collects its rows. On SQLite (`before` is set) a
-/// panic or an error from the driver while the schema changed under the
-/// query (rows longer than their header, say) is reported as
-/// `SchemaChanged` (a read-only run only: `settle` is true there), and a
-/// result is dropped if the schema moved while it was read (`schema_stable`).
-/// A panic or an error with the schema unchanged stays what it was.
+/// panic, or an error that looks like a schema or shape mismatch
+/// (`looks_like_schema_error`), while the schema changed under the query is
+/// reported as `SchemaChanged` (a read-only run only: `settle` is true
+/// there), and a result is dropped if the schema moved while it was read
+/// (`schema_stable`). Only schema-like errors and panics are remapped: any
+/// other error, and a panic or error with the schema unchanged, stays what
+/// it was. SQLITE_SCHEMA (code 17) is always a schema change.
 async fn collect_checked<DB>(
     conn: &mut DB::Connection,
     sql: &str,
@@ -2562,5 +2585,115 @@ pub(crate) mod tests {
         let e = remap_failure(other, 3, Some(3));
         assert!(e.downcast_ref::<QueryError>().is_none());
         assert!(e.downcast_ref::<sqlx::Error>().is_some());
+    }
+
+    #[derive(Debug)]
+    struct Stub(&'static str, Option<&'static str>);
+    impl std::fmt::Display for Stub {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Stub {}
+    impl sqlx::error::DatabaseError for Stub {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.1.map(Into::into)
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+    fn db_err(msg: &'static str, code: Option<&'static str>) -> anyhow::Error {
+        sqlx::Error::Database(Box::new(Stub(msg, code))).into()
+    }
+
+    #[test]
+    fn each_kind_of_schema_error_is_recognised_and_others_are_not() {
+        let boxed = || -> Box<dyn std::error::Error + Send + Sync> { "x".into() };
+        assert!(looks_like_schema_error(
+            &sqlx::Error::Decode(boxed()).into()
+        ));
+        assert!(looks_like_schema_error(
+            &sqlx::Error::ColumnDecode {
+                index: "0".into(),
+                source: boxed()
+            }
+            .into()
+        ));
+        assert!(looks_like_schema_error(
+            &sqlx::Error::ColumnNotFound("a".into()).into()
+        ));
+        assert!(looks_like_schema_error(&db_err("x", Some("17"))));
+        assert!(!looks_like_schema_error(&db_err("x", Some("18"))));
+        assert!(looks_like_schema_error(&db_err(
+            "no such table: u",
+            Some("1")
+        )));
+        assert!(looks_like_schema_error(&db_err(
+            "no such column: n",
+            Some("1")
+        )));
+        assert!(!looks_like_schema_error(&db_err(
+            "integer overflow",
+            Some("1")
+        )));
+        assert!(!looks_like_schema_error(&db_err("syntax error", None)));
+    }
+
+    #[tokio::test]
+    async fn real_sqlite_missing_table_and_column_errors_are_recognised() {
+        let (path, url) = temp_db_url("noexist");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER)")
+            .await
+            .unwrap();
+        let e = db.execute_query("SELECT * FROM nope").await.unwrap_err();
+        assert!(looks_like_schema_error(&e), "{e:#}");
+        let e = db.execute_query("SELECT zzz FROM t").await.unwrap_err();
+        assert!(looks_like_schema_error(&e), "{e:#}");
+        let e = db.execute_query("SELEC 1").await.unwrap_err();
+        assert!(!looks_like_schema_error(&e), "{e:#}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sqlite_schema_code_is_a_schema_change_even_if_the_version_did_not_move() {
+        for after in [Some(3), None, Some(4)] {
+            let e = remap_failure(db_err("database schema has changed", Some("17")), 3, after);
+            assert!(matches!(
+                e.downcast_ref::<QueryError>(),
+                Some(QueryError::SchemaChanged)
+            ));
+        }
+        let e = remap_failure(db_err("integer overflow", Some("1")), 3, Some(3));
+        assert!(e.downcast_ref::<QueryError>().is_none());
+    }
+
+    #[test]
+    fn sqlite_schema_code_from_any_statement_becomes_a_schema_change() {
+        let r: Result<()> = Err(db_err("database schema has changed", Some("17")));
+        let e = name_schema_code(r).unwrap_err();
+        assert!(matches!(
+            e.downcast_ref::<QueryError>(),
+            Some(QueryError::SchemaChanged)
+        ));
+        let r: Result<()> = Err(db_err("integer overflow", Some("1")));
+        assert!(name_schema_code(r)
+            .unwrap_err()
+            .downcast_ref::<QueryError>()
+            .is_none());
+        assert!(name_schema_code(Ok(1)).is_ok());
     }
 }
