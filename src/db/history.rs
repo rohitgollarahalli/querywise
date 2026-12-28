@@ -2,9 +2,9 @@ use anyhow::Result;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::db::fsutil::write_private;
+use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private, SetAside};
 
 const MAX_HISTORY_ENTRIES: usize = 1000;
 const HISTORY_FILE: &str = "history.json";
@@ -40,30 +40,107 @@ pub struct QueryHistory {
     path: PathBuf,
     /// Current position in reverse-navigation (-1 = not browsing)
     nav_index: Option<usize>,
+    /// Set when the existing file could not be read or set aside: we keep it
+    /// untouched and do not save this session.
+    save_disabled: bool,
 }
 
 impl QueryHistory {
     /// Load history from disk, or create a new empty history if the file doesn't exist.
     pub fn load() -> Self {
-        Self::load_from(Self::history_path())
+        Self::load_with_warning().0
+    }
+
+    /// Like `load`, but also returns a warning to show the user when the
+    /// history file could not be used.
+    pub fn load_with_warning() -> (Self, Option<String>) {
+        Self::load_from_with_warning(Self::history_path())
     }
 
     /// Load history from a specific path (also used by tests).
+    #[cfg(test)]
     pub(crate) fn load_from(path: PathBuf) -> Self {
-        let entries = if path.exists() {
-            fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        Self::load_from_with_warning(path).0
+    }
 
-        Self {
-            entries,
+    /// Load from `path`. A file that does not parse (or is not UTF-8) is
+    /// renamed to `<name>.corrupt-<timestamp>` and history starts empty. A
+    /// file that cannot be read for another reason (permissions, ...) is left
+    /// untouched and saving is turned off for this session. Either way the
+    /// original bytes are never overwritten, and a warning is returned.
+    pub(crate) fn load_from_with_warning(path: PathBuf) -> (Self, Option<String>) {
+        Self::load_with(path, &set_aside_corrupt)
+    }
+
+    /// `load_from_with_warning` with the set-aside step injectable, so tests
+    /// can drive the retry branches.
+    fn load_with(
+        path: PathBuf,
+        set_aside: &dyn Fn(&Path, &[u8]) -> std::io::Result<SetAside>,
+    ) -> (Self, Option<String>) {
+        let mut history = Self {
+            entries: Vec::new(),
             path,
             nav_index: None,
+            save_disabled: false,
+        };
+        let mut warning = None;
+
+        // A second pass only happens when another instance changed the file
+        // between our read and the set-aside.
+        for attempt in 0..2 {
+            let data = match fs::read(&history.path) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    history.save_disabled = true;
+                    warning = Some(format!(
+                        "History file could not be read ({}). It was left as it is and history will not be saved this session.",
+                        e
+                    ));
+                    break;
+                }
+            };
+            let reason = match std::str::from_utf8(&data) {
+                Err(_) => "not valid UTF-8".to_string(),
+                Ok(text) => match serde_json::from_str::<Vec<HistoryEntry>>(text) {
+                    Ok(entries) => {
+                        history.entries = entries;
+                        break;
+                    }
+                    Err(e) => parse_error_location(&e),
+                },
+            };
+            match set_aside(&history.path, &data) {
+                Ok(SetAside::Moved(backup)) => {
+                    warning = Some(format!(
+                        "History file could not be read ({}). Moved it to {} and started empty.",
+                        reason,
+                        backup.display()
+                    ));
+                    break;
+                }
+                // Another instance already moved it aside: nothing to keep.
+                Ok(SetAside::Gone) => break,
+                Ok(SetAside::Changed) if attempt == 0 => continue,
+                Ok(SetAside::Changed) => {
+                    history.save_disabled = true;
+                    warning = Some(
+                        "History file kept changing while it was loaded. It was left as it is and history will not be saved this session.".to_string(),
+                    );
+                }
+                Err(e) => {
+                    history.save_disabled = true;
+                    warning = Some(format!(
+                        "History file could not be read ({}) and could not be moved aside ({}). It was left as it is and history will not be saved this session.",
+                        reason, e
+                    ));
+                    break;
+                }
+            }
         }
+
+        (history, warning)
     }
 
     /// Append a new entry and persist to disk.
@@ -189,6 +266,9 @@ impl QueryHistory {
     }
 
     fn save(&self) -> Result<()> {
+        if self.save_disabled {
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -283,6 +363,7 @@ mod tests {
             entries: Vec::new(),
             path: PathBuf::from("/tmp/test_history.json"),
             nav_index: None,
+            save_disabled: false,
         };
         h.push(make_entry("show users", "SELECT * FROM users", true))
             .ok();
@@ -301,6 +382,7 @@ mod tests {
             ],
             path: PathBuf::from("/tmp/test_nav.json"),
             nav_index: None,
+            save_disabled: false,
         };
 
         assert_eq!(h.navigate_back(""), Some("query 3"));
@@ -327,6 +409,7 @@ mod tests {
             ],
             path: PathBuf::from("/tmp/test_search.json"),
             nav_index: None,
+            save_disabled: false,
         };
 
         let results = h.search("users");
@@ -344,6 +427,7 @@ mod tests {
             entries: Vec::new(),
             path: PathBuf::from("/tmp/test_max.json"),
             nav_index: None,
+            save_disabled: false,
         };
         for i in 0..=MAX_HISTORY_ENTRIES + 10 {
             let _ = h.push(make_entry(&format!("query {}", i), "SELECT 1", true));
@@ -360,6 +444,7 @@ mod tests {
             entries: Vec::new(),
             path: path.clone(),
             nav_index: None,
+            save_disabled: false,
         };
 
         h.push(make_entry("email me", "SELECT 'a@b.com'", true))
@@ -384,6 +469,7 @@ mod tests {
             entries: Vec::new(),
             path: path.clone(),
             nav_index: None,
+            save_disabled: false,
         };
         h.push(make_entry("query", "SELECT 1", true)).unwrap();
 
@@ -399,6 +485,7 @@ mod tests {
             entries: Vec::new(),
             path: path.clone(),
             nav_index: None,
+            save_disabled: false,
         };
         h.push(make_entry("show users", "SELECT * FROM users", true))
             .unwrap();
@@ -408,6 +495,183 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].input, "show users");
         assert_eq!(recent[0].sql, "SELECT * FROM users");
+    }
+
+    fn backups_of(path: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    #[test]
+    fn corrupt_file_is_set_aside_not_overwritten() {
+        let path = temp_history_path("corrupt");
+        std::fs::write(&path, "{ not json").unwrap();
+
+        let mut h = QueryHistory::load_from(path.clone());
+        assert_eq!(h.len(), 0);
+        h.push(make_entry("q", "SELECT 1", true)).unwrap();
+
+        let backups = backups_of(&path);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), "{ not json");
+        assert_eq!(QueryHistory::load_from(path).len(), 1);
+    }
+
+    #[test]
+    fn second_corrupt_file_does_not_replace_the_first_backup() {
+        let path = temp_history_path("twice");
+        std::fs::write(&path, "first bad").unwrap();
+        QueryHistory::load_from(path.clone());
+        std::fs::write(&path, "second bad").unwrap();
+        QueryHistory::load_from(path.clone());
+        let mut contents: Vec<String> = backups_of(&path)
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec!["first bad", "second bad"]);
+    }
+
+    #[test]
+    fn invalid_utf8_file_is_kept_too() {
+        let path = temp_history_path("utf8");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let mut h = QueryHistory::load_from(path.clone());
+        h.push(make_entry("q", "SELECT 1", true)).unwrap();
+        let backups = backups_of(&path);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), vec![0xff, 0xfe, 0x00]);
+    }
+
+    #[test]
+    fn missing_file_starts_empty_without_backup() {
+        let path = temp_history_path("missing");
+        let h = QueryHistory::load_from(path.clone());
+        assert_eq!(h.len(), 0);
+        assert!(backups_of(&path).is_empty());
+    }
+
+    #[test]
+    fn unreadable_file_is_left_untouched_and_not_saved_over() {
+        // A directory at the history path: reading fails with something
+        // other than NotFound or bad content.
+        let path = temp_history_path("unreadable");
+        std::fs::create_dir(&path).unwrap();
+        let mut h = QueryHistory::load_from(path.clone());
+        let _ = h.push(make_entry("q", "SELECT 1", true));
+        assert!(path.is_dir(), "the unreadable path must not be replaced");
+        assert!(backups_of(&path).is_empty());
+        assert!(h.save_disabled, "saving must be switched off");
+    }
+
+    #[cfg(unix)]
+    fn make_unreadable(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root ignores the mode: then this test cannot apply.
+        std::fs::read(path).is_err()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_file_is_not_saved_over() {
+        let path = temp_history_path("denied");
+        std::fs::write(&path, "precious").unwrap();
+        if !make_unreadable(&path) {
+            return;
+        }
+        let (mut h, warning) = QueryHistory::load_from_with_warning(path.clone());
+        assert!(h.save_disabled);
+        assert!(warning.unwrap().contains("will not be saved"));
+        h.push(make_entry("q", "SELECT 1", true)).unwrap();
+        // Restore access to inspect the bytes.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+        assert!(backups_of(&path).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_file_that_cannot_be_moved_is_not_saved_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_history_path("nomove");
+        std::fs::write(&path, "{ not json").unwrap();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = dir.join("probe");
+        let writable = std::fs::write(&probe, "x").is_ok();
+        if writable {
+            // Running as root: the read-only directory is not enforced.
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let (mut h, warning) = QueryHistory::load_from_with_warning(path.clone());
+        let _ = h.push(make_entry("q", "SELECT 1", true));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(h.save_disabled);
+        let warning = warning.unwrap();
+        assert!(warning.contains("could not be moved aside"), "{warning}");
+        assert!(warning.contains("will not be saved"), "{warning}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        assert!(backups_of(&path).is_empty());
+    }
+
+    #[test]
+    fn warning_does_not_quote_file_contents() {
+        let path = temp_history_path("secret");
+        std::fs::write(&path, r#"[{"input": "SELECT secret FROM t"}]"#).unwrap();
+        let (_, warning) = QueryHistory::load_from_with_warning(path.clone());
+        let warning = warning.unwrap();
+        assert!(!warning.contains("SELECT secret"), "{warning}");
+        assert!(warning.contains("line 1"), "{warning}");
+
+        let path = temp_history_path("secret-type");
+        std::fs::write(&path, r#"["hunter2-password"]"#).unwrap();
+        let (_, warning) = QueryHistory::load_from_with_warning(path);
+        assert!(!warning.unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn invalid_utf8_warning_says_so() {
+        let path = temp_history_path("utf8-warn");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let (_, warning) = QueryHistory::load_from_with_warning(path);
+        assert!(warning.unwrap().contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn corrupt_file_gives_a_warning_naming_the_backup() {
+        let path = temp_history_path("warn");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (_, warning) = QueryHistory::load_from_with_warning(path);
+        assert!(warning.unwrap().contains("corrupt-"));
+    }
+
+    #[test]
+    fn valid_and_missing_files_give_no_warning() {
+        let path = temp_history_path("nowarn");
+        let (_, w) = QueryHistory::load_from_with_warning(path.clone());
+        assert!(w.is_none());
+        let mut h = QueryHistory::load_from(path.clone());
+        h.push(make_entry("q", "SELECT 1", true)).unwrap();
+        let (h, w) = QueryHistory::load_from_with_warning(path);
+        assert!(w.is_none());
+        assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_file_warns_and_disables_saving() {
+        let path = temp_history_path("unreadable-warn");
+        std::fs::create_dir(&path).unwrap();
+        let (h, warning) = QueryHistory::load_from_with_warning(path);
+        assert!(warning.unwrap().contains("will not be saved"));
+        assert!(h.save_disabled);
     }
 
     // Compatibility guard: history.json files written by earlier releases
@@ -452,5 +716,51 @@ mod tests {
             assert_eq!(parse_nanos(n), parse_nanos(o), "{n} vs {o}");
         }
         assert_eq!(raw.as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn second_changed_disables_saving_and_leaves_the_file() {
+        let path = temp_history_path("changed-twice");
+        std::fs::write(&path, "{ not json").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let (h, warning) = QueryHistory::load_with(path.clone(), &|_, _| {
+            calls.set(calls.get() + 1);
+            Ok(SetAside::Changed)
+        });
+        assert_eq!(calls.get(), 2);
+        assert!(h.save_disabled);
+        assert!(warning.unwrap().contains("kept changing"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn gone_ends_the_load_quietly() {
+        let path = temp_history_path("gone");
+        std::fs::write(&path, "{ not json").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let (h, warning) = QueryHistory::load_with(path, &|_, _| {
+            calls.set(calls.get() + 1);
+            Ok(SetAside::Gone)
+        });
+        assert_eq!(calls.get(), 1);
+        assert!(!h.save_disabled);
+        assert!(warning.is_none());
+        assert_eq!(h.len(), 0);
+    }
+
+    #[test]
+    fn unreadable_file_on_the_second_pass_disables_saving() {
+        let path = temp_history_path("reload-error");
+        std::fs::write(&path, "{ not json").unwrap();
+        // After the first Changed, the path becomes a directory: the reload
+        // fails with an error that is not NotFound.
+        let (h, warning) = QueryHistory::load_with(path.clone(), &|p, _| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+            Ok(SetAside::Changed)
+        });
+        assert!(h.save_disabled);
+        assert!(warning.unwrap().contains("could not be read"));
+        assert!(path.is_dir());
     }
 }

@@ -96,7 +96,7 @@ impl App {
             .ok()
             .map(|p| Arc::new(tokio::sync::Mutex::new(AiAgent::new(p))));
 
-        let query_history = QueryHistory::load();
+        let (query_history, history_warning) = QueryHistory::load_with_warning();
         let history_count = query_history.len();
 
         let (bookmarks, bookmark_warning) = match BookmarkManager::load() {
@@ -171,15 +171,19 @@ impl App {
                 history_count,
             ),
         }];
-        for warning in [config_warning, bookmark_warning, schema_error]
-            .into_iter()
-            .flatten()
-            .chain(
-                mask_warnings
-                    .iter()
-                    .map(|w| format!("Mask rule matches nothing: {w}")),
-            )
-        {
+        for warning in [
+            config_warning,
+            bookmark_warning,
+            history_warning,
+            schema_error,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            mask_warnings
+                .iter()
+                .map(|w| format!("Mask rule matches nothing: {w}")),
+        ) {
             chat_messages.push(ChatMessage {
                 role: "error".to_string(),
                 content: warning,

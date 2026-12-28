@@ -9,9 +9,9 @@
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::db::fsutil::write_private;
+use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private, SetAside};
 
 const MAX_BOOKMARKS: usize = 100;
 
@@ -80,42 +80,52 @@ impl BookmarkManager {
     /// it is renamed to `<name>.corrupt-<timestamp>` (never overwritten) and a
     /// warning is returned alongside an empty manager.
     pub fn load_from(file_path: PathBuf) -> Result<(Self, Option<String>)> {
+        Self::load_with(file_path, &set_aside_corrupt)
+    }
+
+    /// `load_from` with the set-aside step injectable, so tests can drive the
+    /// retry branches.
+    fn load_with(
+        file_path: PathBuf,
+        set_aside: &dyn Fn(&Path, &[u8]) -> std::io::Result<SetAside>,
+    ) -> Result<(Self, Option<String>)> {
         let mut manager = Self {
             bookmarks: Vec::new(),
             file_path: Some(file_path.clone()),
         };
         let mut warning = None;
 
-        if file_path.exists() {
-            let data =
-                std::fs::read_to_string(&file_path).context("Could not read bookmarks file")?;
-            match serde_json::from_str::<Vec<Bookmark>>(&data) {
-                Ok(saved) => manager.bookmarks = saved,
-                Err(e) => {
-                    let stamp = Timestamp::now().strftime("%Y%m%d%H%M%S");
-                    // Never reuse a name: a second corrupt file in the same
-                    // second must not replace the first backup.
-                    let mut backup = PathBuf::new();
-                    for n in 0u32.. {
-                        let mut name = file_path.clone().into_os_string();
-                        name.push(if n == 0 {
-                            format!(".corrupt-{}", stamp)
-                        } else {
-                            format!(".corrupt-{}-{}", stamp, n)
-                        });
-                        backup = PathBuf::from(name);
-                        if !backup.exists() {
-                            break;
-                        }
-                    }
-                    std::fs::rename(&file_path, &backup)
-                        .context("Could not set aside the corrupt bookmarks file")?;
+        // A second pass only happens when another instance changed the file
+        // between our read and the set-aside.
+        for attempt in 0..2 {
+            let data = match std::fs::read(&file_path) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e).context("Could not read bookmarks file"),
+            };
+            let e = match serde_json::from_slice::<Vec<Bookmark>>(&data) {
+                Ok(saved) => {
+                    manager.bookmarks = saved;
+                    break;
+                }
+                Err(e) => e,
+            };
+            match set_aside(&file_path, &data)
+                .context("Could not set aside the corrupt bookmarks file")?
+            {
+                SetAside::Moved(backup) => {
                     warning = Some(format!(
                         "Bookmarks file could not be read ({}). Moved it to {} and started empty.",
-                        e,
+                        parse_error_location(&e),
                         backup.display()
                     ));
+                    break;
                 }
+                SetAside::Gone => break,
+                SetAside::Changed if attempt == 0 => continue,
+                SetAside::Changed => anyhow::bail!(
+                    "Bookmarks file kept changing while it was loaded; it was left as it is"
+                ),
             }
         }
 
@@ -423,6 +433,16 @@ mod persistence_tests {
     }
 
     #[test]
+    fn warning_does_not_quote_file_contents() {
+        let path = temp_file("secret");
+        std::fs::write(&path, r#"["hunter2-password"]"#).unwrap();
+        let (_, warning) = BookmarkManager::load_from(path).unwrap();
+        let warning = warning.unwrap();
+        assert!(!warning.contains("hunter2"), "{warning}");
+        assert!(warning.contains("line 1"), "{warning}");
+    }
+
+    #[test]
     fn second_corrupt_file_does_not_replace_the_first_backup() {
         let path = temp_file("twice");
         std::fs::write(&path, "first bad").unwrap();
@@ -519,5 +539,45 @@ mod persistence_tests {
         assert!(raw[1]["created_at"].as_str().unwrap().ends_with('Z'));
         assert!(raw[1]["last_used"].is_null());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn second_changed_is_an_error_and_leaves_the_file() {
+        let path = temp_file("changed-twice");
+        std::fs::write(&path, "{ not json").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = BookmarkManager::load_with(path.clone(), &|_, _| {
+            calls.set(calls.get() + 1);
+            Ok(SetAside::Changed)
+        })
+        .expect_err("must fail");
+        assert_eq!(calls.get(), 2);
+        assert!(err.to_string().contains("kept changing"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn gone_gives_an_empty_manager_without_a_warning() {
+        let path = temp_file("gone");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (mgr, warning) = BookmarkManager::load_with(path, &|_, _| Ok(SetAside::Gone)).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(mgr.count(), 0);
+    }
+
+    #[test]
+    fn unreadable_file_on_the_second_pass_is_an_error() {
+        let path = temp_file("reload-error");
+        std::fs::write(&path, "{ not json").unwrap();
+        let err = BookmarkManager::load_with(path.clone(), &|p, _| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+            Ok(SetAside::Changed)
+        })
+        .expect_err("must fail");
+        assert!(
+            err.to_string().contains("Could not read bookmarks file"),
+            "{err}"
+        );
     }
 }
