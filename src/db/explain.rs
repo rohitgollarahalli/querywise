@@ -42,7 +42,7 @@ impl ExplainResult {
     }
 }
 
-/// Check user input for `:plan` and return the single statement to explain.
+/// Check the input of `:plan` (and the MCP `explain` tool) and return the single statement to explain.
 ///
 /// The text is pasted after `EXPLAIN`, so it has to be exactly one read-only
 /// statement. Databases disagree on comment, bracket and escape syntax
@@ -57,7 +57,7 @@ impl ExplainResult {
 /// - a `;` outside quotes, other than trailing ones
 ///
 /// What is left is checked against an allow-list: the first keyword (after
-/// whitespace and `(`) must be SELECT, WITH, VALUES or TABLE. That also rules
+/// whitespace and `(`) must be SELECT, WITH or VALUES. That also rules
 /// out EXPLAIN and ANALYZE (ANALYZE would execute the query) and PRAGMA.
 /// A WITH body must not contain DELETE, UPDATE, INSERT, REPLACE or MERGE, which would
 /// be data-modifying CTEs on Postgres.
@@ -76,9 +76,9 @@ pub fn validate_plan_input(sql: &str) -> Result<String, String> {
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect::<String>()
         .to_uppercase();
-    if !matches!(first_word.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE") {
+    if !matches!(first_word.as_str(), "SELECT" | "WITH" | "VALUES") {
         return Err(
-            ":plan only takes a SELECT, WITH, VALUES or TABLE query (no EXPLAIN, ANALYZE or PRAGMA)."
+            "Only a SELECT, WITH or VALUES query can be explained (no EXPLAIN, ANALYZE or PRAGMA)."
                 .to_string(),
         );
     }
@@ -93,7 +93,7 @@ pub fn validate_plan_input(sql: &str) -> Result<String, String> {
                 )
             });
         if writes {
-            return Err(":plan does not accept WITH queries that modify data.".to_string());
+            return Err("WITH queries that modify data are not accepted.".to_string());
         }
     }
     Ok(trimmed.to_string())
@@ -104,7 +104,7 @@ pub fn validate_plan_input(sql: &str) -> Result<String, String> {
 fn plan_code_outside_quotes(sql: &str) -> Result<String, String> {
     let unsupported = |what: &str| {
         Err(format!(
-            ":plan does not accept {} (it reads differently across databases).",
+            "Not accepted: {} (it reads differently across databases).",
             what
         ))
     };
@@ -112,7 +112,7 @@ fn plan_code_outside_quotes(sql: &str) -> Result<String, String> {
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
     {
-        return Err(":plan does not accept control characters.".to_string());
+        return Err("Control characters are not accepted.".to_string());
     }
     let mut code = String::new();
     let mut chars = sql.chars().peekable();
@@ -122,7 +122,7 @@ fn plan_code_outside_quotes(sql: &str) -> Result<String, String> {
                 code.push(' ');
                 loop {
                     match chars.next() {
-                        None => return Err("Unterminated quote in :plan input.".to_string()),
+                        None => return Err("Unterminated quote.".to_string()),
                         Some('\\') => return unsupported("a backslash inside quotes"),
                         // A doubled quote is an escaped quote, not the end.
                         Some(q) if q == c => {
@@ -138,7 +138,7 @@ fn plan_code_outside_quotes(sql: &str) -> Result<String, String> {
             }
             ';' => {
                 return Err(
-                    ":plan accepts a single statement. Remove the extra ';' and what follows."
+                    "Only a single statement is accepted. Remove the extra ';' and what follows."
                         .to_string(),
                 )
             }
@@ -330,6 +330,7 @@ mod tests {
             " ( explain select 1)",
             "PRAGMA foreign_keys = OFF",
             "DROP TABLE t",
+            "TABLE t",
             "DELETE FROM t",
         ] {
             assert!(validate_plan_input(q).is_err(), "should reject: {}", q);
@@ -343,7 +344,6 @@ mod tests {
             "(SELECT 1)",
             "with c as (select 1) select * from c",
             "VALUES (1)",
-            "TABLE t",
         ] {
             assert!(validate_plan_input(q).is_ok(), "should accept: {}", q);
         }

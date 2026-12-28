@@ -147,7 +147,7 @@ Follow-up questions build on your earlier questions and the SQL they produced ("
 ### Query plans
 
 `:plan` runs the database's own `EXPLAIN` (`EXPLAIN QUERY PLAN` on SQLite) and shows the result.
-It never uses `ANALYZE`, so the query itself is not executed. To keep it that way, `:plan` only accepts a single `SELECT`, `WITH`, `VALUES` or `TABLE` query without comments, `[`, `#` or `$`, and refuses `EXPLAIN`, `ANALYZE` and `PRAGMA`. `WITH` queries that contain `DELETE`, `UPDATE`, `INSERT`, `REPLACE` or `MERGE`, and control characters (such as NUL), are refused too. Example on SQLite:
+It never uses `ANALYZE`, so the query itself is not executed. To keep it that way, `:plan` only accepts a single `SELECT`, `WITH` or `VALUES` query without comments, `[`, `#` or `$`, and refuses `EXPLAIN`, `ANALYZE` and `PRAGMA`. `WITH` queries that contain `DELETE`, `UPDATE`, `INSERT`, `REPLACE` or `MERGE`, and control characters (such as NUL), are refused too. Example on SQLite:
 
 ```
 > :plan SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.id
@@ -270,7 +270,7 @@ Honest limits:
 | `list_tables` | Lists tables and views: schema, name, kind and the planner's estimated row count. |
 | `describe_table` | Lists the columns of one table (`table`, optional `schema`): type, nullable, primary key, and whether the column is masked. |
 | `query` | Runs one read-only SQL statement (`sql`). Cells are strings, and SQL NULL is the text `NULL`. |
-| `explain` | Shows the execution plan of one read-only query (`sql`: a SELECT, WITH, VALUES or TABLE statement) without running it: `EXPLAIN QUERY PLAN` on SQLite, `EXPLAIN` on PostgreSQL and MySQL, never `ANALYZE`. It first passes the same policy as `query`, and rejects `EXPLAIN` and `PRAGMA` in the text and SQL comments. The plan comes back as rows, capped like a query result, and is audited like one. |
+| `explain` | Shows the execution plan of one read-only query (`sql`: a SELECT, WITH or VALUES statement) without running it: `EXPLAIN QUERY PLAN` on SQLite, `EXPLAIN` on PostgreSQL and MySQL, never `ANALYZE`. It first passes the same policy as `query`, and rejects `EXPLAIN` and `PRAGMA` in the text and SQL comments. The plan comes back as rows, capped like a query result, and is audited like one. |
 
 Every call goes through the same gate as the TUI: the read-only check, masking, the row, cell and size caps, the statement timeout, and the audit log. Start it with a SQLite file or a URL:
 

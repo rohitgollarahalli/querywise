@@ -1094,6 +1094,13 @@ fn explain_returns_a_plan_and_never_runs_or_writes() {
         "EXPLAIN QUERY PLAN SELECT 1",
         "SELECT 1 -- x",
         "PRAGMA table_info(t)",
+        // Only the read-only policy (gate.refusal) catches these, not the
+        // plan-input check.
+        "SELECT load_extension('x')",
+        "SELECT 1 INTO x",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM (WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d) x",
+        "TABLE t",
     ];
     for (i, sql) in refused.iter().enumerate() {
         let (err, v) = c.tool(10 + i as u64, "explain", json!({ "sql": sql }));
@@ -1111,7 +1118,8 @@ fn explain_returns_a_plan_and_never_runs_or_writes() {
             && r["sql"]
                 .as_str()
                 .unwrap()
-                .contains("EXPLAIN QUERY PLAN SELECT v FROM t")),
+                .contains("EXPLAIN QUERY PLAN SELECT v FROM t")
+            && r["request"] == "SELECT v FROM t WHERE id = 1"),
         "{log:?}"
     );
     let blocked: Vec<&str> = log
@@ -1122,4 +1130,23 @@ fn explain_returns_a_plan_and_never_runs_or_writes() {
     for sql in refused {
         assert!(blocked.contains(&sql), "{sql} not audited: {blocked:?}");
     }
+}
+
+#[test]
+fn explain_respects_masks() {
+    let dir = Dir::new("explainmask");
+    let db = seed(&dir);
+    dir.config("[[mask]]\ntable = \"users\"\ncolumns = [\"email\"]\n");
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    let (err, v) = c.tool(
+        2,
+        "explain",
+        json!({"sql":"SELECT name FROM users WHERE email = 'x'"}),
+    );
+    assert!(err, "{v}");
+    let (err, v) = c.tool(3, "explain", json!({"sql":"SELECT * FROM users"}));
+    assert!(!err, "{v}");
+    assert!(!v.to_string().contains("canary"), "{v}");
+    c.finish();
 }
