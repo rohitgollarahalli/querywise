@@ -261,7 +261,12 @@ impl App {
     /// the next status change.
     pub fn show_role_notice(&mut self, can_write: bool, notice: String) {
         if can_write {
-            self.status = "WARNING: this database role can write (see chat)".to_string();
+            // Keep what is there (the connection line, or the mask-rule
+            // warning, which stays first) and add the role warning.
+            self.status = format!(
+                "{} | WARNING: this database role can write (see chat)",
+                self.status
+            );
         }
         self.chat_messages.push(ChatMessage {
             role: if can_write { "error" } else { "info" }.to_string(),
@@ -1146,6 +1151,27 @@ mod tests {
         assert_eq!(command_arg(":explainx", ":explain"), None);
         assert_eq!(command_arg(":bookmarks", ":bookmark"), None);
         assert_eq!(command_arg("select 1", ":plan"), None);
+    }
+
+    #[tokio::test]
+    async fn role_warning_keeps_the_existing_status_and_mask_warning() {
+        let mut app = test_app().await;
+        let before = app.status.clone();
+        app.show_role_notice(true, "the database role can write".to_string());
+        assert!(app.status.starts_with(&before), "{}", app.status);
+        assert!(app.status.contains("role can write"), "{}", app.status);
+
+        app.status = "WARNING: 2 mask rules match nothing (see chat) | 5 tables".to_string();
+        app.show_role_notice(true, "x".to_string());
+        assert_eq!(
+            app.status,
+            "WARNING: 2 mask rules match nothing (see chat) | 5 tables | WARNING: this database role can write (see chat)"
+        );
+
+        // A notice that is not a write warning leaves the status alone.
+        let kept = app.status.clone();
+        app.show_role_notice(false, "could not check role privileges".to_string());
+        assert_eq!(app.status, kept);
     }
 
     async fn test_app() -> App {

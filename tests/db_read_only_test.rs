@@ -898,6 +898,10 @@ async fn role_check_is_not_applicable_on_mysql() {
 
 /// A column-level grant and BYPASSRLS: the first can write, the second only
 /// reads wider and must stay quiet.
+///
+/// Needs PostgreSQL 15 or newer: the BYPASSRLS role must have no CREATE on
+/// `public`, which PostgreSQL 14 and older grant to PUBLIC. CI uses
+/// `postgres:16` from compose.yaml.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_warns_for_a_column_grant_and_ignores_bypassrls() {
     let Some(url) = postgres_url().await else {
