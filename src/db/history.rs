@@ -2,7 +2,7 @@ use anyhow::Result;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private, SetAside};
 
@@ -69,6 +69,15 @@ impl QueryHistory {
     /// untouched and saving is turned off for this session. Either way the
     /// original bytes are never overwritten, and a warning is returned.
     pub(crate) fn load_from_with_warning(path: PathBuf) -> (Self, Option<String>) {
+        Self::load_with(path, &set_aside_corrupt)
+    }
+
+    /// `load_from_with_warning` with the set-aside step injectable, so tests
+    /// can drive the retry branches.
+    fn load_with(
+        path: PathBuf,
+        set_aside: &dyn Fn(&Path, &[u8]) -> std::io::Result<SetAside>,
+    ) -> (Self, Option<String>) {
         let mut history = Self {
             entries: Vec::new(),
             path,
@@ -102,7 +111,7 @@ impl QueryHistory {
                     Err(e) => parse_error_location(&e),
                 },
             };
-            match set_aside_corrupt(&history.path, &data) {
+            match set_aside(&history.path, &data) {
                 Ok(SetAside::Moved(backup)) => {
                     warning = Some(format!(
                         "History file could not be read ({}). Moved it to {} and started empty.",
@@ -707,5 +716,51 @@ mod tests {
             assert_eq!(parse_nanos(n), parse_nanos(o), "{n} vs {o}");
         }
         assert_eq!(raw.as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn second_changed_disables_saving_and_leaves_the_file() {
+        let path = temp_history_path("changed-twice");
+        std::fs::write(&path, "{ not json").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let (h, warning) = QueryHistory::load_with(path.clone(), &|_, _| {
+            calls.set(calls.get() + 1);
+            Ok(SetAside::Changed)
+        });
+        assert_eq!(calls.get(), 2);
+        assert!(h.save_disabled);
+        assert!(warning.unwrap().contains("kept changing"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn gone_ends_the_load_quietly() {
+        let path = temp_history_path("gone");
+        std::fs::write(&path, "{ not json").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let (h, warning) = QueryHistory::load_with(path, &|_, _| {
+            calls.set(calls.get() + 1);
+            Ok(SetAside::Gone)
+        });
+        assert_eq!(calls.get(), 1);
+        assert!(!h.save_disabled);
+        assert!(warning.is_none());
+        assert_eq!(h.len(), 0);
+    }
+
+    #[test]
+    fn unreadable_file_on_the_second_pass_disables_saving() {
+        let path = temp_history_path("reload-error");
+        std::fs::write(&path, "{ not json").unwrap();
+        // After the first Changed, the path becomes a directory: the reload
+        // fails with an error that is not NotFound.
+        let (h, warning) = QueryHistory::load_with(path.clone(), &|p, _| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+            Ok(SetAside::Changed)
+        });
+        assert!(h.save_disabled);
+        assert!(warning.unwrap().contains("could not be read"));
+        assert!(path.is_dir());
     }
 }

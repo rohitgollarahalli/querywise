@@ -37,8 +37,9 @@ pub(crate) fn parse_error_location(e: &serde_json::Error) -> String {
 pub(crate) enum SetAside {
     /// The corrupt file was moved to this backup path.
     Moved(PathBuf),
-    /// The file no longer matches the bytes that failed to parse: another
-    /// instance replaced it. It was left alone and nothing was kept.
+    /// The file no longer matches the bytes that failed to parse, or is no
+    /// longer the file we read: another instance replaced it. It was left
+    /// alone and nothing was kept.
     Changed,
     /// The file is already gone (another instance moved it aside first).
     Gone,
@@ -56,20 +57,56 @@ pub(crate) enum SetAside {
 /// `create_new` and copying `expected` into it. Neither can replace an
 /// existing backup, on any platform.
 ///
-/// A small window remains between the check that the file still holds
-/// `expected` (the read of the backup, or of `path` on the copy route) and the
-/// removal of the original: if another instance saves a new file in that gap,
-/// the removal deletes that new file. It stays only if it was the same bytes.
-/// Closing it needs a lock shared by all instances, which we do not have.
+/// Just before removing the original, `path` is checked to still be the file
+/// we backed up: same device and inode on Unix (the hard link shares the
+/// inode, the copy route records it when it reads), and on other platforms
+/// the closest available check, file length and modification time. If another
+/// instance has renamed a new file over `path` by then, it is left alone, our
+/// backup is deleted (the replaced bytes are not worth keeping) and the result
+/// is `SetAside::Changed`.
+///
+/// This narrows a race, it does not close it: another instance can still
+/// replace the file between that check and the removal, and the removal then
+/// deletes its new file. Closing it needs a lock shared by all instances,
+/// which we do not have.
+///
+/// Permissions: the copy gets mode 0600. The hard-link backup is the original
+/// file under a second name, so it keeps the original's mode (we do not chmod
+/// an inode the other name also uses).
 pub(crate) fn set_aside_corrupt(path: &Path, expected: &[u8]) -> Result<SetAside> {
-    let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S").to_string();
-    set_aside_inner(path, expected, true, &stamp, &|p| std::fs::remove_file(p))
+    set_aside_with(path, expected, true)
 }
 
-#[cfg(test)]
+/// Identity of a file, to tell whether `path` was replaced.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct FileId {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(not(unix))]
+    len_mtime: (u64, Option<std::time::SystemTime>),
+}
+
+impl FileId {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev_ino: (meta.dev(), meta.ino()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len_mtime: (meta.len(), meta.modified().ok()),
+            }
+        }
+    }
+}
+
 fn set_aside_with(path: &Path, expected: &[u8], use_link: bool) -> Result<SetAside> {
     let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S").to_string();
-    set_aside_inner(path, expected, use_link, &stamp, &|p| {
+    set_aside_inner(path, expected, use_link, &stamp, &|| {}, &|p| {
         std::fs::remove_file(p)
     })
 }
@@ -79,6 +116,7 @@ fn set_aside_inner(
     expected: &[u8],
     mut use_link: bool,
     stamp: &str,
+    before_check: &dyn Fn(),
     remove: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<SetAside> {
     use std::io::ErrorKind;
@@ -96,8 +134,12 @@ fn set_aside_inner(
                 Ok(()) => {
                     // The link holds whatever the file held when we linked.
                     // If that is not what failed to parse, undo.
-                    match std::fs::read(&backup) {
-                        Ok(bytes) if bytes == expected => {}
+                    let linked = std::fs::read(&backup)
+                        .and_then(|bytes| Ok((bytes, std::fs::metadata(&backup)?)));
+                    match linked {
+                        Ok((bytes, meta)) if bytes == expected => {
+                            return finish(path, backup, FileId::of(&meta), before_check, remove);
+                        }
                         Ok(_) => {
                             let _ = std::fs::remove_file(&backup);
                             return Ok(SetAside::Changed);
@@ -107,7 +149,6 @@ fn set_aside_inner(
                             return Err(e);
                         }
                     }
-                    return finish(path, backup, remove);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SetAside::Gone),
@@ -116,12 +157,20 @@ fn set_aside_inner(
             }
         }
 
-        match std::fs::read(path) {
-            Ok(bytes) if bytes == expected => {}
+        // Read through one handle so the id is that of the bytes we compare.
+        let read = std::fs::File::open(path).and_then(|mut f| {
+            use std::io::Read;
+            let id = FileId::of(&f.metadata()?);
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)?;
+            Ok((bytes, id))
+        });
+        let original_id = match read {
+            Ok((bytes, id)) if bytes == expected => id,
             Ok(_) => return Ok(SetAside::Changed),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SetAside::Gone),
             Err(e) => return Err(e),
-        }
+        };
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -141,13 +190,34 @@ fn set_aside_inner(
             return Err(e);
         }
         drop(file);
-        return finish(path, backup, remove);
+        return finish(path, backup, original_id, before_check, remove);
     }
     unreachable!("the suffix counter does not run out")
 }
 
-/// Remove the original now that `backup` holds its bytes.
-fn finish(path: &Path, backup: PathBuf, remove: &dyn Fn(&Path) -> Result<()>) -> Result<SetAside> {
+/// Remove the original now that `backup` holds its bytes, unless `path` has
+/// been replaced by a different file since `original` was identified.
+fn finish(
+    path: &Path,
+    backup: PathBuf,
+    original: FileId,
+    before_check: &dyn Fn(),
+    remove: &dyn Fn(&Path) -> Result<()>,
+) -> Result<SetAside> {
+    before_check();
+    match std::fs::metadata(path) {
+        Ok(meta) if FileId::of(&meta) == original => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&backup);
+            return Ok(SetAside::Changed);
+        }
+        // Already moved aside by another instance; our backup holds the bytes.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SetAside::Moved(backup)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&backup);
+            return Err(e);
+        }
+    }
     match remove(path) {
         Ok(()) => Ok(SetAside::Moved(backup)),
         // Another instance moved the same file aside first; our backup still
@@ -347,7 +417,7 @@ mod tests {
                 std::fs::write(PathBuf::from(name), data).unwrap();
             }
             std::fs::write(&path, b"third").unwrap();
-            let out = set_aside_inner(&path, b"third", use_link, "20260101000000", &|p| {
+            let out = set_aside_inner(&path, b"third", use_link, "20260101000000", &|| {}, &|p| {
                 std::fs::remove_file(p)
             })
             .unwrap();
@@ -365,13 +435,56 @@ mod tests {
     }
 
     #[test]
+    fn a_file_swapped_in_before_the_removal_is_left_alone() {
+        for use_link in [true, false] {
+            let path = temp_file("swap");
+            std::fs::write(&path, b"bad").unwrap();
+            // Another instance renames a new valid file over `path` after we
+            // backed up the corrupt one.
+            let swap = || {
+                let mut other = path.as_os_str().to_owned();
+                other.push(".other.tmp");
+                let other = PathBuf::from(other);
+                std::fs::write(&other, b"[]").unwrap();
+                std::fs::rename(&other, &path).unwrap();
+            };
+            let out = set_aside_inner(&path, b"bad", use_link, "20260101000000", &swap, &|p| {
+                std::fs::remove_file(p)
+            })
+            .unwrap();
+            assert!(
+                matches!(out, SetAside::Changed),
+                "use_link={use_link}: {out:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+            assert!(backups_in(&path).is_empty(), "use_link={use_link}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_backup_keeps_the_original_mode_and_copy_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for (use_link, want) in [(true, 0o644), (false, 0o600)] {
+            let path = temp_file("modes");
+            std::fs::write(&path, b"bad").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let SetAside::Moved(b) = set_aside_with(&path, b"bad", use_link).unwrap() else {
+                panic!("expected Moved");
+            };
+            assert_eq!(mode(&b), want, "use_link={use_link}");
+        }
+    }
+
+    #[test]
     fn failed_remove_of_the_original_deletes_the_new_backup() {
         // A closure stands in for the removal failing (for example a
         // read-only directory, where the link itself could not be made).
         for use_link in [true, false] {
             let path = temp_file("noremove");
             std::fs::write(&path, b"bad").unwrap();
-            let out = set_aside_inner(&path, b"bad", use_link, "20260101000000", &|_| {
+            let out = set_aside_inner(&path, b"bad", use_link, "20260101000000", &|| {}, &|_| {
                 Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
             });
             assert_eq!(

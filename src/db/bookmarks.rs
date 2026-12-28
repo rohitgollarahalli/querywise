@@ -9,7 +9,7 @@
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private, SetAside};
 
@@ -80,6 +80,15 @@ impl BookmarkManager {
     /// it is renamed to `<name>.corrupt-<timestamp>` (never overwritten) and a
     /// warning is returned alongside an empty manager.
     pub fn load_from(file_path: PathBuf) -> Result<(Self, Option<String>)> {
+        Self::load_with(file_path, &set_aside_corrupt)
+    }
+
+    /// `load_from` with the set-aside step injectable, so tests can drive the
+    /// retry branches.
+    fn load_with(
+        file_path: PathBuf,
+        set_aside: &dyn Fn(&Path, &[u8]) -> std::io::Result<SetAside>,
+    ) -> Result<(Self, Option<String>)> {
         let mut manager = Self {
             bookmarks: Vec::new(),
             file_path: Some(file_path.clone()),
@@ -101,7 +110,7 @@ impl BookmarkManager {
                 }
                 Err(e) => e,
             };
-            match set_aside_corrupt(&file_path, &data)
+            match set_aside(&file_path, &data)
                 .context("Could not set aside the corrupt bookmarks file")?
             {
                 SetAside::Moved(backup) => {
@@ -530,5 +539,45 @@ mod persistence_tests {
         assert!(raw[1]["created_at"].as_str().unwrap().ends_with('Z'));
         assert!(raw[1]["last_used"].is_null());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn second_changed_is_an_error_and_leaves_the_file() {
+        let path = temp_file("changed-twice");
+        std::fs::write(&path, "{ not json").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = BookmarkManager::load_with(path.clone(), &|_, _| {
+            calls.set(calls.get() + 1);
+            Ok(SetAside::Changed)
+        })
+        .expect_err("must fail");
+        assert_eq!(calls.get(), 2);
+        assert!(err.to_string().contains("kept changing"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn gone_gives_an_empty_manager_without_a_warning() {
+        let path = temp_file("gone");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (mgr, warning) = BookmarkManager::load_with(path, &|_, _| Ok(SetAside::Gone)).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(mgr.count(), 0);
+    }
+
+    #[test]
+    fn unreadable_file_on_the_second_pass_is_an_error() {
+        let path = temp_file("reload-error");
+        std::fs::write(&path, "{ not json").unwrap();
+        let err = BookmarkManager::load_with(path.clone(), &|p, _| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+            Ok(SetAside::Changed)
+        })
+        .expect_err("must fail");
+        assert!(
+            err.to_string().contains("Could not read bookmarks file"),
+            "{err}"
+        );
     }
 }
