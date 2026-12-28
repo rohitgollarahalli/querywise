@@ -833,7 +833,7 @@ async fn postgres_warns_for_superuser_and_stays_quiet_for_a_read_only_role() {
         .await
         .unwrap();
     let db_name = admin
-        .execute_query("SELECT current_database()")
+        .execute_query("SELECT current_database()::text")
         .await
         .unwrap()
         .rows[0][0]
@@ -937,7 +937,7 @@ async fn postgres_warns_for_a_column_grant_and_ignores_bypassrls() {
         .await
         .unwrap();
     let db_name = admin
-        .execute_query("SELECT current_database()")
+        .execute_query("SELECT current_database()::text")
         .await
         .unwrap()
         .rows[0][0]
