@@ -262,7 +262,7 @@ fn legacy_handshake_then_tools() {
     let tools = list["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["describe_table", "list_tables", "query"]);
+    assert_eq!(names, ["describe_table", "explain", "list_tables", "query"]);
     for t in tools {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
     }
@@ -1070,5 +1070,56 @@ fn eof_right_after_calls_never_panics_and_audits_every_call() {
             "round {round}: {log:?}"
         );
         assert_eq!(per_id.len(), 2, "round {round}: {log:?}");
+    }
+}
+
+#[test]
+fn explain_returns_a_plan_and_never_runs_or_writes() {
+    let dir = Dir::new("explain");
+    let db = seed(&dir);
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    let (err, v) = c.tool(2, "explain", json!({"sql":"SELECT v FROM t WHERE id = 1"}));
+    assert!(!err, "{v}");
+    let text = v.to_string();
+    assert!(text.contains("SEARCH") && text.contains("t"), "{text}");
+    // Refused with the same policy as `query`, and nothing is changed.
+    let refused = [
+        "DROP TABLE t",
+        "INSERT INTO t (v) VALUES ('x')",
+        "DELETE FROM t",
+        "SELECT 1; DROP TABLE t",
+        "EXPLAIN ANALYZE SELECT 1",
+        "EXPLAIN (ANALYZE) SELECT 1",
+        "EXPLAIN QUERY PLAN SELECT 1",
+        "SELECT 1 -- x",
+        "PRAGMA table_info(t)",
+    ];
+    for (i, sql) in refused.iter().enumerate() {
+        let (err, v) = c.tool(10 + i as u64, "explain", json!({ "sql": sql }));
+        assert!(err, "{sql}: {v}");
+        assert_eq!(v["code"], "blocked", "{sql}: {v}");
+    }
+    let (err, v) = c.tool(40, "query", json!({"sql":"SELECT count(*) FROM t"}));
+    assert!(!err);
+    assert_eq!(rows(&v), [["2"]]);
+    c.finish();
+    let log = dir.audit();
+    assert!(
+        log.iter().any(|r| r["decision"] == "ran"
+            && r["who"] == "mcp"
+            && r["sql"]
+                .as_str()
+                .unwrap()
+                .contains("EXPLAIN QUERY PLAN SELECT v FROM t")),
+        "{log:?}"
+    );
+    let blocked: Vec<&str> = log
+        .iter()
+        .filter(|r| r["decision"] == "blocked")
+        .map(|r| r["sql"].as_str().unwrap())
+        .collect();
+    for sql in refused {
+        assert!(blocked.contains(&sql), "{sql} not audited: {blocked:?}");
     }
 }
