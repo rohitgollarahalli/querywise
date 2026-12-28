@@ -1780,3 +1780,33 @@ async fn a_column_renamed_to_a_masked_name_is_masked() {
     assert_eq!(r.columns, vec!["id", "email", "name"]);
     assert_eq!(r.rows[0], vec!["1", "***", "n1"]);
 }
+
+#[tokio::test]
+async fn a_zero_row_result_from_a_masked_table_is_returned_without_a_fresh_schema_read() {
+    let d = Dir::new("zero");
+    let l = live(
+        &d,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+        &format!("INSERT INTO t VALUES (1, 'n1', '{SECRET}')"),
+    )
+    .await;
+    let base = l.gate.schema_reads();
+    for sql in [
+        "SELECT * FROM t WHERE 1 = 0",
+        "SELECT * FROM t WHERE id = 99",
+        "SELECT * FROM t LIMIT 0",
+        "SELECT email FROM t WHERE id = 99",
+    ] {
+        let r = l
+            .gate
+            .query(sql, "t")
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        assert!(r.rows.is_empty(), "{sql}: {r:?}");
+    }
+    assert_eq!(
+        l.gate.schema_reads(),
+        base,
+        "no schema read for empty results"
+    );
+}

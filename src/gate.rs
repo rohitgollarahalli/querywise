@@ -502,7 +502,9 @@ impl Gate {
     ) -> Result<(QueryResult, usize)> {
         let mut plan = plan;
         if let (true, Some(p), Ok(r)) = (enforce, plan.as_ref(), outcome.as_ref()) {
-            if !mask::fits(p, &self.masks, &r.columns) {
+            // An empty result has no values to leak, and sqlx names columns
+            // from rows, so it has no names to check either.
+            if !r.rows.is_empty() && !mask::fits(p, &self.masks, &r.columns) {
                 let read = self.schema_with(who, Read::Fresh).await;
                 let replanned = if read.is_ok() {
                     self.mask_plan(sql)

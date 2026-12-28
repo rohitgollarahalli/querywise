@@ -49,6 +49,10 @@ pub enum QueryError {
     /// account (it sets no server-side limit there). Not a timeout.
     #[error("{0}")]
     ServerStopped(&'static str),
+    /// SQLite: the schema changed while the query ran, so its column names
+    /// and its rows may come from two different layouts. Nothing is returned.
+    #[error("the table changed while the query ran, so the result was dropped; try again")]
+    SchemaChanged,
 }
 
 impl QueryError {
@@ -719,7 +723,13 @@ impl Database {
                 SqlitePoolOptions::new()
                     .max_connections(max_connections)
                     .acquire_timeout(acquire_timeout)
-                    .connect(url)
+                    // No statement cache: a cached statement keeps the column
+                    // names it was first prepared with, even when SQLite later
+                    // prepares it again against a changed schema.
+                    .connect_with(
+                        <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(url)?
+                            .statement_cache_capacity(0),
+                    )
                     .await?,
             )
         } else {
@@ -1055,20 +1065,34 @@ impl Database {
             canceller,
         } = options;
         let is_sqlite = self.db_type == "sqlite";
+        let mut schema_before = None;
         if is_sqlite {
             // A cancelled safe-mode run on the single in-memory connection can
             // leave the authorizer installed; start every run without it.
             if let Err(e) = set_sqlite_authorizer(&mut *conn, false, is_sqlite).await {
                 return (Err(e), false);
             }
-            // Another process may have changed the schema since this pooled
-            // connection last looked. SQLite notices only when a statement
-            // steps, but sqlx has by then read the column names and count
-            // from the statement as prepared against the old schema: the
-            // headers would be stale (or a row longer than its header
-            // would panic the driver). Stepping a statement that reads the
-            // schema first makes SQLite drop the old schema, so the query
-            // is prepared against the current one.
+            // The schema version, read on this same connection before
+            // anything else about the schema. It is read again once the
+            // rows are in (`schema_stable`): a change by another process
+            // anywhere in between bumps it. Column names come from the
+            // statement as prepared and the rows from when it steps, and
+            // SQLite prepares again at step time when the schema moved, so
+            // across a change they could come from two layouts.
+            match sqlite_schema_version::<DB>(&mut *conn).await {
+                Ok(v) => schema_before = Some(v),
+                Err(e) => return (Err(e), false),
+            }
+            // This pooled connection may still hold the schema it loaded
+            // earlier: a statement is prepared against that, and SQLite
+            // notices the change only when it steps. Stepping a statement
+            // that reads the schema first makes SQLite drop the old one, so
+            // the query is prepared against the current one. (Reading the
+            // version does not do that, and must come first: read after
+            // this it could already show the newer schema while the query
+            // is still prepared against the older.) Connections keep no
+            // statement cache (see `connect`), because a cached statement
+            // keeps the column names it was first prepared with.
             if let Err(e) = sqlx::raw_sql("SELECT 1 FROM sqlite_master LIMIT 1")
                 .execute(&mut *conn)
                 .await
@@ -1089,6 +1113,7 @@ impl Database {
                 }
             }
             let result = collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
+            let result = schema_stable::<DB>(&mut *conn, schema_before, result).await;
             // Same reasoning as below: a cut-short stream on Postgres/MySQL
             // leaves the rest of the result in flight, so close the connection.
             let clean = is_sqlite || !result.as_ref().is_ok_and(Collected::cut_short);
@@ -1186,6 +1211,7 @@ impl Database {
         {
             return (result, false);
         }
+        let result = schema_stable::<DB>(&mut *conn, schema_before, result).await;
         // Postgres and MySQL keep sending the rest of a result the client
         // stopped reading, so after a cut-short run the connection is not
         // safe to reset or reuse: leave it unclean and the guard closes it.
@@ -1243,6 +1269,56 @@ where
 {
     session.store(0, Ordering::SeqCst);
     sqlx::raw_sql(end).execute(&mut *conn).await.is_ok()
+}
+
+/// SQLite's schema cookie, read on `conn`. It changes whenever any process
+/// changes the schema.
+async fn sqlite_schema_version<DB>(conn: &mut DB::Connection) -> Result<i64>
+where
+    DB: sqlx::Database,
+    DB::Row: CellText,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+{
+    let row = sqlx::raw_sql("PRAGMA schema_version")
+        .fetch_one(&mut *conn)
+        .await?;
+    row.full_cell_text(0)
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| anyhow::anyhow!("could not read the SQLite schema version"))
+}
+
+/// Whether a result that has rows may be kept: `before` is the schema
+/// version read before the query was prepared and `after` the one read
+/// when its rows were in. An empty result has no values to give away.
+fn keep_result(before: Option<i64>, after: i64, has_rows: bool) -> bool {
+    !has_rows || before.is_none_or(|b| b == after)
+}
+
+/// SQLite: drops a result whose schema changed during the query (see
+/// `keep_result`). Only results with rows are checked, so the user's own
+/// DDL in write mode, which returns none, is not undone by this.
+async fn schema_stable<DB>(
+    conn: &mut DB::Connection,
+    before: Option<i64>,
+    result: Result<Collected>,
+) -> Result<Collected>
+where
+    DB: sqlx::Database,
+    DB::Row: CellText,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+{
+    let Some(b) = before else { return result };
+    let Ok(c) = result else { return result };
+    if c.rows.is_empty() {
+        return Ok(c);
+    }
+    let after = sqlite_schema_version::<DB>(&mut *conn).await?;
+    if keep_result(Some(b), after, true) {
+        Ok(c)
+    } else {
+        Err(QueryError::SchemaChanged.into())
+    }
 }
 
 fn bound<'q, DB>(
@@ -2256,6 +2332,61 @@ pub(crate) mod tests {
         assert_eq!(f[0].sql.as_deref(), Some("SELECT 9"));
         assert!(f[0].message.contains("no runtime"));
         drop(rt);
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn a_result_with_rows_is_kept_only_if_the_schema_version_did_not_move() {
+        assert!(keep_result(Some(3), 3, true));
+        assert!(!keep_result(Some(3), 4, true));
+        // Nothing to give away in an empty result; not SQLite: no version.
+        assert!(keep_result(Some(3), 4, false));
+        assert!(keep_result(None, 4, true));
+    }
+
+    #[tokio::test]
+    async fn a_schema_change_during_the_query_drops_the_result() {
+        let (path, url) = temp_db_url("schema-moved");
+        let db = Database::connect(&url).await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        let other = Database::connect(&url).await.unwrap();
+        let mut conn = sqlite_pool(&db).acquire().await.unwrap();
+        let rows = || Collected {
+            columns: vec!["id".into()],
+            rows: vec![vec!["1".into()]],
+            rows_cut: false,
+            bytes_cut: false,
+            truncated_cells: 0,
+        };
+        let before = sqlite_schema_version::<sqlx::Sqlite>(&mut conn)
+            .await
+            .unwrap();
+        // Unchanged: kept.
+        let kept = schema_stable::<sqlx::Sqlite>(&mut conn, Some(before), Ok(rows())).await;
+        assert!(kept.is_ok());
+        // Another connection changes the schema "during the query".
+        other
+            .execute_query("ALTER TABLE t ADD COLUMN extra TEXT")
+            .await
+            .unwrap();
+        let moved = schema_stable::<sqlx::Sqlite>(&mut conn, Some(before), Ok(rows())).await;
+        let e = moved.err().expect("result dropped");
+        assert!(matches!(
+            e.downcast_ref::<QueryError>(),
+            Some(QueryError::SchemaChanged)
+        ));
+        // An empty result passes whatever happened.
+        let empty = Collected {
+            rows: vec![],
+            ..rows()
+        };
+        assert!(
+            schema_stable::<sqlx::Sqlite>(&mut conn, Some(before), Ok(empty))
+                .await
+                .is_ok()
+        );
+        drop(conn);
         let _ = std::fs::remove_file(path);
     }
 }
