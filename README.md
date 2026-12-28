@@ -106,7 +106,12 @@ querywise -f ./data.db --ai-provider ollama --model codellama
 
 # Run one query and exit
 querywise -f ./data.db -e "SELECT count(*) FROM users"
+
+# The same, as JSON (or --format csv) for a pipe: stdout holds only the data
+querywise -f ./data.db -e "SELECT id, email FROM users" --format json | jq '.[].email'
 ```
+
+`-e` prints tab-separated rows and a summary line by default. `--format csv` writes RFC 4180 CSV and `--format json` an array of objects keyed by column name; with either, the summary, the row-limit hint and warnings go to stderr, so stdout can be piped. An error also goes to stderr, with a non-zero exit code and nothing on stdout. SQL NULL is `null` in JSON and an empty field in CSV (an empty string is `""`). JSON values are strings, so big integers and decimals stay exact; a blob, or text that is not valid UTF-8, shows as `<binary>`. Masked columns show the same masked text in every format, and `max_rows` still applies. JSON refuses a result with two columns of the same name (alias them with `AS`). `--format` needs `-e`.
 
 `--model` only applies to Ollama. The model is picked in this order: `ollama_model` in config.toml, then `--model`, then the `OLLAMA_MODEL` environment variable. Anthropic and OpenAI use a fixed model.
 

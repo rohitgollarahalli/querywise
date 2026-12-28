@@ -23,6 +23,7 @@ use crate::db::bookmarks::BookmarkManager;
 use crate::db::explain::validate_plan_input;
 use crate::db::{Database, QueryHistory, SchemaInfo};
 use crate::gate::Gate;
+use crate::output::{render, OutputFormat};
 use crate::policy::{self, DbKind};
 use crate::query_input::QueryInput;
 use crate::ui;
@@ -280,6 +281,13 @@ impl App {
     }
 
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
+        self.execute_and_print_as(query, OutputFormat::Tsv).await
+    }
+
+    /// Runs `query` and prints it for `-e`. With `tsv` everything goes to
+    /// stdout; with `csv` and `json` stdout holds only the data, and the
+    /// summary and the truncation hints go to stderr, as errors do.
+    pub async fn execute_and_print_as(&self, query: &str, format: OutputFormat) -> Result<()> {
         for w in self.db.mask_warnings() {
             eprintln!("warning: mask rule matches nothing: {w}");
         }
@@ -291,23 +299,35 @@ impl App {
             eprintln!("warning: {warning}");
         }
         let result = result?;
-        println!("{}", result.columns.join("\t"));
-        for row in &result.rows {
-            println!("{}", row.join("\t"));
-        }
-        println!(
-            "\n{} ({} ms)",
-            result.rows_label(),
-            result.execution_time_ms
-        );
+        // Rendered before anything is written, so a refusal leaves stdout empty.
+        let body = render(&result, format)?;
+        let summary = format!("{} ({} ms)", result.rows_label(), result.execution_time_ms);
+        let mut notes = Vec::new();
         if result.truncated {
-            println!(
+            notes.push(format!(
                 "Results were cut at {} rows; raise max_rows in config.toml to see more.",
                 result.row_count
-            );
+            ));
         }
         if let Some(hint) = result.size_cap_hint() {
-            println!("{hint}");
+            notes.push(hint);
+        }
+        if format.data_only() {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            // A closed pipe (`| head`) is not an error worth a message.
+            let _ = stdout.write_all(body.as_bytes());
+            let _ = stdout.flush();
+            eprintln!("{summary}");
+            for note in notes {
+                eprintln!("{note}");
+            }
+        } else {
+            print!("{body}");
+            println!("\n{summary}");
+            for note in notes {
+                println!("{note}");
+            }
         }
         Ok(())
     }

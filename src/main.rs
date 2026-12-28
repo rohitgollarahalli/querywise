@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use querywise::app::App;
+use querywise::output::OutputFormat;
 
 #[derive(Parser)]
 #[command(
@@ -23,6 +24,11 @@ struct Cli {
     /// Execute a single query and exit
     #[arg(short, long)]
     execute: Option<String>,
+
+    /// Output format for -e: tsv (default), csv or json. With csv and json,
+    /// stdout holds only the data; the summary and hints go to stderr.
+    #[arg(long, value_enum, default_value_t, requires = "execute")]
+    format: OutputFormat,
 
     /// Allow queries that change data or schema. Without it, safe (read-only)
     /// mode is on: one read statement at a time, and the database refuses
@@ -212,7 +218,7 @@ async fn main() -> Result<()> {
         if let Some((_, notice)) = role_notice {
             eprintln!("warning: {notice}");
         }
-        app.execute_and_print(query).await?;
+        app.execute_and_print_as(query, cli.format).await?;
     } else {
         if let Some((can_write, notice)) = role_notice {
             app.show_role_notice(can_write, notice);

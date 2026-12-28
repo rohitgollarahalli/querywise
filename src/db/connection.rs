@@ -497,6 +497,9 @@ trait CellText: Row {
     /// The whole text of cell `i`, before any size cap.
     fn full_cell_text(&self, i: usize) -> String;
 
+    /// True when cell `i` is SQL NULL (or unreadable, which shows as NULL).
+    fn is_null_cell(&self, i: usize) -> bool;
+
     /// Cell `i` as text, cut to at most `max_bytes` bytes of content (on a
     /// UTF-8 character boundary) plus a visible marker. The flag says whether
     /// it was cut. Binary values are shown as `<binary>`, never their bytes.
@@ -525,6 +528,10 @@ fn cap_cell(text: String, max_bytes: usize) -> (String, bool) {
 }
 
 impl CellText for AnyRow {
+    fn is_null_cell(&self, i: usize) -> bool {
+        self.try_get_raw(i).map(|v| v.is_null()).unwrap_or(true)
+    }
+
     fn full_cell_text(&self, i: usize) -> String {
         self.try_get_raw(i)
             .ok()
@@ -546,6 +553,10 @@ impl CellText for AnyRow {
 }
 
 impl CellText for SqliteRow {
+    fn is_null_cell(&self, i: usize) -> bool {
+        self.try_get_raw(i).map(|v| v.is_null()).unwrap_or(true)
+    }
+
     /// Reads the value by its storage class, not by the declared column type,
     /// so a DATE column holding '2026-01-01' shows `2026-01-01` and a BOOLEAN
     /// holding 1 shows `1`.
@@ -1023,6 +1034,7 @@ impl Database {
             bytes_truncated: collected.bytes_cut,
             truncated_cells: collected.truncated_cells,
             masked_columns: Vec::new(),
+            null_cells: collected.nulls,
         })
     }
 
@@ -1278,6 +1290,8 @@ struct Collected {
     bytes_cut: bool,
     /// Cells shortened by the cell byte cap, in the rows that were kept.
     truncated_cells: usize,
+    /// Which kept cells are SQL NULL, row by row.
+    nulls: Vec<Vec<bool>>,
 }
 
 impl Collected {
@@ -1305,6 +1319,7 @@ where
         rows_cut: false,
         bytes_cut: false,
         truncated_cells: 0,
+        nulls: Vec::new(),
     };
     let mut bytes = 0usize;
     while let Some(row) = stream.try_next().await? {
@@ -1316,6 +1331,9 @@ where
             out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
         }
         let mut cells = Vec::with_capacity(out.columns.len());
+        let null_row: Vec<bool> = (0..out.columns.len())
+            .map(|i| row.is_null_cell(i))
+            .collect();
         let mut cut_cells = 0;
         let mut row_bytes = 0usize;
         for i in 0..out.columns.len() {
@@ -1347,6 +1365,7 @@ where
         bytes = bytes.saturating_add(row_bytes);
         out.truncated_cells += cut_cells;
         out.rows.push(cells);
+        out.nulls.push(null_row);
     }
     Ok(out)
 }
@@ -1386,6 +1405,10 @@ pub struct QueryResult {
     /// Names of the columns whose values were replaced by masking. Set by
     /// `Gate`; empty when no mask applied.
     pub masked_columns: Vec<String>,
+    /// Which cells are SQL NULL, row by row (the text of such a cell is
+    /// `NULL`, which a text value can also be). Empty when not known; a cell
+    /// that masking replaced is never NULL here.
+    pub null_cells: Vec<Vec<bool>>,
 }
 
 impl QueryResult {
