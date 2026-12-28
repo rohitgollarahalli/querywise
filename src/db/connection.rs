@@ -1057,6 +1057,36 @@ impl Database {
         <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
         for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
+        let read_only = options.read_only;
+        let first = self
+            .run_once::<DB>(&mut *conn, sql, binds, options.clone())
+            .await;
+        // A read that met a schema change gets one more try, once: a read
+        // changes nothing, so running it again is safe. Never a write.
+        let changed = matches!(
+            &first.0,
+            Err(e) if matches!(e.downcast_ref::<QueryError>(), Some(QueryError::SchemaChanged))
+        );
+        if read_only && changed && first.1 {
+            return self.run_once::<DB>(conn, sql, binds, options).await;
+        }
+        first
+    }
+
+    async fn run_once<DB>(
+        &self,
+        conn: &mut DB::Connection,
+        sql: &str,
+        binds: &[String],
+        options: RunOptions<'_>,
+    ) -> (Result<Collected>, bool)
+    where
+        DB: sqlx::Database,
+        DB::Row: CellText,
+        for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+        <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
+        for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+    {
         let RunOptions {
             read_only,
             limits,
@@ -1112,8 +1142,8 @@ impl Database {
                     return (Err(e.into()), false);
                 }
             }
-            let result = collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
-            let result = schema_stable::<DB>(&mut *conn, schema_before, result).await;
+            let result =
+                collect_checked::<DB>(&mut *conn, sql, binds, limits, schema_before, false).await;
             // Same reasoning as below: a cut-short stream on Postgres/MySQL
             // leaves the rest of the result in flight, so close the connection.
             let clean = is_sqlite || !result.as_ref().is_ok_and(Collected::cut_short);
@@ -1203,7 +1233,8 @@ impl Database {
         }
         // The stream is dropped inside `collect_capped`, before the reset below
         // runs on the same connection.
-        let result = collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
+        let result =
+            collect_checked::<DB>(&mut *conn, sql, binds, limits, schema_before, true).await;
         if is_sqlite
             && set_sqlite_authorizer(&mut *conn, false, is_sqlite)
                 .await
@@ -1211,7 +1242,6 @@ impl Database {
         {
             return (result, false);
         }
-        let result = schema_stable::<DB>(&mut *conn, schema_before, result).await;
         // Postgres and MySQL keep sending the rest of a result the client
         // stopped reading, so after a cut-short run the connection is not
         // safe to reset or reuse: leave it unclean and the guard closes it.
@@ -1295,6 +1325,69 @@ fn keep_result(before: Option<i64>, after: i64, has_rows: bool) -> bool {
     !has_rows || before.is_none_or(|b| b == after)
 }
 
+/// Whether the schema version read after a failed run differs from the one
+/// read before it.
+fn schema_moved(before: i64, after: Option<i64>) -> bool {
+    after.is_some_and(|a| a != before)
+}
+
+/// Runs one query and collects its rows. On SQLite (`before` is set) a
+/// panic or an error from the driver while the schema changed under the
+/// query (rows longer than their header, say) is reported as
+/// `SchemaChanged` (a read-only run only: `settle` is true there), and a
+/// result is dropped if the schema moved while it was read (`schema_stable`).
+/// A panic or an error with the schema unchanged stays what it was.
+async fn collect_checked<DB>(
+    conn: &mut DB::Connection,
+    sql: &str,
+    binds: &[String],
+    limits: Limits,
+    before: Option<i64>,
+    settle: bool,
+) -> Result<Collected>
+where
+    DB: sqlx::Database,
+    DB::Row: CellText,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    <DB as sqlx::Database>::Arguments: IntoArguments<DB>,
+    for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+{
+    use futures_util::FutureExt;
+    let Some(b) = before else {
+        return collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
+    };
+    let ran = std::panic::AssertUnwindSafe(collect_capped(
+        bound::<DB>(sql, binds).fetch(&mut *conn),
+        limits,
+    ))
+    .catch_unwind()
+    .await;
+    match ran {
+        Ok(Ok(c)) => schema_stable::<DB>(&mut *conn, before, Ok(c)).await,
+        Ok(Err(e)) => {
+            if settle {
+                let after = sqlite_schema_version::<DB>(&mut *conn).await.ok();
+                if schema_moved(b, after) {
+                    return Err(QueryError::SchemaChanged.into());
+                }
+            }
+            Err(e)
+        }
+        Err(panic) => {
+            let after = if settle {
+                sqlite_schema_version::<DB>(&mut *conn).await.ok()
+            } else {
+                None
+            };
+            if schema_moved(b, after) {
+                Err(QueryError::SchemaChanged.into())
+            } else {
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+}
+
 /// SQLite: drops a result whose schema changed during the query (see
 /// `keep_result`). Only results with rows are checked, so the user's own
 /// DDL in write mode, which returns none, is not undone by this.
@@ -1349,6 +1442,7 @@ struct Limits {
 
 /// What `collect_capped` kept, already as display text.
 /// How `run_on` runs one query.
+#[derive(Clone)]
 struct RunOptions<'a> {
     read_only: bool,
     limits: Limits,
@@ -2388,5 +2482,12 @@ pub(crate) mod tests {
         );
         drop(conn);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_failure_counts_as_a_schema_change_only_if_the_version_moved() {
+        assert!(schema_moved(3, Some(4)));
+        assert!(!schema_moved(3, Some(3)));
+        assert!(!schema_moved(3, None));
     }
 }
