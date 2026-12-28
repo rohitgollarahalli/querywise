@@ -75,10 +75,12 @@ macro_rules! vis_cte {
 /// membership. INSERT and UPDATE use `has_any_column_privilege`, true for a
 /// table-level grant or a grant on any single column.
 ///
-/// The four table flags come from one pass over the visible tables
-/// (`bool_or`), not four. That is the cost of a role that cannot write: it
-/// must look at every table once. The example table names are a second query
-/// (`POSTGRES_EXAMPLES_SQL`), run only when a table flag is true.
+/// Each of the four table flags is an `EXISTS` over the visible tables, so it
+/// stops at the first table that has the privilege. A role that cannot write
+/// still has to check every table, once per flag (four passes, each a cheap
+/// privilege lookup); a role that can write stops early. `EXISTS` is false,
+/// never NULL, on an empty catalog. The example table names are a second
+/// query (`POSTGRES_EXAMPLES_SQL`), run only when a table flag is true.
 const POSTGRES_ROLE_SQL: &str = concat!(
     vis_cte!(),
     "\
@@ -88,21 +90,16 @@ SELECT \
  CAST(COALESCE((SELECT bool_or(pg_has_role(u.rolname, w.oid, 'USAGE')) \
    FROM pg_roles w, pg_roles u \
    WHERE w.rolname = 'pg_write_all_data' AND u.rolname IN (current_user, session_user)), false) AS TEXT), \
- CAST(COALESCE(t.ins, false) AS TEXT), \
- CAST(COALESCE(t.upd, false) AS TEXT), \
- CAST(COALESCE(t.del, false) AS TEXT), \
- CAST(COALESCE(t.trunc, false) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_any_column_privilege(oid, 'INSERT')) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_any_column_privilege(oid, 'UPDATE')) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_table_privilege(oid, 'DELETE')) AS TEXT), \
+ CAST(EXISTS (SELECT 1 FROM vis WHERE has_table_privilege(oid, 'TRUNCATE')) AS TEXT), \
  CAST(has_database_privilege(current_database(), 'CREATE') AS TEXT), \
  CAST(EXISTS (SELECT 1 FROM pg_namespace n \
    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
      AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
      AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
-     AND has_schema_privilege(n.oid, 'CREATE')) AS TEXT) \
-FROM (SELECT bool_or(has_any_column_privilege(oid, 'INSERT')) AS ins, \
-             bool_or(has_any_column_privilege(oid, 'UPDATE')) AS upd, \
-             bool_or(has_table_privilege(oid, 'DELETE')) AS del, \
-             bool_or(has_table_privilege(oid, 'TRUNCATE')) AS trunc \
-      FROM vis) t"
+     AND has_schema_privilege(n.oid, 'CREATE')) AS TEXT)"
 );
 
 /// Up to three tables the role can write, one text value. Run only after

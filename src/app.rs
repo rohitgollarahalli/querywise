@@ -261,12 +261,14 @@ impl App {
     /// the next status change.
     pub fn show_role_notice(&mut self, can_write: bool, notice: String) {
         if can_write {
-            // Keep what is there (the connection line, or the mask-rule
-            // warning, which stays first) and add the role warning.
-            self.status = format!(
-                "{} | WARNING: this database role can write (see chat)",
-                self.status
-            );
+            // The status bar does not wrap, so the warning goes first, where
+            // a narrow terminal cuts last. Behind a mask warning it is short.
+            let warning = if self.status.starts_with("WARNING:") {
+                "WARNING: role can write (see chat)"
+            } else {
+                "WARNING: this database role can write (see chat)"
+            };
+            self.status = format!("{warning} | {}", self.status);
         }
         self.chat_messages.push(ChatMessage {
             role: if can_write { "error" } else { "info" }.to_string(),
@@ -1154,18 +1156,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn role_warning_keeps_the_existing_status_and_mask_warning() {
+    async fn role_warning_comes_first_and_keeps_the_existing_status() {
         let mut app = test_app().await;
         let before = app.status.clone();
         app.show_role_notice(true, "the database role can write".to_string());
-        assert!(app.status.starts_with(&before), "{}", app.status);
-        assert!(app.status.contains("role can write"), "{}", app.status);
+        assert!(
+            app.status
+                .starts_with("WARNING: this database role can write (see chat) | "),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains(&before), "{}", app.status);
 
         app.status = "WARNING: 2 mask rules match nothing (see chat) | 5 tables".to_string();
         app.show_role_notice(true, "x".to_string());
         assert_eq!(
             app.status,
-            "WARNING: 2 mask rules match nothing (see chat) | 5 tables | WARNING: this database role can write (see chat)"
+            "WARNING: role can write (see chat) | WARNING: 2 mask rules match nothing (see chat) | 5 tables"
         );
 
         // A notice that is not a write warning leaves the status alone.
