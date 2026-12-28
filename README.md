@@ -62,7 +62,7 @@ Safe mode is on by default.
 
 Honest limits:
 
-- The list of blocked functions is best-effort. **Use a read-only database role as the real permission boundary**; safe mode is a second layer, not a replacement.
+- The list of blocked functions is best-effort. **Use a read-only database role as the real permission boundary**; safe mode is a second layer, not a replacement. Copy-paste setup for PostgreSQL, MySQL, SQLite and the main cloud databases: [Set up a read-only database role](docs/read-only-role.md).
 - Read-only doesn't mean cheap. A read can still be expensive (huge result sets, `randomblob`, wide `generate_series` ranges). The row cap and timeout bound what QueryWise waits for; the database may keep working (details under [Configuration](#configuration)).
 
 What the AI provider sees: table and column definitions with an approximate row count per table, your questions, the SQL (generated, or typed by you for `:explain` or a fix), and the database's error message when a query is being fixed. Result rows are never sent. An error message can quote a value (for example a duplicate key); when the query reads a column you have masked, QueryWise replaces the message with one that has no detail (see [Masking sensitive columns](#masking-sensitive-columns)).

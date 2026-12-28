@@ -21,7 +21,7 @@ This is a one-maintainer project, so replies are best effort; we aim for a first
 
 ## What does not count
 
-- Anything a read-only database role already prevents. If you run with `--allow-writes`, QueryWise lets writes through by design, and the database role is the guard.
+- Anything a read-only database role already prevents. If you run with `--allow-writes`, QueryWise lets writes through by design, and the database role is the guard; see [Set up a read-only database role](docs/read-only-role.md).
 
 ## Known dependency advisories
 
