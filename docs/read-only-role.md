@@ -28,25 +28,35 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO querywise_ro;
 -- as the app's owner role, not as you, so name that role here.
 ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA public GRANT SELECT ON TABLES TO querywise_ro;
 
--- Optional hardening: PUBLIC can create temporary tables by default.
+-- Optional, and it affects every role that has no TEMP grant of its own:
+-- PUBLIC can create temporary tables by default. Skip it on a shared database.
+-- (A read-only transaction already blocks temp tables, so this is the least useful line.)
 REVOKE TEMP ON DATABASE app FROM PUBLIC;
 
 -- Extra layer: every session of this role starts read-only.
 ALTER ROLE querywise_ro SET default_transaction_read_only = on;
 ```
 
+`ALTER DEFAULT PRIVILEGES FOR ROLE app_owner` works if you are a superuser or a member of `app_owner` (PostgreSQL's docs say you can change the defaults of roles you are a member of). On managed services (RDS, Cloud SQL, Neon, Supabase) the admin is not a superuser, so run `GRANT app_owner TO your_admin;` first, or run the statement as `app_owner`.
+
 Why `FOR ROLE`: default privileges belong to the role that creates the object. We tested both ways. With `FOR ROLE app_owner`, a table and a view that `app_owner` created after the grant were readable by `querywise_ro` straight away. With the statement run as `postgres` and no `FOR ROLE`, a table later created by `app_owner` gave `ERROR: permission denied for table after2`.
 
 Other schemas need their own `GRANT USAGE ON SCHEMA ...`, `GRANT SELECT ON ALL TABLES IN SCHEMA ...` and `ALTER DEFAULT PRIVILEGES ... IN SCHEMA ...`. Views are covered by the table grants (we read one made by `app_owner`), but a view only works if its owner can read what it selects. Sequences are not covered, and a read-only role does not need them.
 
-`default_transaction_read_only` is a convenience, not a boundary: any session can run `SET default_transaction_read_only = off`. The missing privileges are what actually hold (see the check below).
+`default_transaction_read_only` is a convenience, not a boundary: any session can run `SET default_transaction_read_only = off`. Missing table privileges are what hold against writes to tables (see the check below), with one gap described under "What the role cannot stop".
 
-Repeat the `USAGE` and `SELECT` lines for each schema you want to expose.
+On PostgreSQL 14 and newer, the built-in `pg_read_all_data` role is a shortcut: it can read every table and view, but you lose per-schema control.
 
 Connect with it:
 
 ```bash
 querywise -u postgres://querywise_ro:change-me@localhost:5432/app
+```
+
+That puts the password on the command line, so use it only for a throwaway local test. For the MCP server, keep the URL in an environment variable:
+
+```bash
+QUERYWISE_URL=postgres://querywise_ro:change-me@localhost:5432/app querywise mcp
 ```
 
 ### Check it
@@ -75,7 +85,9 @@ On PostgreSQL 14 and older, `PUBLIC` can also create tables in the `public` sche
 
 ### What the role cannot stop
 
-A read-only role can still make the server work hard. Tested on PG 16: `SELECT pg_sleep(2)` runs happily. Other things that read-only users can do: huge joins, `generate_series` over millions of rows, and reading any table you granted. Bound the cost on the role too:
+A role that can only read can still call functions that PUBLIC may execute (the PostgreSQL default). A `SECURITY DEFINER` function that writes runs as its owner, so it can write even for this role, and `SET default_transaction_read_only = off` lets it. List them with `\df+` and run `REVOKE EXECUTE ON FUNCTION ... FROM PUBLIC` on any that should not be callable.
+
+It can also make the server work hard. Tested on PG 16: `SELECT pg_sleep(2)` runs happily. Other things that read-only users can do: huge joins, `generate_series` over millions of rows, and reading any table you granted. Bound the cost on the role too:
 
 ```sql
 ALTER ROLE querywise_ro SET statement_timeout = '30s';
@@ -92,11 +104,13 @@ CREATE USER 'querywise_ro'@'localhost' IDENTIFIED BY 'change-me';
 GRANT SELECT ON app.* TO 'querywise_ro'@'localhost';
 ```
 
-A MySQL account is a user plus a host. Use `localhost` if QueryWise runs on the same machine as the server, or the one address or subnet it connects from (for example `'querywise_ro'@'10.0.0.5'`). `'%'` means "from anywhere"; it is acceptable only when the address really changes (a laptop on different networks) and the server is behind a firewall or private network. (In our test we used `'%'` and connected over the local network; the results are the same.) Grant on `app.*` (one schema), never `*.*`. Do not give `FILE` (reads and writes files on the server host) or `PROCESS` (shows other people's running queries).
+A MySQL account is a user plus a host. Use `localhost` if QueryWise runs on the same machine as the server, or the one address or subnet it connects from (for example `'querywise_ro'@'10.0.0.5'`). `'%'` means "from anywhere"; it is acceptable only when the address really changes (a laptop on different networks) and the server is behind a firewall or private network. Grant on `app.*` (one schema), never `*.*`. Do not give `FILE` (reads and writes files on the server host) or `PROCESS` (shows other people's running queries).
 
 ```bash
 querywise -u mysql://querywise_ro:change-me@localhost:3306/app
 ```
+
+(Command-line passwords are for a throwaway local test; use `QUERYWISE_URL` with `querywise mcp`.)
 
 ```text
 mysql> SHOW GRANTS FOR 'querywise_ro'@'localhost';
@@ -152,6 +166,12 @@ Or take away write permission with the operating system. QueryWise runs as your 
 
 `-f ./data.db` is the same as `-u sqlite:./data.db`, so use `-u` when you want `?mode=ro`.
 
+For the MCP server, use the URL form. `--file` cannot take `?mode=ro`:
+
+```bash
+querywise mcp --url "sqlite:/abs/path/data.db?mode=ro"
+```
+
 ## Cloud databases
 
 The same recipes work on managed databases. What changes is which account you start from and how you connect. QueryWise connects with a normal URL (host, user, password), over TLS when the server asks for it. That matters below.
@@ -174,8 +194,9 @@ The admin or "master" account these services give you is not a read-only account
 
 ### Neon
 
-- The default role (`neondb_owner`) and any role made in the Console or API are in `neon_superuser` (it has `CREATEDB`, `CREATEROLE`, `BYPASSRLS`, `REPLICATION`). A role made with SQL gets only basic `public` schema privileges and starts with no table access. That is the one you want. [Neon roles](https://neon.com/docs/manage/roles)
+- The default role (`neondb_owner`) and any role made in the Console or API are in `neon_superuser` (in newer projects it has `CREATEDB`, `CREATEROLE`, `BYPASSRLS`, `REPLICATION`). A role made with SQL gets only basic `public` schema privileges and starts with no table access. That is the one you want. [Neon roles](https://neon.com/docs/manage/roles)
 - Neon's docs show the same PostgreSQL recipe: `CREATE ROLE ... WITH LOGIN PASSWORD`, `GRANT CONNECT`, `USAGE`, `SELECT ON ALL TABLES`, and `ALTER DEFAULT PRIVILEGES`. Neon also requires a strong password, and the CLI can do it for one database: `neon roles create --name ... --access read_only`. The SQL route is the one that matches this page.
+- On Neon, if the role is made by an admin that is not `app_owner`, run `GRANT app_owner TO your_admin;` before the default-privileges line.
 - Creating a role needs a read-write compute on the branch.
 
 ### Supabase
@@ -193,5 +214,6 @@ The admin or "master" account these services give you is not a read-only account
 ## What to do next
 
 - Point QueryWise at the new role and run a write on purpose, with `--allow-writes`. It must fail with a permission error. That is the proof the first layer works.
+- To connect an AI client with this role, see [Connecting QueryWise to your AI client](mcp-clients.md).
 - For columns the role can read but an AI should not see, see [Masking sensitive columns](../README.md#masking-sensitive-columns).
 - Found something here that is wrong for your setup? Open an issue.
