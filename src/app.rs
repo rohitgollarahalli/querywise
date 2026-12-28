@@ -245,6 +245,41 @@ impl App {
         self.db.set_read_only(on);
     }
 
+    /// While safe mode is on, asks the server whether the role can write
+    /// (PostgreSQL only) and returns the line to show, if any. Advice only:
+    /// it never fails and never stops a session.
+    pub async fn role_notice(&self) -> Option<(bool, String)> {
+        if !self.safe_mode() {
+            return None;
+        }
+        let check = self.db.check_role_privileges().await;
+        let can_write = matches!(check, crate::db::RoleCheck::CanWrite(_));
+        check.message().map(|m| (can_write, m))
+    }
+
+    /// Shows a role notice in the TUI: a chat line, and the status bar until
+    /// the next status change.
+    pub fn show_role_notice(&mut self, can_write: bool, notice: String) {
+        if can_write {
+            // The status bar does not wrap, so the warning goes first, where
+            // a narrow terminal cuts last. Behind a mask warning it is short.
+            let warning = if self.status.starts_with("WARNING:") {
+                "WARNING: role can write (see chat)"
+            } else {
+                "WARNING: this database role can write (see chat)"
+            };
+            self.status = format!("{warning} | {}", self.status);
+        }
+        self.chat_messages.push(ChatMessage {
+            role: if can_write { "error" } else { "info" }.to_string(),
+            content: if can_write {
+                format!("Warning: {notice}")
+            } else {
+                notice
+            },
+        });
+    }
+
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
         for w in self.db.mask_warnings() {
             eprintln!("warning: mask rule matches nothing: {w}");
@@ -1118,6 +1153,32 @@ mod tests {
         assert_eq!(command_arg(":explainx", ":explain"), None);
         assert_eq!(command_arg(":bookmarks", ":bookmark"), None);
         assert_eq!(command_arg("select 1", ":plan"), None);
+    }
+
+    #[tokio::test]
+    async fn role_warning_comes_first_and_keeps_the_existing_status() {
+        let mut app = test_app().await;
+        let before = app.status.clone();
+        app.show_role_notice(true, "the database role can write".to_string());
+        assert!(
+            app.status
+                .starts_with("WARNING: this database role can write (see chat) | "),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains(&before), "{}", app.status);
+
+        app.status = "WARNING: 2 mask rules match nothing (see chat) | 5 tables".to_string();
+        app.show_role_notice(true, "x".to_string());
+        assert_eq!(
+            app.status,
+            "WARNING: role can write (see chat) | WARNING: 2 mask rules match nothing (see chat) | 5 tables"
+        );
+
+        // A notice that is not a write warning leaves the status alone.
+        let kept = app.status.clone();
+        app.show_role_notice(false, "could not check role privileges".to_string());
+        assert_eq!(app.status, kept);
     }
 
     async fn test_app() -> App {

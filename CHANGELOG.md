@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- QueryWise warns when the PostgreSQL role it connected with can write tables or create objects (#122): superuser, `pg_write_all_data`, `INSERT`/`UPDATE` (also on a single column), `DELETE`/`TRUNCATE` on a table (also inherited through role membership), or `CREATE` on the database or a schema. One warning in the TUI (chat and status bar) or on stderr (`-e`, `querywise mcp`), pointing to the read-only role guide. It is advice only: it never stops a session, never prints the connection URL, and a failed check just says "could not check role privileges". The check is limited to 5 seconds, or your query timeout if that is shorter. It does not check `pg_write_server_files` or `pg_execute_server_program`, sequence `setval`, `SECURITY DEFINER` functions, or a `NOINHERIT` role that can `SET ROLE` to a stronger one. It does not check `CREATEROLE` or `CREATEDB`, `TEMP` tables (PUBLIC has `TEMP` by default), large objects, `nextval` on sequences, or `pg_checkpoint` and `pg_signal_backend`. On PostgreSQL below 15 every role may `CREATE` in the `public` schema by default, so the check warns there until you revoke it. MySQL and SQLite are not checked yet.
+
 ### Changed
 
 - `querywise mcp` has an `explain` tool (#31): the execution plan of one read-only query, without running it (`EXPLAIN QUERY PLAN` on SQLite, `EXPLAIN` on PostgreSQL and MySQL, never `ANALYZE`). It passes the same read-only policy as `query` first, then only accepts a plain SELECT, WITH or VALUES query; the EXPLAIN statement itself then goes through the same gate (masks, caps, timeout, audit).

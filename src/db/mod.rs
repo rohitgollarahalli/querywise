@@ -11,6 +11,7 @@ pub(crate) mod fsutil;
 pub mod history;
 pub mod query_cache;
 pub mod query_plan;
+mod role_check;
 mod schema;
 
 pub use connection::{
@@ -18,4 +19,5 @@ pub use connection::{
     DEFAULT_MAX_RESULT_BYTES, DEFAULT_MAX_ROWS, DEFAULT_STATEMENT_TIMEOUT,
 };
 pub use history::{HistoryEntry, QueryHistory};
+pub use role_check::{RoleCheck, READ_ONLY_ROLE_GUIDE};
 pub use schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind, TableSpecial};

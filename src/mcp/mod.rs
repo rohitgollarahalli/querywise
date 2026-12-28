@@ -160,6 +160,11 @@ async fn build(conn_url: &str, secrets: Vec<String>) -> Result<QwServer> {
     for w in gate.mask_warnings() {
         eprintln!("warning: {w}");
     }
+    // Advice only: a role that can write is worth knowing about, never a
+    // reason to refuse to start.
+    if let Some(notice) = gate.check_role_privileges().await.message() {
+        eprintln!("warning: {notice}");
+    }
     if masks_on && allow_filters {
         eprintln!(
             "warning: mask_filters = \"allow\": an agent can learn about masked values by filtering or sorting on them"
