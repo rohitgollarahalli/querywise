@@ -86,7 +86,7 @@ fn body(v: &Value) -> (bool, Value) {
 }
 
 #[tokio::test]
-async fn the_three_tools_work_and_writes_are_refused_over_a_pipe() {
+async fn the_four_tools_work_and_writes_are_refused_over_a_pipe() {
     let (mut w, mut r) = serve().await;
     let init = rpc(
         &mut w,
@@ -102,7 +102,7 @@ async fn the_three_tools_work_and_writes_are_refused_over_a_pipe() {
         .unwrap();
 
     let list = rpc(&mut w, &mut r, 2, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
 
     let call = |tool: &str, args: Value| json!({"name": tool, "arguments": args});
     let (err, v) = body(

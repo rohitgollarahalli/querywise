@@ -1338,7 +1338,11 @@ mod tests {
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
         // The allow-list refuses it before safe mode even matters.
-        assert!(last.content.contains("only takes"), "{}", last.content);
+        assert!(
+            last.content.contains("can be explained"),
+            "{}",
+            last.content
+        );
         assert!(table_exists(&app).await);
     }
 

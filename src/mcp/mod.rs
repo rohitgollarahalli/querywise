@@ -36,7 +36,7 @@ pub const MAX_MCP_MAX_CELL_BYTES: usize = 1024 * 1024;
 pub const MAX_MCP_MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 
 /// The tools, in the order `tools/list` returns them.
-pub const TOOL_NAMES: [&str; 3] = ["describe_table", "list_tables", "query"];
+pub const TOOL_NAMES: [&str; 4] = ["describe_table", "explain", "list_tables", "query"];
 
 /// Wraps stdin and tells the server when the client has closed it. rmcp
 /// itself lets in-flight calls run for 5 s after EOF (to deliver their
