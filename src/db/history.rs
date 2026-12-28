@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private};
+use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private, SetAside};
 
 const MAX_HISTORY_ENTRIES: usize = 1000;
 const HISTORY_FILE: &str = "history.json";
@@ -77,42 +77,61 @@ impl QueryHistory {
         };
         let mut warning = None;
 
-        match fs::read_to_string(&history.path) {
-            Ok(data) => match serde_json::from_str::<Vec<HistoryEntry>>(&data) {
-                Ok(entries) => history.entries = entries,
-                Err(e) => warning = Some(history.set_aside(&parse_error_location(&e))),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                warning = Some(history.set_aside("not valid UTF-8"));
-            }
-            Err(e) => {
-                history.save_disabled = true;
-                warning = Some(format!(
-                    "History file could not be read ({}). It was left as it is and history will not be saved this session.",
-                    e
-                ));
+        // A second pass only happens when another instance changed the file
+        // between our read and the set-aside.
+        for attempt in 0..2 {
+            let data = match fs::read(&history.path) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    history.save_disabled = true;
+                    warning = Some(format!(
+                        "History file could not be read ({}). It was left as it is and history will not be saved this session.",
+                        e
+                    ));
+                    break;
+                }
+            };
+            let reason = match std::str::from_utf8(&data) {
+                Err(_) => "not valid UTF-8".to_string(),
+                Ok(text) => match serde_json::from_str::<Vec<HistoryEntry>>(text) {
+                    Ok(entries) => {
+                        history.entries = entries;
+                        break;
+                    }
+                    Err(e) => parse_error_location(&e),
+                },
+            };
+            match set_aside_corrupt(&history.path, &data) {
+                Ok(SetAside::Moved(backup)) => {
+                    warning = Some(format!(
+                        "History file could not be read ({}). Moved it to {} and started empty.",
+                        reason,
+                        backup.display()
+                    ));
+                    break;
+                }
+                // Another instance already moved it aside: nothing to keep.
+                Ok(SetAside::Gone) => break,
+                Ok(SetAside::Changed) if attempt == 0 => continue,
+                Ok(SetAside::Changed) => {
+                    history.save_disabled = true;
+                    warning = Some(
+                        "History file kept changing while it was loaded. It was left as it is and history will not be saved this session.".to_string(),
+                    );
+                }
+                Err(e) => {
+                    history.save_disabled = true;
+                    warning = Some(format!(
+                        "History file could not be read ({}) and could not be moved aside ({}). It was left as it is and history will not be saved this session.",
+                        reason, e
+                    ));
+                    break;
+                }
             }
         }
 
         (history, warning)
-    }
-
-    fn set_aside(&mut self, reason: &str) -> String {
-        match set_aside_corrupt(&self.path) {
-            Ok(backup) => format!(
-                "History file could not be read ({}). Moved it to {} and started empty.",
-                reason,
-                backup.display()
-            ),
-            Err(e) => {
-                self.save_disabled = true;
-                format!(
-                    "History file could not be read ({}) and could not be moved aside ({}). It was left as it is and history will not be saved this session.",
-                    reason, e
-                )
-            }
-        }
     }
 
     /// Append a new entry and persist to disk.

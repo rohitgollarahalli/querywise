@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private};
+use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private, SetAside};
 
 const MAX_BOOKMARKS: usize = 100;
 
@@ -86,20 +86,37 @@ impl BookmarkManager {
         };
         let mut warning = None;
 
-        if file_path.exists() {
-            let data =
-                std::fs::read_to_string(&file_path).context("Could not read bookmarks file")?;
-            match serde_json::from_str::<Vec<Bookmark>>(&data) {
-                Ok(saved) => manager.bookmarks = saved,
-                Err(e) => {
-                    let backup = set_aside_corrupt(&file_path)
-                        .context("Could not set aside the corrupt bookmarks file")?;
+        // A second pass only happens when another instance changed the file
+        // between our read and the set-aside.
+        for attempt in 0..2 {
+            let data = match std::fs::read(&file_path) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e).context("Could not read bookmarks file"),
+            };
+            let e = match serde_json::from_slice::<Vec<Bookmark>>(&data) {
+                Ok(saved) => {
+                    manager.bookmarks = saved;
+                    break;
+                }
+                Err(e) => e,
+            };
+            match set_aside_corrupt(&file_path, &data)
+                .context("Could not set aside the corrupt bookmarks file")?
+            {
+                SetAside::Moved(backup) => {
                     warning = Some(format!(
                         "Bookmarks file could not be read ({}). Moved it to {} and started empty.",
                         parse_error_location(&e),
                         backup.display()
                     ));
+                    break;
                 }
+                SetAside::Gone => break,
+                SetAside::Changed if attempt == 0 => continue,
+                SetAside::Changed => anyhow::bail!(
+                    "Bookmarks file kept changing while it was loaded; it was left as it is"
+                ),
             }
         }
 

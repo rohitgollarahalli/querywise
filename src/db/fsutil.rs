@@ -32,16 +32,56 @@ pub(crate) fn parse_error_location(e: &serde_json::Error) -> String {
     )
 }
 
-/// Rename an unreadable data file to `<name>.corrupt-<timestamp>` so a later
-/// save cannot destroy it. Never reuses a name: a second corrupt file in the
-/// same second gets a `-1`, `-2`, ... suffix. The name is claimed with a hard
-/// link, which fails if the name is taken, so two running instances cannot
-/// pick the same backup. If the hard link fails for any other reason it falls
-/// back to checking that the name is free and renaming, which is best effort
-/// only (a same-second race between two instances can replace a backup).
-/// Returns the backup path.
-pub(crate) fn set_aside_corrupt(path: &Path) -> Result<PathBuf> {
-    let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
+/// What `set_aside_corrupt` did.
+#[derive(Debug)]
+pub(crate) enum SetAside {
+    /// The corrupt file was moved to this backup path.
+    Moved(PathBuf),
+    /// The file no longer matches the bytes that failed to parse: another
+    /// instance replaced it. It was left alone and nothing was kept.
+    Changed,
+    /// The file is already gone (another instance moved it aside first).
+    Gone,
+}
+
+/// Move an unreadable data file to `<name>.corrupt-<timestamp>` so a later
+/// save cannot destroy it. `expected` are the bytes that failed to parse; only
+/// those bytes are ever set aside, so a file another instance has fixed or
+/// replaced since we read it is left alone (`SetAside::Changed`).
+///
+/// Never reuses a name: a second corrupt file in the same second gets a `-1`,
+/// `-2`, ... suffix. The name is claimed atomically, so two running instances
+/// cannot pick the same backup: with a hard link (fails if the name is taken)
+/// or, where hard links are not available, by creating the backup with
+/// `create_new` and copying `expected` into it. Neither can replace an
+/// existing backup, on any platform.
+///
+/// A small window remains between the check that the file still holds
+/// `expected` (the read of the backup, or of `path` on the copy route) and the
+/// removal of the original: if another instance saves a new file in that gap,
+/// the removal deletes that new file. It stays only if it was the same bytes.
+/// Closing it needs a lock shared by all instances, which we do not have.
+pub(crate) fn set_aside_corrupt(path: &Path, expected: &[u8]) -> Result<SetAside> {
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S").to_string();
+    set_aside_inner(path, expected, true, &stamp, &|p| std::fs::remove_file(p))
+}
+
+#[cfg(test)]
+fn set_aside_with(path: &Path, expected: &[u8], use_link: bool) -> Result<SetAside> {
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S").to_string();
+    set_aside_inner(path, expected, use_link, &stamp, &|p| {
+        std::fs::remove_file(p)
+    })
+}
+
+fn set_aside_inner(
+    path: &Path,
+    expected: &[u8],
+    mut use_link: bool,
+    stamp: &str,
+    remove: &dyn Fn(&Path) -> Result<()>,
+) -> Result<SetAside> {
+    use std::io::ErrorKind;
     for n in 0u32.. {
         let mut name = path.as_os_str().to_owned();
         name.push(if n == 0 {
@@ -50,35 +90,76 @@ pub(crate) fn set_aside_corrupt(path: &Path) -> Result<PathBuf> {
             format!(".corrupt-{}-{}", stamp, n)
         });
         let backup = PathBuf::from(name);
-        match std::fs::hard_link(path, &backup) {
-            Ok(()) => match std::fs::remove_file(path) {
-                Ok(()) => return Ok(backup),
-                // Another instance moved the same file aside first; our link
-                // still holds the bytes, so the file is safe either way.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(backup),
-                Err(e) => {
-                    // Could not remove the original: drop the link we just made
-                    // so repeated launches do not pile up backups.
-                    let _ = std::fs::remove_file(&backup);
-                    return Err(e);
+
+        if use_link {
+            match std::fs::hard_link(path, &backup) {
+                Ok(()) => {
+                    // The link holds whatever the file held when we linked.
+                    // If that is not what failed to parse, undo.
+                    match std::fs::read(&backup) {
+                        Ok(bytes) if bytes == expected => {}
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&backup);
+                            return Ok(SetAside::Changed);
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&backup);
+                            return Err(e);
+                        }
+                    }
+                    return finish(path, backup, remove);
                 }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
-            Err(_) => {
-                // Hard links failed for another reason (not supported on this
-                // file system, or not allowed). Best effort: on Unix `rename`
-                // replaces an existing target, so two instances racing in the
-                // same second could still clobber one backup here.
-                if backup.exists() {
-                    continue;
-                }
-                std::fs::rename(path, &backup)?;
-                return Ok(backup);
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SetAside::Gone),
+                // Not supported on this file system, or not allowed: copy.
+                Err(_) => use_link = false,
             }
         }
+
+        match std::fs::read(path) {
+            Ok(bytes) if bytes == expected => {}
+            Ok(_) => return Ok(SetAside::Changed),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SetAside::Gone),
+            Err(e) => return Err(e),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&backup) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        use std::io::Write;
+        if let Err(e) = file.write_all(expected).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&backup);
+            return Err(e);
+        }
+        drop(file);
+        return finish(path, backup, remove);
     }
     unreachable!("the suffix counter does not run out")
+}
+
+/// Remove the original now that `backup` holds its bytes.
+fn finish(path: &Path, backup: PathBuf, remove: &dyn Fn(&Path) -> Result<()>) -> Result<SetAside> {
+    match remove(path) {
+        Ok(()) => Ok(SetAside::Moved(backup)),
+        // Another instance moved the same file aside first; our backup still
+        // holds the bytes, so the file is safe either way.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SetAside::Moved(backup)),
+        Err(e) => {
+            // Could not remove the original: drop the backup we just made so
+            // repeated launches do not pile up copies.
+            let _ = std::fs::remove_file(&backup);
+            Err(e)
+        }
+    }
 }
 
 fn write_temp(tmp: &Path, data: &str) -> Result<()> {
@@ -171,5 +252,155 @@ mod tests {
             !tmp.exists(),
             "leftover temp file must be consumed by rename"
         );
+    }
+
+    fn backups_in(path: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn set_aside_moves_matching_file() {
+        let path = temp_file("aside");
+        std::fs::write(&path, b"bad").unwrap();
+        let out = set_aside_corrupt(&path, b"bad").unwrap();
+        let SetAside::Moved(backup) = out else {
+            panic!("expected Moved, got {out:?}");
+        };
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"bad");
+    }
+
+    #[test]
+    fn set_aside_leaves_a_file_that_changed_since_the_read() {
+        let path = temp_file("changed");
+        std::fs::write(&path, b"valid now").unwrap();
+        let out = set_aside_corrupt(&path, b"old corrupt bytes").unwrap();
+        assert!(matches!(out, SetAside::Changed), "{out:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"valid now");
+        assert!(backups_in(&path).is_empty(), "no backup link may be left");
+    }
+
+    #[test]
+    fn set_aside_of_a_missing_file_is_already_handled() {
+        let path = temp_file("gone");
+        let out = set_aside_corrupt(&path, b"bad").unwrap();
+        assert!(matches!(out, SetAside::Gone), "{out:?}");
+        assert!(backups_in(&path).is_empty());
+    }
+
+    #[test]
+    fn fallback_copies_without_clobbering() {
+        let path = temp_file("fallback");
+        std::fs::write(&path, b"bad").unwrap();
+        let out = set_aside_with(&path, b"bad", false).unwrap();
+        let SetAside::Moved(backup) = out else {
+            panic!("expected Moved, got {out:?}");
+        };
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"bad");
+    }
+
+    #[test]
+    fn fallback_takes_the_next_suffix_and_keeps_existing_backups() {
+        let path = temp_file("fallback-suffix");
+        let stamp_glob = |p: &Path| backups_in(p);
+        std::fs::write(&path, b"one").unwrap();
+        set_aside_with(&path, b"one", false).unwrap();
+        std::fs::write(&path, b"two").unwrap();
+        set_aside_with(&path, b"two", false).unwrap();
+        let mut contents: Vec<Vec<u8>> = stamp_glob(&path)
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    #[test]
+    fn fallback_leaves_a_file_that_changed_since_the_read() {
+        let path = temp_file("fallback-changed");
+        std::fs::write(&path, b"valid now").unwrap();
+        let out = set_aside_with(&path, b"stale", false).unwrap();
+        assert!(matches!(out, SetAside::Changed), "{out:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"valid now");
+        assert!(backups_in(&path).is_empty());
+    }
+
+    #[test]
+    fn taken_backup_name_gets_a_numeric_suffix() {
+        for use_link in [true, false] {
+            let path = temp_file("suffix");
+            let taken = [
+                (".corrupt-20260101000000", &b"first"[..]),
+                (".corrupt-20260101000000-1", &b"second"[..]),
+            ];
+            for (suffix, data) in taken {
+                let mut name = path.as_os_str().to_owned();
+                name.push(suffix);
+                std::fs::write(PathBuf::from(name), data).unwrap();
+            }
+            std::fs::write(&path, b"third").unwrap();
+            let out = set_aside_inner(&path, b"third", use_link, "20260101000000", &|p| {
+                std::fs::remove_file(p)
+            })
+            .unwrap();
+            let SetAside::Moved(b) = out else {
+                panic!("expected Moved");
+            };
+            assert!(b.to_string_lossy().ends_with(".corrupt-20260101000000-2"));
+            assert_eq!(std::fs::read(&b).unwrap(), b"third");
+            // The earlier backups are untouched.
+            let all = backups_in(&path);
+            assert_eq!(all.len(), 3);
+            assert_eq!(std::fs::read(&all[0]).unwrap(), b"first");
+            assert_eq!(std::fs::read(&all[1]).unwrap(), b"second");
+        }
+    }
+
+    #[test]
+    fn failed_remove_of_the_original_deletes_the_new_backup() {
+        // A closure stands in for the removal failing (for example a
+        // read-only directory, where the link itself could not be made).
+        for use_link in [true, false] {
+            let path = temp_file("noremove");
+            std::fs::write(&path, b"bad").unwrap();
+            let out = set_aside_inner(&path, b"bad", use_link, "20260101000000", &|_| {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            });
+            assert_eq!(
+                out.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"bad");
+            assert!(backups_in(&path).is_empty(), "use_link={use_link}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_directory_fails_and_leaves_no_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_file("rodir");
+        std::fs::write(&path, b"bad").unwrap();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let enforced = std::fs::write(dir.join("probe"), "x").is_err();
+        if !enforced {
+            // Running as root: the mode is not enforced.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let out = set_aside_corrupt(&path, b"bad");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(out.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"bad");
+        assert!(backups_in(&path).is_empty());
     }
 }
