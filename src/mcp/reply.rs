@@ -94,6 +94,30 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     for s in sorted {
         out = out.replace(s.as_str(), "***");
     }
+    hide_aws_token(&out)
+}
+
+/// Hides what follows `X-Amz-Signature=`, `X-Amz-Security-Token=` and
+/// `X-Amz-Credential=` (an AWS IAM auth token for the database). The token is
+/// never put in a URL QueryWise prints, so this is a last line of defence for
+/// a driver message that quotes one.
+fn hide_aws_token(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in [
+        "X-Amz-Signature=",
+        "X-Amz-Security-Token=",
+        "X-Amz-Credential=",
+    ] {
+        let mut from = 0;
+        while let Some(i) = out[from..].find(key) {
+            let start = from + i + key.len();
+            let end = out[start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "%-_.~+/=".contains(c)))
+                .map_or(out.len(), |n| start + n);
+            out.replace_range(start..end, "***");
+            from = start + 3;
+        }
+    }
     out
 }
 
@@ -350,6 +374,17 @@ mod tests {
         assert_eq!(secrets, vec!["postgres://u@localhost/app".to_string()]);
         let msg = "only SELECT runs: users is read-only";
         assert_eq!(redact(msg, &secrets), msg);
+    }
+
+    #[test]
+    fn redact_hides_an_aws_iam_token() {
+        let msg = "db.x:5432/?Action=connect&DBUser=u&X-Amz-Credential=AKID%2F2026%2Frds-db&X-Amz-Security-Token=ab%2Bcd&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef01 failed";
+        let out = redact(msg, &[]);
+        for leak in ["AKID", "ab%2Bcd", "deadbeef01"] {
+            assert!(!out.contains(leak), "{leak} leaked: {out}");
+        }
+        assert!(out.ends_with("failed"));
+        assert!(out.contains("X-Amz-SignedHeaders=host"));
     }
 
     #[test]

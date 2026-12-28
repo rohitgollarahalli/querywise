@@ -692,12 +692,105 @@ pub struct Database {
     draining: Arc<AtomicUsize>,
     /// PostgreSQL and MySQL only.
     canceller: Option<Canceller>,
+    /// Renews the IAM auth token in the pools' connect options. Stops with
+    /// the `Database`.
+    #[cfg(feature = "aws-iam")]
+    _iam_refresh: Option<IamRefresh>,
 }
+
+/// Aborts the token-renewal task when dropped.
+#[cfg(feature = "aws-iam")]
+struct IamRefresh(tokio::task::JoinHandle<()>);
+
+#[cfg(feature = "aws-iam")]
+impl Drop for IamRefresh {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Tokens last 15 minutes; renew well before that so a connection opened late
+/// in the window still has time to authenticate.
+#[cfg(feature = "aws-iam")]
+const IAM_RENEW_EVERY: Duration = Duration::from_secs(600);
+/// After a failed renewal (credentials gone, clock) try again soon.
+#[cfg(feature = "aws-iam")]
+const IAM_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 impl Database {
     pub async fn connect(url: &str) -> Result<Self> {
         sqlx::any::install_default_drivers();
 
+        #[cfg(feature = "aws-iam")]
+        if crate::aws_iam::requested(url) {
+            return Self::connect_iam(url).await;
+        }
+        #[cfg(not(feature = "aws-iam"))]
+        if url.contains("aws_iam=") {
+            anyhow::bail!(
+                "this URL asks for AWS IAM authentication (aws_iam), but this build of QueryWise does not include it; build with `--features aws-iam`"
+            );
+        }
+        Self::connect_url(url).await
+    }
+
+    /// AWS IAM authentication: the URL's `aws_iam=true` and `aws_region`
+    /// parameters turn it on. The password is a token built from the AWS
+    /// credentials of this process, TLS is required, and a background task
+    /// puts a fresh token into the pools' connect options every 10 minutes, so
+    /// connections opened after the first token expires still authenticate.
+    /// Connections that are already open are not touched.
+    #[cfg(feature = "aws-iam")]
+    async fn connect_iam(url: &str) -> Result<Self> {
+        use crate::aws_iam::{env_region, Credentials, IamTarget};
+        let target = IamTarget::parse(url, env_region().as_deref())?;
+        let creds = Credentials::load()?;
+        let token = target.token(&creds, jiff::Timestamp::now());
+        let iam_url = target.connect_url(&token);
+        let mut db = Self::connect_url(iam_url.expose()).await.map_err(|e| {
+            // Never let the token reach a message.
+            anyhow::anyhow!(
+                "{}",
+                e.to_string()
+                    .replace(iam_url.expose(), "***")
+                    .replace(token.expose(), "***")
+            )
+        })?;
+        let pools: Vec<AnyPool> = match (&db.pool, &db.canceller) {
+            (Pool::Any(p), Some(c)) => vec![p.clone(), c.pool.clone()],
+            (Pool::Any(p), None) => vec![p.clone()],
+            _ => Vec::new(),
+        };
+        let handle = tokio::spawn(async move {
+            let mut wait = IAM_RENEW_EVERY;
+            loop {
+                tokio::time::sleep(wait).await;
+                let renewed = Credentials::load()
+                    .ok()
+                    .map(|c| target.token(&c, jiff::Timestamp::now()))
+                    .and_then(|t| {
+                        target
+                            .connect_url(&t)
+                            .expose()
+                            .parse::<sqlx::any::AnyConnectOptions>()
+                            .ok()
+                    });
+                match renewed {
+                    Some(opts) => {
+                        for p in &pools {
+                            p.set_connect_options(opts.clone());
+                        }
+                        wait = IAM_RENEW_EVERY;
+                    }
+                    None => wait = IAM_RETRY_AFTER,
+                }
+            }
+        });
+        db._iam_refresh = Some(IamRefresh(handle));
+        Ok(db)
+    }
+
+    async fn connect_url(url: &str) -> Result<Self> {
         let db_type = if url.starts_with("postgres") {
             "postgresql"
         } else if url.starts_with("mysql") {
@@ -758,6 +851,8 @@ impl Database {
             max_cell_bytes: AtomicUsize::new(DEFAULT_MAX_CELL_BYTES),
             max_result_bytes: AtomicUsize::new(DEFAULT_MAX_RESULT_BYTES),
             draining: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "aws-iam")]
+            _iam_refresh: None,
         })
     }
 
