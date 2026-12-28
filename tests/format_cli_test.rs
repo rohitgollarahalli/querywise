@@ -238,3 +238,63 @@ fn text_that_is_not_utf8_never_reaches_stdout_raw() {
         assert!(out(&o).contains("<binary>"), "{}", out(&o));
     }
 }
+
+#[test]
+fn truncation_leaves_a_stable_stderr_line() {
+    let d = seeded("trunc", "max_rows = 2\n");
+    for fmt in ["csv", "json"] {
+        let o = qw(&d, &["--format", fmt, "-e", "SELECT id FROM t ORDER BY id"]);
+        assert!(o.status.success());
+        assert!(
+            err(&o)
+                .lines()
+                .any(|l| l.starts_with("querywise: truncated:")),
+            "{}",
+            err(&o)
+        );
+        assert!(!out(&o).contains("querywise:"));
+    }
+    let d = seeded("notrunc", "");
+    let o = qw(&d, &["--format", "csv", "-e", "SELECT id FROM t"]);
+    assert!(!err(&o).contains("querywise: truncated:"), "{}", err(&o));
+}
+
+#[test]
+fn empty_csv_result_prints_nothing_on_stdout() {
+    let d = seeded("empty", "");
+    let o = qw(
+        &d,
+        &["--format", "csv", "-e", "SELECT id FROM t WHERE id < 0"],
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(o.stdout.is_empty(), "{:?}", out(&o));
+    let o = qw(
+        &d,
+        &["--format", "json", "-e", "SELECT id FROM t WHERE id < 0"],
+    );
+    assert_eq!(out(&o), "[]\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failing_stdout_makes_the_exit_code_non_zero() {
+    let d = seeded("full", "");
+    for fmt in ["csv", "json"] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_querywise"))
+            .arg("-f")
+            .arg(d.p("x.db"))
+            .args(["--format", fmt, "-e", "SELECT id FROM t"])
+            .env("XDG_CONFIG_HOME", d.p("cfg"))
+            .env("XDG_DATA_HOME", d.p("data"))
+            .env("HOME", d.p("home"))
+            .stdout(full)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{fmt}: exit 0 on a full disk");
+        assert!(err(&o).contains("stdout"), "{}", err(&o));
+    }
+}

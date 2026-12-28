@@ -71,6 +71,11 @@ fn csv_field(out: &mut String, text: &str, null: bool) {
 
 fn csv_text(result: &QueryResult) -> String {
     let mut out = String::new();
+    // The names come from the first row, so a result with no rows has none:
+    // print nothing rather than a blank line.
+    if result.columns.is_empty() {
+        return out;
+    }
     for (i, name) in result.columns.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -202,6 +207,13 @@ mod tests {
             render(&r, OutputFormat::Csv).unwrap(),
             "a,b,c\n,\"\",NULL\n"
         );
+    }
+
+    #[test]
+    fn csv_with_no_rows_prints_nothing_not_a_blank_line() {
+        let r = res(&[], &[]);
+        assert_eq!(render(&r, OutputFormat::Csv).unwrap(), "");
+        assert_eq!(render(&r, OutputFormat::Json).unwrap(), "[]\n");
     }
 
     #[test]

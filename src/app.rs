@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::{
     cursor::Show,
     event::{self, Event, KeyCode, KeyModifiers},
@@ -312,12 +312,18 @@ impl App {
         if let Some(hint) = result.size_cap_hint() {
             notes.push(hint);
         }
+        if format.data_only() && !notes.is_empty() {
+            // A stable prefix a script can grep for; stdout is partial.
+            notes.insert(
+                0,
+                "querywise: truncated: stdout holds a partial result".to_string(),
+            );
+        }
         if format.data_only() {
-            use std::io::Write;
-            let mut stdout = std::io::stdout().lock();
-            // A closed pipe (`| head`) is not an error worth a message.
-            let _ = stdout.write_all(body.as_bytes());
-            let _ = stdout.flush();
+            // A write that fails (full disk, I/O error) must not exit 0 with
+            // half a document on stdout.
+            write_data(&mut std::io::stdout().lock(), &body)
+                .context("could not write the result to stdout")?;
             eprintln!("{summary}");
             for note in notes {
                 eprintln!("{note}");
@@ -1060,8 +1066,35 @@ fn export_status(rows: usize, filename: &str, cut_cells: usize, bytes_cut: bool)
     s
 }
 
+/// Writes `body` and flushes. A closed pipe (`| head`) is not an error worth
+/// a message; any other failure (full disk, I/O error) is returned.
+fn write_data(w: &mut impl io::Write, body: &str) -> io::Result<()> {
+    match w.write_all(body.as_bytes()).and_then(|()| w.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    struct FailWith(io::ErrorKind);
+    impl io::Write for FailWith {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(self.0))
+        }
+    }
+
+    #[test]
+    fn write_data_ignores_a_closed_pipe_but_not_other_errors() {
+        assert!(super::write_data(&mut FailWith(io::ErrorKind::BrokenPipe), "x").is_ok());
+        let e = super::write_data(&mut FailWith(io::ErrorKind::StorageFull), "x").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert!(super::write_data(&mut Vec::new(), "x").is_ok());
+    }
+
     use super::*;
     use crate::db::HistoryEntry;
 
