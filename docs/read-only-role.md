@@ -77,7 +77,7 @@ $ ... --allow-writes -e "CREATE TABLE x(i int)"
 Error: error returned from database: cannot execute CREATE TABLE in a read-only transaction
 ```
 
-A table created after the grant (by the admin) was readable at once.
+A table that `app_owner` created after the grant was readable at once.
 
 The two settings protect each other. `default_transaction_read_only` is only a default, so a session can switch it off. When we did (`SET default_transaction_read_only = off`), the missing table privileges still stopped us: `ERROR: permission denied for table orders`, and `permission denied for schema public` for `CREATE TABLE`. Without the privileges, the role could write after that `SET`, so keep both.
 
