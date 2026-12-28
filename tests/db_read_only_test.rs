@@ -781,6 +781,32 @@ async fn postgres_url() -> Option<String> {
     }
 }
 
+/// Serializes tests that create or drop roles or grant on shared catalog rows.
+///
+/// Postgres fails with "tuple concurrently updated" (XX000) when two sessions
+/// change the same catalog row at once, for example the `pg_database` ACL that
+/// every `GRANT CONNECT ON DATABASE` rewrites. A session-level advisory lock on
+/// a dedicated connection makes such tests run one at a time. It lives on the
+/// server, so it also holds across test binaries in separate processes, and
+/// the server frees it when the connection closes, even if the test panics.
+struct RoleLock(sqlx::PgConnection);
+
+impl RoleLock {
+    /// Arbitrary constant shared by every role test ("qwrole").
+    const KEY: i64 = 0x7177_726f_6c65;
+
+    async fn acquire(url: &str) -> RoleLock {
+        use sqlx::Connection;
+        let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(Self::KEY)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        RoleLock(conn)
+    }
+}
+
 fn reasons(check: &RoleCheck) -> String {
     match check {
         RoleCheck::CanWrite(r) => r.join("; "),
@@ -793,6 +819,7 @@ async fn postgres_warns_for_superuser_and_stays_quiet_for_a_read_only_role() {
     let Some(url) = postgres_url().await else {
         return;
     };
+    let _role_lock = RoleLock::acquire(&url).await;
     let admin = Database::connect(&url).await.unwrap();
     // The default test user is a superuser.
     assert!(reasons(&admin.check_role_privileges().await).contains("superuser"));
@@ -907,6 +934,7 @@ async fn postgres_warns_for_a_column_grant_and_ignores_bypassrls() {
     let Some(url) = postgres_url().await else {
         return;
     };
+    let _role_lock = RoleLock::acquire(&url).await;
     let admin = Database::connect(&url).await.unwrap();
     let pid = std::process::id();
     let col = format!("qw_col_role_{pid}");
