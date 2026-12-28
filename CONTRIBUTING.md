@@ -99,6 +99,8 @@ cargo test                                 # all tests
 
 All three must pass before you open a PR. CI runs them automatically, plus a minimum-Rust-version build, `cargo deny`, and read-only tests against real PostgreSQL and MySQL.
 
+The build and test job also runs on macOS for every PR. macOS is not a required check, because hosted macOS runners sometimes queue past GitHub's limit. A weekly scheduled run (Monday 06:17 UTC) still builds and tests macOS, so a break there gets noticed.
+
 The PostgreSQL and MySQL tests skip unless you point them at a server you do not mind creating a table in. The quickest way is the `compose.yaml` in the repo root, which starts the same throwaway servers CI uses (needs Docker):
 
 ```bash
