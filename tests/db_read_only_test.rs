@@ -781,6 +781,40 @@ async fn postgres_url() -> Option<String> {
     }
 }
 
+/// Serializes tests that create or drop roles or grant on shared catalog rows.
+///
+/// Postgres fails with "tuple concurrently updated" (XX000) when two sessions
+/// change the same catalog row at once, for example the `pg_database` ACL that
+/// every `GRANT CONNECT ON DATABASE` rewrites. A session-level advisory lock on
+/// a dedicated connection makes such tests run one at a time. It lives on the
+/// server (scoped to the database in the URL), so it also holds across test
+/// binaries that use the same database, and the server frees it when the
+/// connection closes, even if the test panics. A two-minute `lock_timeout`
+/// turns a stuck holder into a clear failure instead of a hung job.
+struct RoleLock {
+    _conn: sqlx::PgConnection,
+}
+
+impl RoleLock {
+    /// Arbitrary constant shared by every role test ("qwrole").
+    const KEY: i64 = 0x7177_726f_6c65;
+
+    async fn acquire(url: &str) -> RoleLock {
+        use sqlx::Connection;
+        let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+        sqlx::query("SET lock_timeout = '120s'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(Self::KEY)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        RoleLock { _conn: conn }
+    }
+}
+
 fn reasons(check: &RoleCheck) -> String {
     match check {
         RoleCheck::CanWrite(r) => r.join("; "),
@@ -793,6 +827,7 @@ async fn postgres_warns_for_superuser_and_stays_quiet_for_a_read_only_role() {
     let Some(url) = postgres_url().await else {
         return;
     };
+    let _role_lock = RoleLock::acquire(&url).await;
     let admin = Database::connect(&url).await.unwrap();
     // The default test user is a superuser.
     assert!(reasons(&admin.check_role_privileges().await).contains("superuser"));
@@ -842,7 +877,7 @@ async fn postgres_warns_for_superuser_and_stays_quiet_for_a_read_only_role() {
         format!("CREATE ROLE {ro} LOGIN PASSWORD 'qwpass'"),
         format!("GRANT CONNECT ON DATABASE \"{db_name}\" TO {ro}"),
         format!("GRANT USAGE ON SCHEMA public TO {ro}"),
-        format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {ro}"),
+        format!("GRANT SELECT ON {table} TO {ro}"),
         // A group that can write, and a login role that only inherits it.
         format!("CREATE ROLE {group} NOLOGIN"),
         format!("GRANT USAGE ON SCHEMA public TO {group}"),
@@ -907,6 +942,7 @@ async fn postgres_warns_for_a_column_grant_and_ignores_bypassrls() {
     let Some(url) = postgres_url().await else {
         return;
     };
+    let _role_lock = RoleLock::acquire(&url).await;
     let admin = Database::connect(&url).await.unwrap();
     let pid = std::process::id();
     let col = format!("qw_col_role_{pid}");
@@ -951,7 +987,7 @@ async fn postgres_warns_for_a_column_grant_and_ignores_bypassrls() {
         format!("CREATE ROLE {byp} LOGIN BYPASSRLS PASSWORD 'qwpass'"),
         format!("GRANT CONNECT ON DATABASE \"{db_name}\" TO {byp}"),
         format!("GRANT USAGE ON SCHEMA public TO {byp}"),
-        format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {byp}"),
+        format!("GRANT SELECT ON {table} TO {byp}"),
     ] {
         admin.execute_query(&sql).await.unwrap();
     }
