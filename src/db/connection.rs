@@ -838,27 +838,46 @@ impl Database {
         self.read_only.load(Ordering::SeqCst)
     }
 
-    /// Every query from the TUI and the `-e` flag goes through here, so the
-    /// read-only checks live in this one place.
+    /// Runs `sql` under the read-only checks, without a per-call row limit.
+    /// Public for unit tests and the `test-db-layer` feature only; callers
+    /// outside the crate go through `Gate`, which audits.
+    #[cfg(any(test, feature = "test-db-layer"))]
+    #[doc(hidden)]
+    pub async fn execute_query(&self, sql: &str) -> Result<QueryResult> {
+        self.execute_checked(sql, None).await
+    }
+
+    /// Every query from the TUI, the `-e` flag and the MCP server goes
+    /// through here, so the read-only checks live in this one place. It stops
+    /// reading after `row_limit` rows when that is lower than the configured
+    /// `max_rows`; the limit can only lower the cap, never raise it, and it
+    /// is applied while rows are fetched, so the rest is never read.
     ///
     /// Crate-private: callers outside the crate go through `Gate`, which
     /// audits. The `test-db-layer` feature (tests only) makes it public.
     #[cfg(not(any(test, feature = "test-db-layer")))]
-    pub(crate) async fn execute_query(&self, sql: &str) -> Result<QueryResult> {
-        self.execute_checked(sql).await
+    pub(crate) async fn execute_query_limited(
+        &self,
+        sql: &str,
+        row_limit: Option<usize>,
+    ) -> Result<QueryResult> {
+        self.execute_checked(sql, row_limit).await
     }
 
-    /// See the crate-private version; public for unit tests and the
-    /// `test-db-layer` feature only.
+    /// See the crate-private version.
     #[cfg(any(test, feature = "test-db-layer"))]
     #[doc(hidden)]
-    pub async fn execute_query(&self, sql: &str) -> Result<QueryResult> {
-        self.execute_checked(sql).await
+    pub async fn execute_query_limited(
+        &self,
+        sql: &str,
+        row_limit: Option<usize>,
+    ) -> Result<QueryResult> {
+        self.execute_checked(sql, row_limit).await
     }
 
-    async fn execute_checked(&self, sql: &str) -> Result<QueryResult> {
+    async fn execute_checked(&self, sql: &str, row_limit: Option<usize>) -> Result<QueryResult> {
         self.policy_check(sql)?;
-        self.run(sql, self.is_read_only()).await
+        self.run(sql, self.is_read_only(), row_limit).await
     }
 
     /// While read-only mode is on, the policy's verdict on `sql`; always Ok
@@ -877,13 +896,24 @@ impl Database {
     #[cfg(any(test, feature = "test-db-layer"))]
     #[doc(hidden)]
     pub async fn execute_read_only_unchecked(&self, sql: &str) -> Result<QueryResult> {
-        self.run(sql, true).await
+        self.run(sql, true, None).await
     }
 
-    async fn run(&self, sql: &str, read_only: bool) -> Result<QueryResult> {
+    async fn run(
+        &self,
+        sql: &str,
+        read_only: bool,
+        row_limit: Option<usize>,
+    ) -> Result<QueryResult> {
         match &self.pool {
-            Pool::Any(pool) => self.run_in(pool, sql, read_only, &[], false).await,
-            Pool::Sqlite(pool) => self.run_in(pool, sql, read_only, &[], false).await,
+            Pool::Any(pool) => {
+                self.run_in(pool, sql, read_only, &[], false, row_limit)
+                    .await
+            }
+            Pool::Sqlite(pool) => {
+                self.run_in(pool, sql, read_only, &[], false, row_limit)
+                    .await
+            }
         }
     }
 
@@ -894,6 +924,7 @@ impl Database {
         read_only: bool,
         binds: &[String],
         catalog: bool,
+        row_limit: Option<usize>,
     ) -> Result<QueryResult>
     where
         DB: sqlx::Database,
@@ -913,7 +944,10 @@ impl Database {
             }
         } else {
             Limits {
-                max_rows: self.max_rows.load(Ordering::SeqCst),
+                // A per-call limit may only lower the configured cap.
+                max_rows: row_limit.map_or(self.max_rows.load(Ordering::SeqCst), |l| {
+                    l.clamp(1, self.max_rows.load(Ordering::SeqCst))
+                }),
                 max_cell_bytes: self.max_cell_bytes.load(Ordering::SeqCst),
                 max_result_bytes: self.max_result_bytes.load(Ordering::SeqCst),
             }
@@ -1155,8 +1189,8 @@ impl Database {
     /// the SQL only as bound parameters.
     pub(crate) async fn run_catalog(&self, sql: &str, binds: &[String]) -> Result<QueryResult> {
         match &self.pool {
-            Pool::Any(pool) => self.run_in(pool, sql, true, binds, true).await,
-            Pool::Sqlite(pool) => self.run_in(pool, sql, true, binds, true).await,
+            Pool::Any(pool) => self.run_in(pool, sql, true, binds, true, None).await,
+            Pool::Sqlite(pool) => self.run_in(pool, sql, true, binds, true, None).await,
         }
     }
 
@@ -1588,6 +1622,32 @@ pub(crate) mod tests {
             assert!(r.truncated, "read_only={}", read_only);
             assert_eq!(r.rows[2][0], "3");
         }
+    }
+
+    #[tokio::test]
+    async fn a_row_limit_only_lowers_the_cap() {
+        let db = db_with_rows("sqlite::memory:", 10).await;
+        db.set_limits(4, std::time::Duration::from_secs(30));
+        for (limit, want, cut) in [
+            (Some(2), 2, true),
+            (Some(4), 4, true),
+            (Some(5), 4, true),
+            (Some(usize::MAX), 4, true),
+            (Some(0), 1, true),
+            (None, 4, true),
+        ] {
+            let r = db
+                .execute_query_limited("SELECT id FROM t ORDER BY id", limit)
+                .await
+                .unwrap();
+            assert_eq!(r.rows.len(), want, "{limit:?}");
+            assert_eq!(r.truncated, cut, "{limit:?}");
+        }
+        let r = db
+            .execute_query_limited("SELECT id FROM t WHERE id <= 2", Some(3))
+            .await
+            .unwrap();
+        assert_eq!((r.rows.len(), r.truncated), (2, false));
     }
 
     #[tokio::test]

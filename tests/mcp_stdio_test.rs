@@ -273,13 +273,19 @@ fn legacy_handshake_then_tools() {
         .find(|t| t["name"] == "describe_table")
         .unwrap();
     assert_eq!(describe["inputSchema"]["required"], json!(["table"]));
-    // No argument can turn writes on.
+    // No argument can turn writes on: `sql` and the row `limit`, nothing else.
+    let mut props: Vec<&String> = query["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    props.sort_unstable();
+    assert_eq!(props, ["limit", "sql"]);
+    let limit = &query["inputSchema"]["properties"]["limit"];
+    assert_eq!(limit["minimum"], 1, "{limit}");
     assert!(
-        query["inputSchema"]["properties"]
-            .as_object()
-            .unwrap()
-            .len()
-            == 1
+        limit["description"].as_str().unwrap().contains("max_rows"),
+        "{limit}"
     );
 
     let (err, v) = c.tool(3, "list_tables", json!({}));
@@ -1150,4 +1156,102 @@ fn explain_respects_masks() {
     assert!(!err, "{v}");
     assert!(!v.to_string().contains("canary"), "{v}");
     c.finish();
+}
+
+const MANY: &str =
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<5000) SELECT n FROM c";
+
+#[test]
+fn limit_lowers_the_rows_and_says_truncated() {
+    let dir = Dir::new("limit-low");
+    let db = seed(&dir);
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    let (err, v) = c.tool(2, "query", json!({"sql": MANY, "limit": 5}));
+    assert!(!err, "{v}");
+    assert_eq!(rows(&v).len(), 5);
+    assert_eq!(v["row_count"], 5);
+    assert_eq!(v["truncated"], true);
+    // A limit that is not reached cuts nothing.
+    let (err, v) = c.tool(3, "query", json!({"sql": "SELECT id FROM t", "limit": 5}));
+    assert!(!err, "{v}");
+    assert_eq!(rows(&v).len(), 2);
+    assert_eq!(v["truncated"], false);
+    // A limit equal to the row count cuts nothing either.
+    let (_, v) = c.tool(4, "query", json!({"sql": "SELECT id FROM t", "limit": 2}));
+    assert_eq!(rows(&v).len(), 2);
+    assert_eq!(v["truncated"], false);
+    // Absent and null mean the configured cap (default 200).
+    let (_, v) = c.tool(5, "query", json!({"sql": MANY}));
+    assert_eq!(rows(&v).len(), 200);
+    assert_eq!(v["truncated"], true);
+    let (_, v) = c.tool(6, "query", json!({"sql": MANY, "limit": null}));
+    assert_eq!(rows(&v).len(), 200);
+    c.finish();
+    let log = dir.audit();
+    let ran: Vec<&Value> = log
+        .iter()
+        .filter(|r| r["decision"] == "ran" && r["sql"] == MANY)
+        .collect();
+    assert_eq!(ran[0]["row_count"], 5, "{log:?}");
+    assert_eq!(ran[0]["truncated"], true, "{log:?}");
+}
+
+#[test]
+fn limit_never_raises_the_cap() {
+    let dir = Dir::new("limit-high");
+    let db = seed(&dir);
+    dir.config("[mcp]\nmax_rows = 7\n");
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    for (id, limit) in [(2, json!(8)), (3, json!(10_000)), (4, json!(u64::MAX))] {
+        let (err, v) = c.tool(id, "query", json!({"sql": MANY, "limit": limit}));
+        assert!(!err, "{limit}: {v}");
+        assert_eq!(rows(&v).len(), 7, "{limit}");
+        assert_eq!(v["truncated"], true, "{limit}");
+    }
+    let (_, v) = c.tool(5, "query", json!({"sql": MANY, "limit": 3}));
+    assert_eq!(rows(&v).len(), 3);
+    c.finish();
+}
+
+#[test]
+fn a_bad_limit_is_refused_audited_and_the_query_does_not_run() {
+    let dir = Dir::new("limit-bad");
+    let db = seed(&dir);
+    let mut c = Client::start(&dir, &db);
+    c.handshake();
+    let bad = [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("5"),
+        json!(true),
+        json!([5]),
+    ];
+    for (i, limit) in bad.iter().enumerate() {
+        let id = 2 + i as u64;
+        c.call(
+            id,
+            "query",
+            json!({"sql": "SELECT 'limit_marker'", "limit": limit}),
+        );
+        let r = c.reply(id);
+        let refused = !r["error"].is_null() || r["result"]["isError"] == true;
+        assert!(refused, "{limit}: {r}");
+        assert!(!r.to_string().contains("\"rows\""), "{limit}: {r}");
+    }
+    c.finish();
+    // Only the invalid lines (and the startup schema read): nothing started.
+    let log: Vec<Value> = dir
+        .audit()
+        .into_iter()
+        .filter(|r| r["sql"] != "(schema read: tables and columns)")
+        .collect();
+    assert!(log.iter().all(|r| r["decision"] == "invalid"), "{log:?}");
+    assert_eq!(log.len(), bad.len(), "{log:?}");
+    assert!(log.iter().all(|r| r["who"] == "mcp"));
+    assert!(log
+        .iter()
+        .all(|r| r["sql"].as_str().unwrap().contains("limit_marker")));
 }

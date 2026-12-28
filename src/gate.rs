@@ -299,6 +299,19 @@ impl Gate {
         who: &str,
         request: Option<&str>,
     ) -> Result<QueryResult> {
+        self.query_limited(sql, who, request, None).await
+    }
+
+    /// Like `query_for_request`, with an optional per-call row limit. The
+    /// limit can only lower the configured row cap, never raise it; a cut by
+    /// it is reported (and audited) as `truncated`, like a cut by the cap.
+    pub async fn query_limited(
+        &self,
+        sql: &str,
+        who: &str,
+        request: Option<&str>,
+        row_limit: Option<usize>,
+    ) -> Result<QueryResult> {
         self.check_unlocked()?;
         let plan = self.mask_plan(sql);
         let enforce = plan.is_some() && !self.masks_off();
@@ -313,7 +326,7 @@ impl Gate {
                 self.db.policy_check(sql)?;
                 return Err(QueryError::MaskedColumn(m).into());
             }
-            let outcome = self.db.execute_query(sql).await;
+            let outcome = self.db.execute_query_limited(sql, row_limit).await;
             return self
                 .finish_masked(outcome, plan.as_ref(), enforce)
                 .map(|(r, _)| r);
@@ -334,7 +347,7 @@ impl Gate {
         writer.write_started(&started)?;
         let start = Instant::now();
         let mut closing = self.closing(writer, &started);
-        let outcome = self.db.execute_query(sql).await;
+        let outcome = self.db.execute_query_limited(sql, row_limit).await;
         let outcome = self.finish_masked(outcome, plan.as_ref(), enforce);
         let mut rec = AuditRecord::result_of(&started);
         rec.duration_ms = start.elapsed().as_millis() as u64;
