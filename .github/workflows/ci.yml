@@ -122,9 +122,23 @@ jobs:
         run: docker compose up -d --wait
       - name: Read-only tests against Postgres and MySQL
         run: cargo test --test db_read_only_test --features test-db-layer -- --nocapture
+      # A second pair of servers that serve TLS with a throwaway CA, on ports
+      # 5433 and 3307. The tests check which TLS URL parameters reach the
+      # driver and that a wrong CA is refused (#138).
+      - name: Start TLS Postgres and MySQL (own CA, tests/tls)
+        run: tests/tls/run-servers.sh "$RUNNER_TEMP/qw-tls"
+      - name: TLS tests against real servers, and the fake-server TLS tests
+        env:
+          QW_TEST_TLS_DIR: ${{ runner.temp }}/qw-tls
+          QW_TEST_POSTGRES_TLS_URL: postgres://postgres:tlstestpassword@localhost:5433/querywise
+          QW_TEST_MYSQL_TLS_URL: mysql://root:tlstestpassword@localhost:3307/querywise
+        run: cargo test --test tls_db_test --test tls_handshake_test -- --nocapture
       - name: Database logs on failure
         if: failure()
-        run: docker compose logs
+        run: |
+          docker compose logs
+          docker logs qw-tls-pg || true
+          docker logs qw-tls-mysql || true
 
   # Scans the full git history for committed secrets. gitleaks is pinned.
   secrets:
