@@ -1094,8 +1094,9 @@ fn explain_returns_a_plan_and_never_runs_or_writes() {
         "EXPLAIN QUERY PLAN SELECT 1",
         "SELECT 1 -- x",
         "PRAGMA table_info(t)",
-        // Only the read-only policy (gate.refusal) catches these, not the
-        // plan-input check.
+        // The plan-input check lets these through; the read-only policy
+        // refuses them (gate.refusal first, which writes the "blocked" line
+        // with the caller's SQL checked below, and again when the plan runs).
         "SELECT load_extension('x')",
         "SELECT 1 INTO x",
         "SELECT * FROM t FOR UPDATE",
