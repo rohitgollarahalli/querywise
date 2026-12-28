@@ -692,12 +692,120 @@ pub struct Database {
     draining: Arc<AtomicUsize>,
     /// PostgreSQL and MySQL only.
     canceller: Option<Canceller>,
+    /// Renews the IAM auth token in the pools' connect options. Stops with
+    /// the `Database`.
+    #[cfg(feature = "aws-iam")]
+    _iam_refresh: Option<IamRefresh>,
 }
+
+/// Aborts the token-renewal task when dropped.
+#[cfg(feature = "aws-iam")]
+struct IamRefresh(tokio::task::JoinHandle<()>);
+
+#[cfg(feature = "aws-iam")]
+impl Drop for IamRefresh {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Every `renew_every`, asks `mint` for fresh connect options and gives them
+/// to each pool; when `mint` returns `None`, tries again after `retry_after`.
+/// Runs until aborted. `mint` reads the clock and the credentials, so tests can
+/// pass a fake one.
+#[cfg(feature = "aws-iam")]
+async fn iam_refresh_loop(
+    pools: Vec<AnyPool>,
+    renew_every: Duration,
+    retry_after: Duration,
+    mint: impl Fn() -> Option<sqlx::any::AnyConnectOptions>,
+) {
+    let mut wait = renew_every;
+    loop {
+        tokio::time::sleep(wait).await;
+        match mint() {
+            Some(opts) => {
+                for p in &pools {
+                    p.set_connect_options(opts.clone());
+                }
+                wait = renew_every;
+            }
+            None => wait = retry_after,
+        }
+    }
+}
+
+/// Tokens last 15 minutes; renew well before that so a connection opened late
+/// in the window still has time to authenticate.
+#[cfg(feature = "aws-iam")]
+const IAM_RENEW_EVERY: Duration = Duration::from_secs(600);
+/// After a failed renewal (credentials gone, clock) try again soon.
+#[cfg(feature = "aws-iam")]
+const IAM_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 impl Database {
     pub async fn connect(url: &str) -> Result<Self> {
         sqlx::any::install_default_drivers();
 
+        #[cfg(feature = "aws-iam")]
+        if crate::aws_iam::requested(url) {
+            return Self::connect_iam(url).await;
+        }
+        #[cfg(not(feature = "aws-iam"))]
+        if url.contains("aws_iam=") {
+            anyhow::bail!(
+                "this URL asks for AWS IAM authentication (aws_iam), but this build of QueryWise does not include it; build with `--features aws-iam`"
+            );
+        }
+        Self::connect_url(url).await
+    }
+
+    /// AWS IAM authentication: the URL's `aws_iam=true` and `aws_region`
+    /// parameters turn it on. The password is a token built from the AWS
+    /// credentials of this process, TLS is required, and a background task
+    /// puts a fresh token into the pools' connect options every 10 minutes, so
+    /// connections opened after the first token expires still authenticate.
+    /// Connections that are already open are not touched.
+    #[cfg(feature = "aws-iam")]
+    async fn connect_iam(url: &str) -> Result<Self> {
+        use crate::aws_iam::{env_region, Credentials, IamTarget};
+        let target = IamTarget::parse(url, env_region().as_deref())?;
+        let creds = Credentials::load()?;
+        let token = target.token(&creds, jiff::Timestamp::now());
+        let iam_url = target.connect_url(&token);
+        let mut db = Self::connect_url(iam_url.expose()).await.map_err(|e| {
+            // Never let the token reach a message.
+            anyhow::anyhow!(
+                "{}",
+                e.to_string()
+                    .replace(iam_url.expose(), "***")
+                    .replace(token.expose(), "***")
+            )
+        })?;
+        let pools: Vec<AnyPool> = match (&db.pool, &db.canceller) {
+            (Pool::Any(p), Some(c)) => vec![p.clone(), c.pool.clone()],
+            (Pool::Any(p), None) => vec![p.clone()],
+            _ => Vec::new(),
+        };
+        let handle = tokio::spawn(iam_refresh_loop(
+            pools,
+            IAM_RENEW_EVERY,
+            IAM_RETRY_AFTER,
+            move || {
+                let creds = Credentials::load().ok()?;
+                let token = target.token(&creds, jiff::Timestamp::now());
+                target
+                    .connect_url(&token)
+                    .expose()
+                    .parse::<sqlx::any::AnyConnectOptions>()
+                    .ok()
+            },
+        ));
+        db._iam_refresh = Some(IamRefresh(handle));
+        Ok(db)
+    }
+
+    async fn connect_url(url: &str) -> Result<Self> {
         let db_type = if url.starts_with("postgres") {
             "postgresql"
         } else if url.starts_with("mysql") {
@@ -758,6 +866,8 @@ impl Database {
             max_cell_bytes: AtomicUsize::new(DEFAULT_MAX_CELL_BYTES),
             max_result_bytes: AtomicUsize::new(DEFAULT_MAX_RESULT_BYTES),
             draining: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "aws-iam")]
+            _iam_refresh: None,
         })
     }
 
@@ -2054,6 +2164,60 @@ pub(crate) mod tests {
             assert_eq!(e.to_string(), text);
             assert!(!e.to_string().contains("timed out"));
         }
+    }
+
+    #[cfg(feature = "aws-iam")]
+    #[tokio::test]
+    async fn iam_refresh_puts_a_new_token_into_the_pool_after_the_interval() {
+        use std::sync::atomic::AtomicU32;
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .connect_lazy("postgres://u:token0@h/db")
+            .unwrap();
+        let password = |p: &AnyPool| {
+            p.connect_options()
+                .database_url
+                .password()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(password(&pool), "token0");
+        let n = Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        let handle = tokio::spawn(iam_refresh_loop(
+            vec![pool.clone()],
+            Duration::from_millis(60),
+            Duration::from_millis(10),
+            move || {
+                let i = n2.fetch_add(1, Ordering::SeqCst) + 1;
+                // The second try fails (credentials gone): the old token stays
+                // until the retry works.
+                if i == 2 {
+                    return None;
+                }
+                format!("postgres://u:token{i}@h/db").parse().ok()
+            },
+        ));
+        // Before the first interval nothing changes.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(password(&pool), "token0");
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(password(&pool), "token1");
+        // The failed renewal (call 2) leaves token1 in place; the retry (call
+        // 3) replaces it. Poll instead of guessing the timing.
+        let mut seen = vec![];
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let p = password(&pool);
+            if seen.last() != Some(&p) {
+                seen.push(p);
+            }
+            if seen.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(seen, ["token1", "token3"], "token2 is never installed");
+        handle.abort();
     }
 
     pub(crate) async fn fake_canceller(db_type: &str) -> Canceller {

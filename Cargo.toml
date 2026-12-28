@@ -60,6 +60,10 @@ libsqlite3-sys = "0.40"
 rmcp = { version = "~3.17", default-features = false, features = ["server", "macros", "transport-io"] }
 
 [features]
+# AWS RDS / Aurora IAM database authentication (PostgreSQL): the password is a
+# SigV4 token built locally. Adds no dependency; see docs/aws-iam.md.
+aws-iam = []
+
 # Exposes a hidden method that skips the SQL policy so integration tests can
 # check the database-level read-only layer on its own. Not for library users.
 test-db-layer = []
