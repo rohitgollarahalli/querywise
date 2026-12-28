@@ -11,9 +11,9 @@
 
 use anyhow::Result;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::audit::{AuditError, AuditLog, AuditRecord};
 use crate::db::{Database, QueryError, QueryResult, SchemaInfo};
@@ -32,6 +32,12 @@ pub struct Gate {
     /// The schema as last read: masking needs it to know what a name means.
     /// `None` until `schema()` has succeeded, and then everything is masked.
     catalog: Mutex<Option<Arc<SchemaInfo>>>,
+    /// The schema as the database returned it (before masks are marked) and
+    /// when, for `schema_cached_as`. The async lock is held across the read,
+    /// so concurrent calls on a cold cache read the schema once.
+    schema_cache: tokio::sync::Mutex<Option<(Instant, Arc<SchemaInfo>)>>,
+    /// How many times the database was asked for the schema.
+    schema_reads: AtomicUsize,
     /// Rules that matched nothing in the schema as last read.
     mask_warnings: Mutex<Vec<String>>,
     mask_key_path: Option<PathBuf>,
@@ -57,6 +63,8 @@ impl Gate {
             locked: None,
             masks: MaskConfig::default(),
             catalog: Mutex::new(None),
+            schema_cache: tokio::sync::Mutex::new(None),
+            schema_reads: AtomicUsize::new(0),
             mask_warnings: Mutex::new(Vec::new()),
             mask_key_path: None,
             mask_key: OnceLock::new(),
@@ -251,6 +259,17 @@ impl Gate {
 
     /// `schema()` with `who` written in the audit record instead of "schema".
     pub async fn schema_as(&self, who: &str) -> Result<SchemaInfo> {
+        self.schema_cached_as(who, Duration::ZERO).await
+    }
+
+    /// `schema_as`, but a schema read less than `max_age` ago is reused
+    /// instead of asking the database again. `Duration::ZERO` never reuses
+    /// and never stores. The audit record is written either way, so a call
+    /// is audited the same with or without the cache. The cache holds the
+    /// schema as the database returned it: masks are marked on every call,
+    /// so they always come from the gate's current rules. A failed read is
+    /// not cached.
+    pub async fn schema_cached_as(&self, who: &str, max_age: Duration) -> Result<SchemaInfo> {
         self.check_unlocked()?;
         let mut writer = match &self.audit {
             Some(log) => Some(log.open()?),
@@ -261,7 +280,7 @@ impl Gate {
             let started = AuditRecord::new(who, None, "(schema read: tables and columns)");
             self.closing(w, &started)
         });
-        let mut outcome = self.db.introspect().await;
+        let mut outcome = self.read_schema(max_age).await;
         if let Ok(schema) = outcome.as_mut() {
             self.mark_masked(schema);
             if let Ok(mut w) = self.mask_warnings.lock() {
@@ -281,6 +300,30 @@ impl Gate {
             w.finish(&rec)?;
         }
         outcome
+    }
+
+    async fn read_schema(&self, max_age: Duration) -> Result<SchemaInfo> {
+        if max_age.is_zero() {
+            self.schema_reads.fetch_add(1, Ordering::SeqCst);
+            return self.db.introspect().await;
+        }
+        let mut cache = self.schema_cache.lock().await;
+        if let Some((at, schema)) = cache.as_ref() {
+            if at.elapsed() < max_age {
+                return Ok(SchemaInfo::clone(schema));
+            }
+        }
+        *cache = None;
+        self.schema_reads.fetch_add(1, Ordering::SeqCst);
+        let schema = self.db.introspect().await?;
+        *cache = Some((Instant::now(), Arc::new(schema.clone())));
+        Ok(schema)
+    }
+
+    /// How many times the database was asked for its schema. Cached reads
+    /// do not count.
+    pub fn schema_reads(&self) -> usize {
+        self.schema_reads.load(Ordering::SeqCst)
     }
 
     pub async fn query(&self, sql: &str, who: &str) -> Result<QueryResult> {

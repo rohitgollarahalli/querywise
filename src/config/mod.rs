@@ -86,6 +86,9 @@ pub struct McpConfig {
     pub max_result_bytes: Option<usize>,
     /// Write the audit log. Missing means true (unlike the TUI).
     pub audit: Option<bool>,
+    /// Seconds `list_tables` and `describe_table` reuse one schema read.
+    /// Missing means 60; 0 means no cache.
+    pub schema_cache_secs: Option<u64>,
 }
 
 impl McpConfig {
@@ -283,6 +286,13 @@ impl AppConfig {
             Some(n) if n > 0 => n,
             _ => crate::mcp::DEFAULT_MCP_MAX_RESULT_BYTES,
         }
+    }
+
+    /// Seconds the MCP server reuses a schema read. 0 means every call reads.
+    pub fn resolved_mcp_schema_cache_secs(&self) -> u64 {
+        self.mcp
+            .schema_cache_secs
+            .unwrap_or(crate::mcp::DEFAULT_MCP_SCHEMA_CACHE_SECS)
     }
 
     /// Whether the MCP server writes the audit log. On unless `[mcp] audit =
@@ -514,6 +524,7 @@ mod tests {
                 max_cell_bytes: Some(6),
                 max_result_bytes: Some(7),
                 audit: Some(true),
+                schema_cache_secs: Some(8),
             },
         };
         let text = toml::to_string(&full).unwrap();
@@ -536,6 +547,7 @@ mod tests {
         assert_eq!(c.resolved_mcp_max_cell_bytes(), 8192);
         assert_eq!(c.resolved_mcp_max_result_bytes(), 131_072);
         assert!(c.resolved_mcp_audit());
+        assert_eq!(c.resolved_mcp_schema_cache_secs(), 60);
         let c: AppConfig = toml::from_str(
             "[mcp]\nmax_rows = 0\nmax_cell_bytes = 0\nmax_result_bytes = 0\naudit = false\n",
         )
@@ -553,6 +565,16 @@ mod tests {
         assert!(c.resolved_mcp_audit());
         // The top-level caps are independent of the [mcp] ones.
         assert_eq!(c.resolved_max_rows(), 1000);
+    }
+
+    #[test]
+    fn mcp_schema_cache_secs_defaults_to_60_and_zero_means_off() {
+        let c: AppConfig = toml::from_str("[mcp]\nschema_cache_secs = 5\n").unwrap();
+        assert_eq!(c.resolved_mcp_schema_cache_secs(), 5);
+        let c: AppConfig = toml::from_str("[mcp]\nschema_cache_secs = 0\n").unwrap();
+        assert_eq!(c.resolved_mcp_schema_cache_secs(), 0);
+        assert!(toml::from_str::<AppConfig>("[mcp]\nschema_cache_secs = -1\n").is_err());
+        assert!(toml::from_str::<AppConfig>("[mcp]\nschema_cache_secs = \"x\"\n").is_err());
     }
 
     #[test]
