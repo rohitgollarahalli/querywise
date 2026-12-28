@@ -59,6 +59,12 @@ getrandom = "0.4"
 libsqlite3-sys = "0.40"
 rmcp = { version = "~3.17", default-features = false, features = ["server", "macros", "transport-io"] }
 
+[dev-dependencies]
+# A fake TLS database server for tests/tls_handshake_test.rs. Both are already
+# in the tree through sqlx and reqwest; the features match theirs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
 [features]
 # Exposes a hidden method that skips the SQL policy so integration tests can
 # check the database-level read-only layer on its own. Not for library users.
