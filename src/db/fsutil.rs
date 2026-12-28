@@ -36,8 +36,9 @@ pub(crate) fn parse_error_location(e: &serde_json::Error) -> String {
 /// save cannot destroy it. Never reuses a name: a second corrupt file in the
 /// same second gets a `-1`, `-2`, ... suffix. The name is claimed with a hard
 /// link, which fails if the name is taken, so two running instances cannot
-/// pick the same backup. Where hard links are not supported it falls back to
-/// checking that the name is free and renaming, which is best effort only.
+/// pick the same backup. If the hard link fails for any other reason it falls
+/// back to checking that the name is free and renaming, which is best effort
+/// only (a same-second race between two instances can replace a backup).
 /// Returns the backup path.
 pub(crate) fn set_aside_corrupt(path: &Path) -> Result<PathBuf> {
     let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
@@ -50,14 +51,25 @@ pub(crate) fn set_aside_corrupt(path: &Path) -> Result<PathBuf> {
         });
         let backup = PathBuf::from(name);
         match std::fs::hard_link(path, &backup) {
-            Ok(()) => {
-                std::fs::remove_file(path)?;
-                return Ok(backup);
-            }
+            Ok(()) => match std::fs::remove_file(path) {
+                Ok(()) => return Ok(backup),
+                // Another instance moved the same file aside first; our link
+                // still holds the bytes, so the file is safe either way.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(backup),
+                Err(e) => {
+                    // Could not remove the original: drop the link we just made
+                    // so repeated launches do not pile up backups.
+                    let _ = std::fs::remove_file(&backup);
+                    return Err(e);
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
             Err(_) => {
-                // Hard links unsupported here: best effort.
+                // Hard links failed for another reason (not supported on this
+                // file system, or not allowed). Best effort: on Unix `rename`
+                // replaces an existing target, so two instances racing in the
+                // same second could still clobber one backup here.
                 if backup.exists() {
                     continue;
                 }
