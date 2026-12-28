@@ -170,10 +170,19 @@ fn replace(result: &mut QueryResult, actions: &[Option<MaskMode>], key: Option<&
         .filter(|(_, a)| a.is_some())
         .map(|(c, _)| c.clone())
         .collect();
-    for row in &mut result.rows {
-        for (cell, action) in row.iter_mut().zip(actions) {
+    for (r, row) in result.rows.iter_mut().enumerate() {
+        for (c, (cell, action)) in row.iter_mut().zip(actions).enumerate() {
             if let Some(mode) = action {
                 *cell = mask_cell(*mode, key, cell);
+                // A masked value is text, never NULL, in every output format.
+                if let Some(flag) = result.null_cells.get_mut(r).and_then(|n| n.get_mut(c)) {
+                    *flag = false;
+                }
+            }
+        }
+        if let Some(nulls) = result.null_cells.get_mut(r) {
+            for flag in nulls.iter_mut().skip(actions.len()) {
+                *flag = false;
             }
         }
         // A row longer than the header would be a driver bug; hide the rest.

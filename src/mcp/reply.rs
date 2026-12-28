@@ -236,6 +236,7 @@ mod tests {
             bytes_truncated: false,
             truncated_cells: 0,
             masked_columns: vec![],
+            null_cells: vec![],
         }
     }
 

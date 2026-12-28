@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::{
     cursor::Show,
     event::{self, Event, KeyCode, KeyModifiers},
@@ -23,6 +23,7 @@ use crate::db::bookmarks::BookmarkManager;
 use crate::db::explain::validate_plan_input;
 use crate::db::{Database, QueryHistory, SchemaInfo};
 use crate::gate::Gate;
+use crate::output::{render, OutputFormat};
 use crate::policy::{self, DbKind};
 use crate::query_input::QueryInput;
 use crate::ui;
@@ -284,6 +285,13 @@ impl App {
     }
 
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
+        self.execute_and_print_as(query, OutputFormat::Tsv).await
+    }
+
+    /// Runs `query` and prints it for `-e`. With `tsv` everything goes to
+    /// stdout; with `csv` and `json` stdout holds only the data, and the
+    /// summary and the truncation hints go to stderr, as errors do.
+    pub async fn execute_and_print_as(&self, query: &str, format: OutputFormat) -> Result<()> {
         for w in self.db.mask_warnings() {
             eprintln!("warning: mask rule matches nothing: {w}");
         }
@@ -295,23 +303,46 @@ impl App {
             eprintln!("warning: {warning}");
         }
         let result = result?;
-        println!("{}", result.columns.join("\t"));
-        for row in &result.rows {
-            println!("{}", row.join("\t"));
-        }
-        println!(
-            "\n{} ({} ms)",
-            result.rows_label(),
-            result.execution_time_ms
-        );
+        // Rendered before anything is written, so a refusal leaves stdout empty.
+        let body = render(&result, format)?;
+        let summary = format!("{} ({} ms)", result.rows_label(), result.execution_time_ms);
+        let mut notes = Vec::new();
         if result.truncated {
-            println!(
+            notes.push(format!(
                 "Results were cut at {} rows; raise max_rows in config.toml to see more.",
                 result.row_count
-            );
+            ));
         }
         if let Some(hint) = result.size_cap_hint() {
-            println!("{hint}");
+            notes.push(hint);
+        }
+        if format.data_only() && !notes.is_empty() {
+            // A stable prefix a script can grep for; stdout is partial.
+            notes.insert(
+                0,
+                "querywise: truncated: stdout holds a partial result".to_string(),
+            );
+        }
+        if format.data_only() {
+            // A write that fails (full disk, I/O error) must not exit 0 with
+            // half a document on stdout.
+            write_data(&mut std::io::stdout().lock(), &body)
+                .context("could not write the result to stdout")?;
+            eprintln!("{summary}");
+            for note in notes {
+                eprintln!("{note}");
+            }
+        } else {
+            // tsv keeps its summary and hints on stdout, after the rows. They
+            // go through the same write path so a closed pipe or a failing
+            // stdout behaves exactly as it does for csv and json.
+            let mut text = format!("{body}\n{summary}\n");
+            for note in notes {
+                text.push_str(&note);
+                text.push('\n');
+            }
+            write_data(&mut std::io::stdout().lock(), &text)
+                .context("could not write the result to stdout")?;
         }
         Ok(())
     }
@@ -1044,8 +1075,35 @@ fn export_status(rows: usize, filename: &str, cut_cells: usize, bytes_cut: bool)
     s
 }
 
+/// Writes `body` and flushes. A closed pipe (`| head`) is not an error worth
+/// a message; any other failure (full disk, I/O error) is returned.
+fn write_data(w: &mut impl io::Write, body: &str) -> io::Result<()> {
+    match w.write_all(body.as_bytes()).and_then(|()| w.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    struct FailWith(io::ErrorKind);
+    impl io::Write for FailWith {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(self.0))
+        }
+    }
+
+    #[test]
+    fn write_data_ignores_a_closed_pipe_but_not_other_errors() {
+        assert!(super::write_data(&mut FailWith(io::ErrorKind::BrokenPipe), "x").is_ok());
+        let e = super::write_data(&mut FailWith(io::ErrorKind::StorageFull), "x").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert!(super::write_data(&mut Vec::new(), "x").is_ok());
+    }
+
     use super::*;
     use crate::db::HistoryEntry;
 
