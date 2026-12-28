@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Local;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -197,7 +196,7 @@ impl Ctx {
             success: true,
             row_count: result.row_count,
             execution_time_ms: result.execution_time_ms,
-            timestamp: Local::now(),
+            timestamp: jiff::Timestamp::now(),
             db_type: self.schema.db_type.clone(),
         };
         match status {

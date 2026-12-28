@@ -41,7 +41,8 @@ thiserror = "2"
 # Misc
 tui-textarea = "0.7"
 unicode-width = "0.2"
-chrono = { version = "0.4", features = ["serde"] }
+# Timestamps. Already in the tree through rmcp; replaces the unmaintained chrono.
+jiff = { version = "1", features = ["serde"] }
 dirs = "7"
 toml = "1.2"
 csv = "1"

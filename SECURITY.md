@@ -25,10 +25,7 @@ This is a one-maintainer project, so replies are best effort; we aim for a first
 
 ## Known dependency advisories
 
-The advisories CI check blocks on any new advisory. Two known ones are accepted for now. The reasons are in `deny.toml`, and both are tracked in #47:
-
-- `RUSTSEC-2023-0071`: a timing side channel in the `rsa` crate (version 0.9, no fixed 0.9.x). sqlx's MySQL login only uses it, when there is no TLS, to encrypt the password with the server's public key, so the risk is low. It stays on so those logins keep working.
-- `RUSTSEC-2026-0543`: `chrono` is unmaintained, with no safe upgrade. It is a direct dependency, and a replacement is tracked in #47.
+The advisories CI check blocks on any new advisory, and `deny.toml` ignores none. The two that used to be accepted are gone: `rsa` is now 0.10.0 (the fixed version for `RUSTSEC-2023-0071`, pulled in by sqlx 0.9's MySQL driver), and `chrono` (`RUSTSEC-2026-0543`, unmaintained) was replaced by `jiff` in #47.
 
 ## Supported versions
 
