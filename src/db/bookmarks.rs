@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::db::fsutil::write_private;
+use crate::db::fsutil::{set_aside_corrupt, write_private};
 
 const MAX_BOOKMARKS: usize = 100;
 
@@ -92,23 +92,7 @@ impl BookmarkManager {
             match serde_json::from_str::<Vec<Bookmark>>(&data) {
                 Ok(saved) => manager.bookmarks = saved,
                 Err(e) => {
-                    let stamp = Timestamp::now().strftime("%Y%m%d%H%M%S");
-                    // Never reuse a name: a second corrupt file in the same
-                    // second must not replace the first backup.
-                    let mut backup = PathBuf::new();
-                    for n in 0u32.. {
-                        let mut name = file_path.clone().into_os_string();
-                        name.push(if n == 0 {
-                            format!(".corrupt-{}", stamp)
-                        } else {
-                            format!(".corrupt-{}-{}", stamp, n)
-                        });
-                        backup = PathBuf::from(name);
-                        if !backup.exists() {
-                            break;
-                        }
-                    }
-                    std::fs::rename(&file_path, &backup)
+                    let backup = set_aside_corrupt(&file_path)
                         .context("Could not set aside the corrupt bookmarks file")?;
                     warning = Some(format!(
                         "Bookmarks file could not be read ({}). Moved it to {} and started empty.",

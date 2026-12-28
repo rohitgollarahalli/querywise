@@ -21,6 +21,28 @@ pub(crate) fn write_private(path: &Path, data: &str) -> Result<()> {
     result
 }
 
+/// Rename an unreadable data file to `<name>.corrupt-<timestamp>` so a later
+/// save cannot destroy it. Never reuses a name: a second corrupt file in the
+/// same second must not replace the first backup. Returns the backup path.
+pub(crate) fn set_aside_corrupt(path: &Path) -> Result<PathBuf> {
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
+    let mut backup = PathBuf::new();
+    for n in 0u32.. {
+        let mut name = path.as_os_str().to_owned();
+        name.push(if n == 0 {
+            format!(".corrupt-{}", stamp)
+        } else {
+            format!(".corrupt-{}-{}", stamp, n)
+        });
+        backup = PathBuf::from(name);
+        if !backup.exists() {
+            break;
+        }
+    }
+    std::fs::rename(path, &backup)?;
+    Ok(backup)
+}
+
 fn write_temp(tmp: &Path, data: &str) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();

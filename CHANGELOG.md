@@ -50,6 +50,7 @@ for AI agents (`querywise mcp`).
 
 ### Fixed
 
+- A history file that cannot be parsed is now moved to `history.json.corrupt-<timestamp>` with a warning, instead of being loaded as empty and overwritten by the next query (#149). A file that cannot be read for another reason is left untouched and history is not saved that session.
 - SQLite: `SELECT *` no longer fails on DATE, TIME, DATETIME, TIMESTAMP or BOOLEAN columns (#20).
 - Bare `:explain` is handled as a command (#77).
 - Questions like "show me ..." go to the AI, not straight to the database (#92).
