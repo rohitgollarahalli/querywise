@@ -287,6 +287,8 @@ To add it to Claude Code (syntax from the [Claude Code MCP docs](https://code.cl
 claude mcp add --transport stdio mydb -- querywise mcp --file ./data.db
 ```
 
+Step-by-step setup for Claude Desktop, Cursor, VS Code, Zed, Codex and Windsurf is in [docs/mcp-clients.md](docs/mcp-clients.md).
+
 For Claude Desktop (`claude_desktop_config.json`) or any client that reads a JSON config, use an absolute path to the database:
 
 ```json
