@@ -199,6 +199,12 @@ impl Gate {
         self.locked.as_deref()
     }
 
+    /// Whether the connected role can write (PostgreSQL only; advice, not a
+    /// gate). Never fails: see `Database::check_role_privileges`.
+    pub async fn check_role_privileges(&self) -> crate::db::RoleCheck {
+        self.db.check_role_privileges().await
+    }
+
     pub fn db_type(&self) -> &str {
         &self.db.db_type
     }

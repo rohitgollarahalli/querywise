@@ -56,6 +56,7 @@ Safe mode is on by default.
 
 - One statement at a time, checked with a SQL parser. Anything that changes data or schema is refused.
 - The database is asked to refuse writes too, so the parser is not the only line of defence. On SQLite this includes `PRAGMA query_only` plus an authorizer that refuses `ATTACH`, `DETACH`, `VACUUM INTO` and any `PRAGMA` that changes a setting (including switching `query_only` off).
+- On PostgreSQL, QueryWise checks the role it connected with and prints one warning when that role can write: a superuser or `BYPASSRLS` role, a member of `pg_write_all_data`, `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` on a table you can reach (also through role membership), or `CREATE` on the database or a schema. It is advice only: it shows in the TUI chat and status bar, on stderr for `-e` and `querywise mcp`, and never stops a session or shows the connection URL. If the check cannot run it says "could not check role privileges". It is skipped with `--allow-writes`. MySQL and SQLite are not checked yet. See [Use a read-only role](docs/mcp-clients.md#use-a-read-only-role).
 - `--allow-writes` on the command line, or `Ctrl+S` in the TUI, turns safe mode off.
 - With `audit = true`, every query and refusal is logged, with no result values (the SQL text itself is logged, so treat the file as sensitive); see [Audit log](#audit-log).
 - Every query (TUI and `-e`) is limited to 1,000 rows and 30 seconds by default. Both are configurable; see [Configuration](#configuration).

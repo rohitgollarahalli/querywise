@@ -245,6 +245,33 @@ impl App {
         self.db.set_read_only(on);
     }
 
+    /// While safe mode is on, asks the server whether the role can write
+    /// (PostgreSQL only) and returns the line to show, if any. Advice only:
+    /// it never fails and never stops a session.
+    pub async fn role_notice(&self) -> Option<String> {
+        if !self.safe_mode() {
+            return None;
+        }
+        self.db.check_role_privileges().await.message()
+    }
+
+    /// Shows a role notice in the TUI: a chat line, and the status bar until
+    /// the next status change.
+    pub fn show_role_notice(&mut self, notice: String) {
+        let can_write = notice != "could not check role privileges";
+        if can_write {
+            self.status = "WARNING: this database role can write (see chat)".to_string();
+        }
+        self.chat_messages.push(ChatMessage {
+            role: if can_write { "error" } else { "info" }.to_string(),
+            content: if can_write {
+                format!("Warning: {notice}")
+            } else {
+                notice
+            },
+        });
+    }
+
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
         for w in self.db.mask_warnings() {
             eprintln!("warning: mask rule matches nothing: {w}");

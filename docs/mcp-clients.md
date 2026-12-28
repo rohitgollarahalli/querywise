@@ -191,6 +191,8 @@ GRANT USAGE ON SCHEMA public TO querywise_ro;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO querywise_ro;
 ```
 
+On PostgreSQL, `querywise mcp` prints a warning to stderr at start if the role can still write (superuser, `INSERT` and the like, `CREATE`), so you find out before an agent does. It does not stop the server.
+
 That is only the start. Tables created later, other schemas, MySQL, SQLite and managed cloud databases are covered in [Set up a read-only database role](read-only-role.md). Masking rules and row caps are set in `config.toml`, not in the client config (see [Masking sensitive columns](../README.md#masking-sensitive-columns) and [Configuration](../README.md#configuration)).
 
 ## Troubleshooting
