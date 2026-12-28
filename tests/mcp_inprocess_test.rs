@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+// One database file per call: tests in this file run in parallel.
+static NEXT_DB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 async fn serve() -> (
     tokio::io::WriteHalf<tokio::io::DuplexStream>,
     tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
@@ -19,7 +22,11 @@ async fn serve() -> (
     let url = format!(
         "sqlite:{}?mode=rwc",
         std::env::temp_dir()
-            .join(format!("qw-mcp-inproc-{}.db", std::process::id()))
+            .join(format!(
+                "qw-mcp-inproc-{}-{}.db",
+                std::process::id(),
+                NEXT_DB.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ))
             .display()
     );
     let db = Database::connect(&url).await.unwrap();
@@ -169,4 +176,87 @@ async fn the_four_tools_work_and_writes_are_refused_over_a_pipe() {
     );
     assert_eq!(v["rows"].as_array().unwrap().len(), 5);
     assert_eq!(v["truncated"], true);
+}
+
+const FIFTY: &str =
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<50) SELECT n FROM c";
+
+#[tokio::test]
+async fn the_query_limit_argument_only_lowers_the_row_cap() {
+    let (mut w, mut r) = serve().await;
+    rpc(
+        &mut w,
+        &mut r,
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}),
+    )
+    .await;
+    w.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+
+    // The gate here caps rows at 5. Below the cap: fewer rows, truncated.
+    let (err, v) = body(
+        &rpc(
+            &mut w,
+            &mut r,
+            2,
+            "tools/call",
+            json!({"name":"query","arguments":{"sql":FIFTY,"limit":3}}),
+        )
+        .await,
+    );
+    assert!(!err, "{v}");
+    assert_eq!(v["rows"], json!([["1"], ["2"], ["3"]]));
+    assert_eq!(v["truncated"], true);
+
+    // Above the cap: cut to the cap, never raised past it.
+    let (err, v) = body(
+        &rpc(
+            &mut w,
+            &mut r,
+            3,
+            "tools/call",
+            json!({"name":"query","arguments":{"sql":FIFTY,"limit":100}}),
+        )
+        .await,
+    );
+    assert!(!err, "{v}");
+    assert_eq!(v["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(v["truncated"], true);
+
+    // No limit: the cap applies as before.
+    let (err, v) = body(
+        &rpc(
+            &mut w,
+            &mut r,
+            4,
+            "tools/call",
+            json!({"name":"query","arguments":{"sql":FIFTY}}),
+        )
+        .await,
+    );
+    assert!(!err, "{v}");
+    assert_eq!(v["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(v["truncated"], true);
+
+    // Not an integer of at least 1: refused, nothing runs. (This server has
+    // no audit log; the stdio test checks that these calls are audited.)
+    for (i, limit) in [json!(0), json!("5"), json!(5.0), json!(-1)]
+        .iter()
+        .enumerate()
+    {
+        let reply = rpc(
+            &mut w,
+            &mut r,
+            10 + i as u64,
+            "tools/call",
+            json!({"name":"query","arguments":{"sql":FIFTY,"limit":limit}}),
+        )
+        .await;
+        let refused = !reply["error"].is_null() || reply["result"]["isError"] == true;
+        assert!(refused, "{limit}: {reply}");
+        assert!(!reply.to_string().contains("\"rows\""), "{limit}: {reply}");
+    }
 }
