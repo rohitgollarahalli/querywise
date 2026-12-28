@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-use crate::db::fsutil::{set_aside_corrupt, write_private};
+use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private};
 
 const MAX_HISTORY_ENTRIES: usize = 1000;
 const HISTORY_FILE: &str = "history.json";
@@ -80,11 +80,11 @@ impl QueryHistory {
         match fs::read_to_string(&history.path) {
             Ok(data) => match serde_json::from_str::<Vec<HistoryEntry>>(&data) {
                 Ok(entries) => history.entries = entries,
-                Err(e) => warning = Some(history.set_aside(&e.to_string())),
+                Err(e) => warning = Some(history.set_aside(&parse_error_location(&e))),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                warning = Some(history.set_aside(&e.to_string()));
+                warning = Some(history.set_aside("not valid UTF-8"));
             }
             Err(e) => {
                 history.save_disabled = true;
@@ -537,6 +537,84 @@ mod tests {
         let _ = h.push(make_entry("q", "SELECT 1", true));
         assert!(path.is_dir(), "the unreadable path must not be replaced");
         assert!(backups_of(&path).is_empty());
+        assert!(h.save_disabled, "saving must be switched off");
+    }
+
+    #[cfg(unix)]
+    fn make_unreadable(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root ignores the mode: then this test cannot apply.
+        std::fs::read(path).is_err()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_file_is_not_saved_over() {
+        let path = temp_history_path("denied");
+        std::fs::write(&path, "precious").unwrap();
+        if !make_unreadable(&path) {
+            return;
+        }
+        let (mut h, warning) = QueryHistory::load_from_with_warning(path.clone());
+        assert!(h.save_disabled);
+        assert!(warning.unwrap().contains("will not be saved"));
+        h.push(make_entry("q", "SELECT 1", true)).unwrap();
+        // Restore access to inspect the bytes.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+        assert!(backups_of(&path).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_file_that_cannot_be_moved_is_not_saved_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_history_path("nomove");
+        std::fs::write(&path, "{ not json").unwrap();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = dir.join("probe");
+        let writable = std::fs::write(&probe, "x").is_ok();
+        if writable {
+            // Running as root: the read-only directory is not enforced.
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let (mut h, warning) = QueryHistory::load_from_with_warning(path.clone());
+        let _ = h.push(make_entry("q", "SELECT 1", true));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(h.save_disabled);
+        let warning = warning.unwrap();
+        assert!(warning.contains("could not be moved aside"), "{warning}");
+        assert!(warning.contains("will not be saved"), "{warning}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        assert!(backups_of(&path).is_empty());
+    }
+
+    #[test]
+    fn warning_does_not_quote_file_contents() {
+        let path = temp_history_path("secret");
+        std::fs::write(&path, r#"[{"input": "SELECT secret FROM t"}]"#).unwrap();
+        let (_, warning) = QueryHistory::load_from_with_warning(path.clone());
+        let warning = warning.unwrap();
+        assert!(!warning.contains("SELECT secret"), "{warning}");
+        assert!(warning.contains("line 1"), "{warning}");
+
+        let path = temp_history_path("secret-type");
+        std::fs::write(&path, r#"["hunter2-password"]"#).unwrap();
+        let (_, warning) = QueryHistory::load_from_with_warning(path);
+        assert!(!warning.unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn invalid_utf8_warning_says_so() {
+        let path = temp_history_path("utf8-warn");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let (_, warning) = QueryHistory::load_from_with_warning(path);
+        assert!(warning.unwrap().contains("not valid UTF-8"));
     }
 
     #[test]
@@ -563,8 +641,9 @@ mod tests {
     fn unreadable_file_warns_and_disables_saving() {
         let path = temp_history_path("unreadable-warn");
         std::fs::create_dir(&path).unwrap();
-        let (_, warning) = QueryHistory::load_from_with_warning(path);
+        let (h, warning) = QueryHistory::load_from_with_warning(path);
         assert!(warning.unwrap().contains("will not be saved"));
+        assert!(h.save_disabled);
     }
 
     // Compatibility guard: history.json files written by earlier releases

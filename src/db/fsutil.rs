@@ -21,12 +21,26 @@ pub(crate) fn write_private(path: &Path, data: &str) -> Result<()> {
     result
 }
 
+/// Describe where a JSON file failed to parse, without quoting it. serde's own
+/// message can include the offending value (for example a saved query), and
+/// these warnings are shown on screen.
+pub(crate) fn parse_error_location(e: &serde_json::Error) -> String {
+    format!(
+        "could not parse at line {}, column {}",
+        e.line(),
+        e.column()
+    )
+}
+
 /// Rename an unreadable data file to `<name>.corrupt-<timestamp>` so a later
 /// save cannot destroy it. Never reuses a name: a second corrupt file in the
-/// same second must not replace the first backup. Returns the backup path.
+/// same second gets a `-1`, `-2`, ... suffix. The name is claimed with a hard
+/// link, which fails if the name is taken, so two running instances cannot
+/// pick the same backup. Where hard links are not supported it falls back to
+/// checking that the name is free and renaming, which is best effort only.
+/// Returns the backup path.
 pub(crate) fn set_aside_corrupt(path: &Path) -> Result<PathBuf> {
     let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
-    let mut backup = PathBuf::new();
     for n in 0u32.. {
         let mut name = path.as_os_str().to_owned();
         name.push(if n == 0 {
@@ -34,13 +48,25 @@ pub(crate) fn set_aside_corrupt(path: &Path) -> Result<PathBuf> {
         } else {
             format!(".corrupt-{}-{}", stamp, n)
         });
-        backup = PathBuf::from(name);
-        if !backup.exists() {
-            break;
+        let backup = PathBuf::from(name);
+        match std::fs::hard_link(path, &backup) {
+            Ok(()) => {
+                std::fs::remove_file(path)?;
+                return Ok(backup);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {
+                // Hard links unsupported here: best effort.
+                if backup.exists() {
+                    continue;
+                }
+                std::fs::rename(path, &backup)?;
+                return Ok(backup);
+            }
         }
     }
-    std::fs::rename(path, &backup)?;
-    Ok(backup)
+    unreachable!("the suffix counter does not run out")
 }
 
 fn write_temp(tmp: &Path, data: &str) -> Result<()> {

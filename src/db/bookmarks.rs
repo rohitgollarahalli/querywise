@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::db::fsutil::{set_aside_corrupt, write_private};
+use crate::db::fsutil::{parse_error_location, set_aside_corrupt, write_private};
 
 const MAX_BOOKMARKS: usize = 100;
 
@@ -96,7 +96,7 @@ impl BookmarkManager {
                         .context("Could not set aside the corrupt bookmarks file")?;
                     warning = Some(format!(
                         "Bookmarks file could not be read ({}). Moved it to {} and started empty.",
-                        e,
+                        parse_error_location(&e),
                         backup.display()
                     ));
                 }
@@ -404,6 +404,16 @@ mod persistence_tests {
             std::fs::read_to_string(backups[0].path()).unwrap(),
             "{ not json"
         );
+    }
+
+    #[test]
+    fn warning_does_not_quote_file_contents() {
+        let path = temp_file("secret");
+        std::fs::write(&path, r#"["hunter2-password"]"#).unwrap();
+        let (_, warning) = BookmarkManager::load_from(path).unwrap();
+        let warning = warning.unwrap();
+        assert!(!warning.contains("hunter2"), "{warning}");
+        assert!(warning.contains("line 1"), "{warning}");
     }
 
     #[test]
