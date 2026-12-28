@@ -1060,17 +1060,17 @@ impl Database {
         for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
         let read_only = options.read_only;
+        let sqlite = self.db_type == "sqlite";
         let first = self
             .run_once::<DB>(&mut *conn, sql, binds, options.clone())
             .await;
-        let first = (name_schema_code(first.0), first.1);
-        // A read that met a schema change gets one more try, once: a read
-        // changes nothing, so running it again is safe. Never a write.
-        if retry_wanted(read_only, &first.0, first.1) {
-            let again = self.run_once::<DB>(conn, sql, binds, options).await;
-            return (name_schema_code(again.0), again.1);
+        match after_first_run(read_only, sqlite, first) {
+            FirstRun::Done(r) => r,
+            FirstRun::Again => {
+                let again = self.run_once::<DB>(conn, sql, binds, options).await;
+                after_second_run(sqlite, again)
+            }
         }
-        first
     }
 
     async fn run_once<DB>(
@@ -1357,12 +1357,40 @@ fn is_sqlite_schema_code(e: &anyhow::Error) -> bool {
 }
 
 /// SQLITE_SCHEMA from any statement of a run (also the ones that set it up)
-/// is reported as a schema change.
-fn name_schema_code<T>(r: Result<T>) -> Result<T> {
+/// is reported as a schema change. Only on SQLite: code "17" means
+/// something else on other databases.
+fn name_schema_code<T>(sqlite: bool, r: Result<T>) -> Result<T> {
     match r {
-        Err(e) if is_sqlite_schema_code(&e) => Err(QueryError::SchemaChanged.into()),
+        Err(e) if sqlite && is_sqlite_schema_code(&e) => Err(QueryError::SchemaChanged.into()),
         r => r,
     }
+}
+
+/// What `run_on` does after the first run of a query.
+enum FirstRun<T> {
+    /// This is the answer.
+    Done((Result<T>, bool)),
+    /// Run it once more.
+    Again,
+}
+
+/// Maps the first run's result and decides about the one retry: only a
+/// read, only after a schema change, and only on a connection that came
+/// back clean. A code 17 from a setup step (the schema refresh, the version
+/// read, `query_only`) is reported as a schema change but not retried,
+/// because those steps leave the connection unclean.
+fn after_first_run<T>(read_only: bool, sqlite: bool, first: (Result<T>, bool)) -> FirstRun<T> {
+    let first = (name_schema_code(sqlite, first.0), first.1);
+    if retry_wanted(read_only, &first.0, first.1) {
+        FirstRun::Again
+    } else {
+        FirstRun::Done(first)
+    }
+}
+
+/// The retry is the last run: its result is only mapped.
+fn after_second_run<T>(sqlite: bool, again: (Result<T>, bool)) -> (Result<T>, bool) {
+    (name_schema_code(sqlite, again.0), again.1)
 }
 
 /// A schema-like error stays what it is unless the schema version moved
@@ -1379,7 +1407,7 @@ fn remap_failure(e: anyhow::Error, before: i64, after: Option<i64>) -> anyhow::E
 /// Whether a finished run is run again: only a read, only after
 /// `SchemaChanged`, only when its connection came back clean. `run_on`
 /// calls this once, on the first run, so there is at most one more run.
-fn retry_wanted(read_only: bool, first: &Result<Collected>, clean: bool) -> bool {
+fn retry_wanted<T>(read_only: bool, first: &Result<T>, clean: bool) -> bool {
     read_only
         && clean
         && matches!(
@@ -2565,8 +2593,12 @@ pub(crate) mod tests {
         assert!(!retry_wanted(false, &changed(), true));
         assert!(!retry_wanted(true, &changed(), false));
         // Other errors and results are not run again.
-        assert!(!retry_wanted(true, &Err(QueryError::Busy.into()), true));
-        assert!(!retry_wanted(true, &Err(anyhow::anyhow!("x")), true));
+        assert!(!retry_wanted::<u8>(
+            true,
+            &Err(QueryError::Busy.into()),
+            true
+        ));
+        assert!(!retry_wanted::<u8>(true, &Err(anyhow::anyhow!("x")), true));
     }
 
     #[test]
@@ -2684,16 +2716,65 @@ pub(crate) mod tests {
     #[test]
     fn sqlite_schema_code_from_any_statement_becomes_a_schema_change() {
         let r: Result<()> = Err(db_err("database schema has changed", Some("17")));
-        let e = name_schema_code(r).unwrap_err();
+        let e = name_schema_code(true, r).unwrap_err();
         assert!(matches!(
             e.downcast_ref::<QueryError>(),
             Some(QueryError::SchemaChanged)
         ));
         let r: Result<()> = Err(db_err("integer overflow", Some("1")));
-        assert!(name_schema_code(r)
+        assert!(name_schema_code(true, r)
             .unwrap_err()
             .downcast_ref::<QueryError>()
             .is_none());
-        assert!(name_schema_code(Ok(1)).is_ok());
+        assert!(name_schema_code(true, Ok(1)).is_ok());
+    }
+
+    fn is_changed<T>(r: &Result<T>) -> bool {
+        matches!(
+            r.as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<QueryError>()),
+            Some(QueryError::SchemaChanged)
+        )
+    }
+    fn raw17() -> Result<u8> {
+        Err(db_err("database schema has changed", Some("17")))
+    }
+
+    #[test]
+    fn run_on_maps_a_raw_code_17_from_the_first_run_and_retries_a_clean_read() {
+        // A clean read: mapped, and run again.
+        assert!(matches!(
+            after_first_run(true, true, (raw17(), true)),
+            FirstRun::Again
+        ));
+        // Setup steps leave the connection unclean: mapped, not retried.
+        match after_first_run(true, true, (raw17(), false)) {
+            FirstRun::Done((r, clean)) => assert!(is_changed(&r) && !clean),
+            FirstRun::Again => panic!("retried an unclean connection"),
+        }
+        // A write: mapped, never retried.
+        match after_first_run(false, true, (raw17(), true)) {
+            FirstRun::Done((r, _)) => assert!(is_changed(&r)),
+            FirstRun::Again => panic!("retried a write"),
+        }
+        // Not SQLite: code 17 is not ours to map.
+        match after_first_run(true, false, (raw17(), true)) {
+            FirstRun::Done((r, _)) => assert!(!is_changed(&r)),
+            FirstRun::Again => panic!("retried a non-SQLite error"),
+        }
+        // Success is left alone.
+        assert!(matches!(
+            after_first_run(true, true, (Ok(1u8), true)),
+            FirstRun::Done((Ok(1), true))
+        ));
+    }
+
+    #[test]
+    fn run_on_maps_a_raw_code_17_from_the_retry_too() {
+        let (r, clean) = after_second_run(true, (raw17(), true));
+        assert!(is_changed(&r) && clean);
+        let (r, _) = after_second_run(true, (Ok(2u8), true));
+        assert!(r.is_ok());
     }
 }
