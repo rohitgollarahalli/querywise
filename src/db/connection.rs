@@ -51,7 +51,9 @@ pub enum QueryError {
     ServerStopped(&'static str),
     /// SQLite: the schema changed while the query ran, so its column names
     /// and its rows may come from two different layouts. Nothing is returned.
-    #[error("the table changed while the query ran, so the result was dropped; try again")]
+    #[error(
+        "the database schema changed while the query ran, so the result was dropped; try again"
+    )]
     SchemaChanged,
 }
 
@@ -1063,11 +1065,7 @@ impl Database {
             .await;
         // A read that met a schema change gets one more try, once: a read
         // changes nothing, so running it again is safe. Never a write.
-        let changed = matches!(
-            &first.0,
-            Err(e) if matches!(e.downcast_ref::<QueryError>(), Some(QueryError::SchemaChanged))
-        );
-        if read_only && changed && first.1 {
+        if retry_wanted(read_only, &first.0, first.1) {
             return self.run_once::<DB>(conn, sql, binds, options).await;
         }
         first
@@ -1325,6 +1323,50 @@ fn keep_result(before: Option<i64>, after: i64, has_rows: bool) -> bool {
     !has_rows || before.is_none_or(|b| b == after)
 }
 
+/// Whether a driver error is of the kind a changed schema causes: a column
+/// that is not there or does not decode as expected, a table or column that
+/// no longer exists, or SQLite's own "schema has changed" (SQLITE_SCHEMA,
+/// code 17). Overflow, syntax, constraint and interrupt errors are not.
+fn looks_like_schema_error(e: &anyhow::Error) -> bool {
+    use sqlx::Error as E;
+    match e.downcast_ref::<E>() {
+        Some(
+            E::ColumnIndexOutOfBounds { .. }
+            | E::ColumnNotFound(_)
+            | E::ColumnDecode { .. }
+            | E::Decode(_),
+        ) => true,
+        Some(E::Database(d)) => {
+            d.code().is_some_and(|c| c == "17")
+                || d.message().starts_with("no such column")
+                || d.message().starts_with("no such table")
+        }
+        _ => false,
+    }
+}
+
+/// A schema-like error stays what it is unless the schema version moved
+/// during the run, in which case it is reported as a schema change.
+fn remap_failure(e: anyhow::Error, before: i64, after: Option<i64>) -> anyhow::Error {
+    if schema_moved(before, after) {
+        QueryError::SchemaChanged.into()
+    } else {
+        e
+    }
+}
+
+/// Whether a finished run is run again: only a read, only after
+/// `SchemaChanged`, only when its connection came back clean. `run_on`
+/// calls this once, on the first run, so there is at most one more run.
+fn retry_wanted(read_only: bool, first: &Result<Collected>, clean: bool) -> bool {
+    read_only
+        && clean
+        && matches!(
+            first,
+            Err(e) if matches!(e.downcast_ref::<QueryError>(), Some(QueryError::SchemaChanged))
+        )
+}
+
 /// Whether the schema version read after a failed run differs from the one
 /// read before it.
 fn schema_moved(before: i64, after: Option<i64>) -> bool {
@@ -1365,11 +1407,9 @@ where
     match ran {
         Ok(Ok(c)) => schema_stable::<DB>(&mut *conn, before, Ok(c)).await,
         Ok(Err(e)) => {
-            if settle {
+            if settle && looks_like_schema_error(&e) {
                 let after = sqlite_schema_version::<DB>(&mut *conn).await.ok();
-                if schema_moved(b, after) {
-                    return Err(QueryError::SchemaChanged.into());
-                }
+                return Err(remap_failure(e, b, after));
             }
             Err(e)
         }
@@ -2489,5 +2529,38 @@ pub(crate) mod tests {
         assert!(schema_moved(3, Some(4)));
         assert!(!schema_moved(3, Some(3)));
         assert!(!schema_moved(3, None));
+    }
+
+    fn changed() -> Result<Collected> {
+        Err(QueryError::SchemaChanged.into())
+    }
+
+    #[test]
+    fn only_a_clean_read_that_met_a_schema_change_is_run_again() {
+        assert!(retry_wanted(true, &changed(), true));
+        // Never a write, never on a connection that is not clean.
+        assert!(!retry_wanted(false, &changed(), true));
+        assert!(!retry_wanted(true, &changed(), false));
+        // Other errors and results are not run again.
+        assert!(!retry_wanted(true, &Err(QueryError::Busy.into()), true));
+        assert!(!retry_wanted(true, &Err(anyhow::anyhow!("x")), true));
+    }
+
+    #[test]
+    fn only_schema_like_errors_are_remapped_and_only_if_the_version_moved() {
+        let shape: anyhow::Error = sqlx::Error::ColumnIndexOutOfBounds { index: 4, len: 4 }.into();
+        assert!(looks_like_schema_error(&shape));
+        let other: anyhow::Error = sqlx::Error::Protocol("integer overflow".into()).into();
+        assert!(!looks_like_schema_error(&other));
+        assert!(!looks_like_schema_error(&anyhow::anyhow!("boom")));
+        // Moved: reported as a schema change. Not moved: its own error.
+        let e = remap_failure(shape, 3, Some(4));
+        assert!(matches!(
+            e.downcast_ref::<QueryError>(),
+            Some(QueryError::SchemaChanged)
+        ));
+        let e = remap_failure(other, 3, Some(3));
+        assert!(e.downcast_ref::<QueryError>().is_none());
+        assert!(e.downcast_ref::<sqlx::Error>().is_some());
     }
 }
