@@ -44,6 +44,17 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// State of a Ctrl+R history search.
+#[derive(Debug, Clone, Default)]
+pub struct HistorySearch {
+    /// What was typed into the search prompt.
+    pub query: String,
+    /// Which match is shown: 0 = newest.
+    pub index: usize,
+    /// The query box text before the search began, restored on Esc.
+    pub saved: String,
+}
+
 pub struct App {
     /// Shared with the job that is running (see `job`).
     pub db: Arc<Gate>,
@@ -67,6 +78,8 @@ pub struct App {
     pub should_quit: bool,
     pub query_history: QueryHistory,
     pub saved_input: String,
+    /// Ctrl+R reverse search through history, while open.
+    pub history_search: Option<HistorySearch>,
     pub bookmarks: BookmarkManager,
     /// The AI call or query in flight, if any. One at a time.
     running: Option<Running>,
@@ -224,6 +237,7 @@ impl App {
             should_quit: false,
             query_history,
             saved_input: String::new(),
+            history_search: None,
             bookmarks,
             running: None,
             busy_notice: None,
@@ -532,10 +546,72 @@ impl App {
         }
     }
 
+    /// Puts the current search match (if any) into the query box.
+    fn show_search_match(&mut self) {
+        if let Some(hs) = &self.history_search {
+            // Nothing is selected until something is typed.
+            let matches = if hs.query.is_empty() {
+                Vec::new()
+            } else {
+                self.query_history.matching_inputs(&hs.query)
+            };
+            match matches.get(hs.index) {
+                Some(m) => {
+                    let m = m.to_string();
+                    self.query_input.set_text(m);
+                }
+                None => {
+                    let saved = hs.saved.clone();
+                    self.query_input.set_text(saved);
+                }
+            }
+        }
+    }
+
+    /// Keys while the Ctrl+R prompt is open.
+    fn handle_search_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let Some(hs) = self.history_search.as_mut() else {
+            return;
+        };
+        match (code, modifiers) {
+            (KeyCode::Esc, _) => {
+                let saved = std::mem::take(&mut hs.saved);
+                self.history_search = None;
+                self.query_input.set_text(saved);
+                return;
+            }
+            (KeyCode::Enter, _) => {
+                // The match stays in the box; it is not run.
+                self.history_search = None;
+                return;
+            }
+            (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+                let total = self.query_history.matching_inputs(&hs.query).len();
+                if hs.index + 1 < total {
+                    hs.index += 1;
+                }
+            }
+            (KeyCode::Backspace, _) => {
+                hs.query.pop();
+                hs.index = 0;
+            }
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                hs.query.push(c);
+                hs.index = 0;
+            }
+            _ => return,
+        }
+        self.show_search_match();
+    }
+
     async fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
         match (code, modifiers) {
             (KeyCode::Char('q'), KeyModifiers::CONTROL) => return Ok(true),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
+            _ if self.history_search.is_some() => {
+                self.handle_search_key(code, modifiers);
+                return Ok(false);
+            }
             (KeyCode::Esc, _) if self.is_running() => {
                 self.cancel_job().await;
                 return Ok(false);
@@ -610,6 +686,24 @@ impl App {
                 // History would replace what is being typed for the next
                 // query, which cannot be run yet anyway.
                 (KeyCode::Up | KeyCode::Down, _) if self.refuse_while_running() => {}
+                (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+                    if !self.refuse_while_running() {
+                        // While browsing with Up/Down the box holds a history
+                        // entry; the real draft is `saved_input`.
+                        let saved = if self.query_history.is_navigating() {
+                            self.saved_input.clone()
+                        } else {
+                            self.query_input.text().to_string()
+                        };
+                        self.query_history.reset_navigation();
+                        self.history_search = Some(HistorySearch {
+                            saved,
+                            ..Default::default()
+                        });
+                        self.saved_input.clear();
+                        self.show_search_match();
+                    }
+                }
                 (KeyCode::Up, _) => {
                     if !self.query_history.is_navigating() {
                         self.saved_input = self.query_input.text().to_string();
@@ -1607,6 +1701,191 @@ mod tests {
             app.handle_key(code, KeyModifiers::NONE).await.unwrap();
         }
         assert_eq!(app.query_input.text(), "");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    async fn app_with_history(tag: &str, inputs: &[&str]) -> (App, std::path::PathBuf) {
+        let mut app = test_app().await;
+        let path = std::env::temp_dir().join(format!("qw-79-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        app.query_history = QueryHistory::load_from(path.clone());
+        for i in inputs {
+            app.query_history
+                .push(HistoryEntry {
+                    input: i.to_string(),
+                    sql: i.to_string(),
+                    success: true,
+                    row_count: 0,
+                    execution_time_ms: 0,
+                    timestamp: jiff::Timestamp::now(),
+                    db_type: "sqlite".to_string(),
+                })
+                .unwrap();
+        }
+        (app, path)
+    }
+
+    async fn ctrl_r(app: &mut App) {
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+    }
+
+    async fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            press(app, KeyCode::Char(c)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn history_search_no_match_leaves_box_with_old_input() {
+        let (mut app, path) = app_with_history("none", &["SELECT 1", "SELECT 2"]).await;
+        app.query_input.set_text("draft");
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "zzz").await;
+        assert_eq!(app.query_input.text(), "draft");
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.history_search.is_none());
+        assert_eq!(app.query_input.text(), "draft");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_matches_newest_first_and_ctrl_r_steps_older() {
+        let (mut app, path) =
+            app_with_history("order", &["SELECT a FROM t", "other", "select b from T"]).await;
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "FROM t").await;
+        assert_eq!(app.query_input.text(), "select b from T");
+        ctrl_r(&mut app).await;
+        assert_eq!(app.query_input.text(), "SELECT a FROM t");
+        // No older match: stays put.
+        ctrl_r(&mut app).await;
+        assert_eq!(app.query_input.text(), "SELECT a FROM t");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_enter_keeps_match_without_running() {
+        let (mut app, path) = app_with_history("enter", &["SELECT 1", "SELECT 22"]).await;
+        let before = app.query_history.len();
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "1").await;
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.history_search.is_none());
+        assert_eq!(app.query_input.text(), "SELECT 1");
+        assert!(!app.is_running());
+        assert_eq!(app.query_history.len(), before);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_esc_restores_previous_input() {
+        let (mut app, path) = app_with_history("esc", &["SELECT 1"]).await;
+        app.query_input.set_text("my draft");
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "select").await;
+        assert_eq!(app.query_input.text(), "SELECT 1");
+        press(&mut app, KeyCode::Esc).await;
+        assert!(app.history_search.is_none());
+        assert_eq!(app.query_input.text(), "my draft");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_enter_picks_newest_match_then_older_with_ctrl_r() {
+        let (mut app, path) = app_with_history(
+            "enter-many",
+            &["SELECT 1 a", "x", "SELECT 2 b", "SELECT 3 c"],
+        )
+        .await;
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "select").await;
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.query_input.text(), "SELECT 3 c");
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "select").await;
+        ctrl_r(&mut app).await;
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.query_input.text(), "SELECT 2 b");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_esc_after_up_restores_the_draft() {
+        let (mut app, path) = app_with_history("up-esc", &["SELECT 1", "SELECT 2"]).await;
+        app.query_input.set_text("draft");
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.text(), "SELECT 2");
+        ctrl_r(&mut app).await;
+        press(&mut app, KeyCode::Esc).await;
+        assert_eq!(app.query_input.text(), "draft");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_empty_query_selects_nothing() {
+        let (mut app, path) = app_with_history("empty-q", &["SELECT 1", "SELECT 2"]).await;
+        app.query_input.set_text("draft");
+        ctrl_r(&mut app).await;
+        assert_eq!(app.query_input.text(), "draft");
+        ctrl_r(&mut app).await;
+        assert_eq!(app.query_input.text(), "draft");
+        type_str(&mut app, "1").await;
+        assert_eq!(app.query_input.text(), "SELECT 1");
+        press(&mut app, KeyCode::Backspace).await;
+        assert_eq!(app.query_input.text(), "draft");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_multiline_entry() {
+        let (mut app, path) = app_with_history("multi", &["SELECT 1\nFROM t\nWHERE x"]).await;
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "from t").await;
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.query_input.text(), "SELECT 1\nFROM t\nWHERE x");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_non_ascii_query() {
+        let (mut app, path) =
+            app_with_history("utf8", &["SELECT 'héllo'", "SELECT '日本語'", "SELECT 2"]).await;
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "日本").await;
+        assert_eq!(app.query_input.text(), "SELECT '日本語'");
+        press(&mut app, KeyCode::Backspace).await;
+        press(&mut app, KeyCode::Backspace).await;
+        type_str(&mut app, "HÉ").await;
+        assert_eq!(app.query_input.text(), "SELECT 'héllo'");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_with_empty_history() {
+        let (mut app, path) = app_with_history("no-hist", &[]).await;
+        app.query_input.set_text("draft");
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "a").await;
+        ctrl_r(&mut app).await;
+        assert_eq!(app.query_input.text(), "draft");
+        press(&mut app, KeyCode::Esc).await;
+        assert!(app.history_search.is_none());
+        assert_eq!(app.query_input.text(), "draft");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn history_search_stops_at_oldest_of_many() {
+        let (mut app, path) = app_with_history("oldest", &["q1", "q2", "q3", "q4"]).await;
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "q").await;
+        for _ in 0..6 {
+            ctrl_r(&mut app).await;
+        }
+        assert_eq!(app.query_input.text(), "q1");
+        assert_eq!(app.history_search.as_ref().unwrap().index, 3);
         let _ = std::fs::remove_file(&path);
     }
 

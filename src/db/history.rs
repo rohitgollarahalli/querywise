@@ -196,6 +196,20 @@ impl QueryHistory {
         scored.into_iter().map(|(_, e)| e).take(50).collect()
     }
 
+    /// Inputs containing `needle` (case-insensitive), newest first, each
+    /// distinct input once (its newest copy). An empty needle matches everything.
+    pub fn matching_inputs(&self, needle: &str) -> Vec<&str> {
+        let n = needle.to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.input.to_lowercase().contains(&n))
+            .map(|e| e.input.as_str())
+            .filter(|input| seen.insert(*input))
+            .collect()
+    }
+
     /// Navigate backward through history (older entries).
     /// Returns the input string at the new position, or None if at the start.
     pub fn navigate_back(&mut self, current_input: &str) -> Option<&str> {
@@ -370,6 +384,25 @@ mod tests {
         h.push(make_entry("show users", "SELECT * FROM users", true))
             .ok();
         assert_eq!(h.len(), 1, "Consecutive duplicates should be deduplicated");
+    }
+
+    #[test]
+    fn matching_inputs_lists_a_repeated_query_once() {
+        let h = QueryHistory {
+            entries: vec![
+                make_entry("show users", "SELECT * FROM users", true),
+                make_entry("count users", "SELECT count(*) FROM users", true),
+                make_entry("query 1", "SELECT 1", true),
+                make_entry("show users", "SELECT * FROM users", true),
+            ],
+            path: PathBuf::from("/tmp/test_match_dedup.json"),
+            nav_index: None,
+            save_disabled: false,
+        };
+        assert_eq!(
+            h.matching_inputs("users"),
+            vec!["show users", "count users"]
+        );
     }
 
     #[test]

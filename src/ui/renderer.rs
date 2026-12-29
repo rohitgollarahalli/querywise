@@ -202,14 +202,27 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     // Input title changes when navigating history
-    let input_title = if app.query_history.is_navigating() {
+    let search_title;
+    let input_title = if let Some(hs) = &app.history_search {
+        let found = !app.query_history.matching_inputs(&hs.query).is_empty();
+        search_title = format!(
+            " (reverse-search){}: {}  [Ctrl+R older, Enter accept, Esc cancel] ",
+            if found || hs.query.is_empty() {
+                ""
+            } else {
+                " (no match)"
+            },
+            hs.query
+        );
+        search_title.as_str()
+    } else if app.query_history.is_navigating() {
         " History (\u{2191}\u{2193} navigate, Enter to run) "
     } else {
         " Ask a question, enter SQL, or :explain "
     };
 
     let input_border = if active {
-        if app.query_history.is_navigating() {
+        if app.history_search.is_some() || app.query_history.is_navigating() {
             Style::default().fg(Color::Yellow)
         } else {
             Style::default().fg(Color::Green)
@@ -231,8 +244,19 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     if active {
-        let x = app.query_input.before_cursor().width() as u16;
-        frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + 1));
+        if let Some(hs) = &app.history_search {
+            // The typed search text lives in the title, so the cursor goes there.
+            // Title is " (reverse-search)[ (no match)]: <query>  [hints] ".
+            let prefix = input_title
+                .find(": ")
+                .map_or(0, |i| input_title[..i + 2].width());
+            let x = (prefix + hs.query.width()) as u16;
+            let max = inner[1].width.saturating_sub(3);
+            frame.set_cursor_position((inner[1].x + 1 + x.min(max), inner[1].y));
+        } else {
+            let x = app.query_input.before_cursor().width() as u16;
+            frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + 1));
+        }
     }
 }
 
