@@ -84,6 +84,26 @@ pub fn completions(word: &str, schema: &SchemaInfo) -> Vec<String> {
     out
 }
 
+/// `name` as it should be typed into SQL for `db_type`: bare when it is a
+/// plain identifier the database reads back unchanged, otherwise quoted
+/// (backticks for MySQL, double quotes elsewhere; quote marks inside are
+/// doubled). Postgres folds bare names to lower case, so `Notes` is quoted
+/// there. Reserved words are not detected.
+pub fn quote_name(name: &str, db_type: &str) -> String {
+    let mut chars = name.chars();
+    let starts_ok = chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic());
+    let rest_ok = chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+    let case_ok = db_type != "postgresql" || !name.chars().any(|c| c.is_ascii_uppercase());
+    if starts_ok && rest_ok && case_ok {
+        return name.to_string();
+    }
+    let q = if db_type == "mysql" { '`' } else { '"' };
+    let inner = name.replace(q, &format!("{q}{q}"));
+    format!("{q}{inner}{q}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +217,24 @@ mod tests {
         assert_eq!(fragment("users.na"), "na");
         assert_eq!(fragment("us"), "us");
         assert_eq!(fragment("users."), "");
+    }
+
+    #[test]
+    fn quote_name_leaves_plain_names_bare() {
+        assert_eq!(quote_name("users", "postgresql"), "users");
+        assert_eq!(quote_name("user_id2", "sqlite"), "user_id2");
+        assert_eq!(quote_name("Notes", "sqlite"), "Notes");
+        assert_eq!(quote_name("Notes", "mysql"), "Notes");
+    }
+
+    #[test]
+    fn quote_name_quotes_what_the_database_would_misread() {
+        assert_eq!(quote_name("Notes", "postgresql"), "\"Notes\"");
+        assert_eq!(quote_name("order items", "postgresql"), "\"order items\"");
+        assert_eq!(quote_name("order items", "mysql"), "`order items`");
+        assert_eq!(quote_name("2fa", "sqlite"), "\"2fa\"");
+        assert_eq!(quote_name("café", "sqlite"), "\"café\"");
+        assert_eq!(quote_name("a\"b", "postgresql"), "\"a\"\"b\"");
+        assert_eq!(quote_name("a`b", "mysql"), "`a``b`");
     }
 }

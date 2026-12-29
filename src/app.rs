@@ -660,6 +660,9 @@ impl App {
     /// keep it open (it is filtered again afterwards).
     fn handle_completion_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
         let plain = matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
+        // List keys take no modifier: Shift+Enter is the newline chord (#3),
+        // so like Alt+Enter and Ctrl+J it closes the list and adds a line.
+        let bare = modifiers == KeyModifiers::NONE;
         if let Some(c) = &mut self.completion {
             match code {
                 // Esc closes only the popup: a running job is not cancelled.
@@ -667,15 +670,15 @@ impl App {
                     self.completion = None;
                     return true;
                 }
-                KeyCode::Up if plain => {
+                KeyCode::Up if bare => {
                     c.selected = c.selected.checked_sub(1).unwrap_or(c.items.len() - 1);
                     return true;
                 }
-                KeyCode::Down | KeyCode::Tab if plain => {
+                KeyCode::Down | KeyCode::Tab if bare => {
                     c.selected = (c.selected + 1) % c.items.len();
                     return true;
                 }
-                KeyCode::Enter if plain => {
+                KeyCode::Enter if bare => {
                     let pick = c.items[c.selected].clone();
                     self.completion = None;
                     self.accept_completion(&pick);
@@ -725,7 +728,8 @@ impl App {
         let n = ui::components::autocomplete::fragment(&word)
             .chars()
             .count();
-        self.query_input.replace_before_cursor(n, name);
+        let text = ui::components::autocomplete::quote_name(name, &self.schema.db_type);
+        self.query_input.replace_before_cursor(n, &text);
         if self.query_history.is_navigating() {
             self.query_history.reset_navigation();
             self.saved_input.clear();
@@ -739,7 +743,9 @@ impl App {
         let (word, _) = self.word_at_cursor();
         let items = ui::components::autocomplete::completions(&word, &self.schema);
         let frag = ui::components::autocomplete::fragment(&word);
-        self.completion = if items.is_empty() || (items.len() == 1 && items[0] == frag) {
+        // Typed in full (even when a longer name shares the prefix): close, so
+        // Enter runs the query instead of inserting a name.
+        self.completion = if items.is_empty() || items.iter().any(|i| i == frag) {
             None
         } else {
             let old = self.completion.take();
@@ -2604,6 +2610,65 @@ mod tests {
         app.schema = Arc::new(schema);
         app.active_panel = Panel::AiChat;
         app
+    }
+
+    #[tokio::test]
+    async fn list_closes_when_a_name_is_typed_in_full_despite_a_longer_match() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        let mut t = schema.tables[0].clone();
+        t.name = "user".to_string();
+        schema.tables.push(t);
+        app.schema = Arc::new(schema);
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_some());
+        for c in "ser".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE)
+                .await
+                .unwrap();
+        }
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "user");
+    }
+
+    #[tokio::test]
+    async fn accepted_name_is_quoted_for_postgres() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.db_type = "postgresql".to_string();
+        schema.tables[0].columns[1].name = "Notes".to_string();
+        app.schema = Arc::new(schema);
+        for c in "users.no".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE)
+                .await
+                .unwrap();
+        }
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "users.\"Notes\"");
+    }
+
+    #[tokio::test]
+    async fn shift_enter_with_the_list_open_inserts_a_newline() {
+        let mut app = completion_app().await;
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_some());
+        app.handle_key(KeyCode::Enter, KeyModifiers::SHIFT)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "u\n");
     }
 
     #[tokio::test]

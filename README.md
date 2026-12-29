@@ -126,7 +126,7 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 
 | Key | Action |
 |---|---|
-| `Enter` | Run the question or SQL (one at a time) |
+| `Enter` | Run the question or SQL (one at a time). With the completion list open, insert the chosen name instead |
 | `Ctrl+J` / `Alt+Enter` | New line in the query box (`Shift+Enter` too, in terminals that report it). The box grows up to 6 lines, then scrolls |
 | `Esc` | Cancel the AI request or query that is running |
 | `Up` / `Down` | Chat: move between lines of a multi-line query; on the first line `Up` (on the last line `Down`) walks the query history (saved between sessions). After a multi-line entry is recalled, `Up` moves through its lines before going to older history. `Home` / `End` go to the start / end of the line. Schema: pick a table. Results: scroll |
