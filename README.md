@@ -136,7 +136,7 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 | `Ctrl+B` | List bookmarks |
 | `Ctrl+S` | Toggle safe mode |
 | `Ctrl+U` | Show or hide masked values on screen (only with `[[mask]]` rules) |
-| `Ctrl+E` | In Results: export to `~/querywise_export_<timestamp>.csv` |
+| `Ctrl+E` | In Results: export to `~/querywise_export_<timestamp>.csv`. If `max_rows` or a size cap cut the result, the status line and the chat say the file holds only part of it |
 | `Ctrl+L` | In chat: clear the chat and its context |
 | `Ctrl+Q` / `Ctrl+C` | Quit |
 
@@ -150,6 +150,9 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 | `:bookmarks` | List bookmarks |
 | `:run <label or number>` | Load a bookmark into the input box |
 | `:unbookmark <label>` | Remove a bookmark |
+| `:export <path>` | Write the result on screen to a file; the format comes from the extension: `.csv`, `.json` or `.tsv`. `~` is expanded. Refuses to overwrite an existing file; `:export! <path>` replaces it |
+
+`:export` writes what the Results panel shows: masked columns stay masked, and if `max_rows` cut the result the status line says the file holds only the first rows, and it is refused while masks are off (`Ctrl+U`), like `Ctrl+E`. The file has mode 0600 on Unix, also when `:export!` overwrites one. CSV and TSV follow the `-e --format` rules (NULL is an empty CSV field; TSV prints NULL and the text "NULL" the same); JSON is an array of objects keyed by column name, with every value a string (or `null`) so big numbers stay exact, and it refuses duplicate column names. Cells starting with `=`, `+`, `-` or `@` are written as they are, so take care when you open a CSV or TSV in a spreadsheet, which may run them as formulas. TSV does not escape tabs or newlines inside cells. `:export!` refuses to overwrite a symlink or anything that is not a regular file (a pipe, a device, a directory). It writes a new file in the same folder and renames it over the old one, so a failed write leaves the old file as it was. This needs write access to the folder; a file with no write permission (as after `chmod a-w`) is refused, and the new file belongs to you, not to the old file's owner. Nothing goes to the AI provider. Errors show in the status line.
 
 Follow-up questions build on your earlier questions and the SQL they produced ("now only the ones from Canada").
 
