@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyModifiers},
-    execute,
+    event::{
+        self, Event, KeyCode, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    queue,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::prelude::*;
@@ -520,6 +523,14 @@ impl App {
         }
     }
 
+    /// Leaves history browsing, keeping what is in the box.
+    fn stop_navigating(&mut self) {
+        if self.query_history.is_navigating() {
+            self.query_history.reset_navigation();
+            self.saved_input.clear();
+        }
+    }
+
     /// Says that `key` has to wait for the running job. True if one is
     /// running.
     fn refuse_while_running(&mut self) -> bool {
@@ -530,7 +541,13 @@ impl App {
     }
 
     async fn event_loop(&mut self) -> Result<()> {
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        // Lets terminals that support it report Shift+Enter apart from Enter.
+        // Ctrl+J and Alt+Enter work without it. Asked while raw mode is on.
+        let enhance = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+        // Set before writing: if the write fails part-way, the push may
+        // still have reached the terminal, and a pop of nothing is harmless.
+        KEYBOARD_ENHANCED.store(enhance, Ordering::SeqCst);
+        enter_terminal(&mut io::stdout(), enhance)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         loop {
             self.poll_job().await;
@@ -675,6 +692,13 @@ impl App {
 
         match &self.active_panel {
             Panel::AiChat | Panel::QueryInput => match (code, modifiers) {
+                // Ctrl+J is what most terminals send for it; Alt+Enter works
+                // everywhere; Shift+Enter only where the terminal reports it.
+                (KeyCode::Char('j'), KeyModifiers::CONTROL)
+                | (KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT) => {
+                    self.stop_navigating();
+                    self.query_input.insert_newline();
+                }
                 (KeyCode::Enter, KeyModifiers::NONE) => {
                     // One at a time. What was typed stays in the box.
                     if !self.refuse_while_running() {
@@ -683,6 +707,9 @@ impl App {
                         self.submit();
                     }
                 }
+                // Moving inside a multi-line box is always fine.
+                (KeyCode::Up, _) if self.query_input.up() => {}
+                (KeyCode::Down, _) if self.query_input.down() => {}
                 // History would replace what is being typed for the next
                 // query, which cannot be run yet anyway.
                 (KeyCode::Up | KeyCode::Down, _) if self.refuse_while_running() => {}
@@ -712,6 +739,9 @@ impl App {
                         self.query_input.set_text(h);
                     }
                 }
+                // Past the newest entry the typed text comes back; with no
+                // history walk going on there is nothing to do.
+                (KeyCode::Down, _) if !self.query_history.is_navigating() => {}
                 (KeyCode::Down, _) => match self.query_history.navigate_forward() {
                     Some(h) => self.query_input.set_text(h),
                     None => self.query_input.set_text(self.saved_input.clone()),
@@ -730,6 +760,8 @@ impl App {
                     }
                     self.query_input.backspace();
                 }
+                (KeyCode::Home, _) => self.query_input.home(),
+                (KeyCode::End, _) => self.query_input.line_end(),
                 (KeyCode::Left, _) => self.query_input.left(),
                 (KeyCode::Right, _) => self.query_input.right(),
                 (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
@@ -1115,11 +1147,40 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<()
     Ok(())
 }
 
+/// True while the keyboard enhancement flags are pushed, so they are popped
+/// once, and only if they were pushed.
+static KEYBOARD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enters the alternate screen, then pushes the keyboard flag. The kitty
+/// protocol keeps a separate flag stack per screen, so the push has to come
+/// after the switch to land on the screen the TUI draws on.
+fn enter_terminal<W: io::Write>(w: &mut W, enhance: bool) -> io::Result<()> {
+    queue!(w, EnterAlternateScreen)?;
+    if enhance {
+        queue!(
+            w,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    w.flush()
+}
+
+/// The reverse of [`enter_terminal`]: pops the flag while still on the
+/// alternate screen, then leaves it.
+fn leave_terminal<W: io::Write>(w: &mut W, pop: bool) -> io::Result<()> {
+    if pop {
+        queue!(w, PopKeyboardEnhancementFlags)?;
+    }
+    queue!(w, LeaveAlternateScreen, Show)?;
+    w.flush()
+}
+
 /// Leaves raw mode and the alternate screen. Errors are ignored: this runs on
 /// the way out, including from the panic hook.
 fn restore_terminal() {
+    let pop = KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst);
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let _ = leave_terminal(&mut io::stdout(), pop);
 }
 
 /// Awaits `body`, runs `cleanup` whether it failed or not, then returns its
@@ -1180,6 +1241,41 @@ fn write_data(w: &mut impl io::Write, body: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // crossterm has no Windows (WinAPI) form of the keyboard-flag commands;
+    // the app never sends them there (support check is false on Windows).
+    #[cfg(not(windows))]
+    #[test]
+    fn enter_pushes_the_keyboard_flag_after_the_alternate_screen() {
+        let mut out = Vec::new();
+        enter_terminal(&mut out, true).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let alt = out.find("\x1b[?1049h").expect("enters alternate screen");
+        let push = out.find("\x1b[>1u").expect("pushes keyboard flags");
+        assert!(alt < push, "push must follow the screen switch: {out:?}");
+    }
+
+    // crossterm has no Windows (WinAPI) form of the keyboard-flag commands;
+    // the app never sends them there (support check is false on Windows).
+    #[cfg(not(windows))]
+    #[test]
+    fn leave_pops_the_keyboard_flag_before_the_alternate_screen() {
+        let mut out = Vec::new();
+        leave_terminal(&mut out, true).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let pop = out.find("\x1b[<1u").expect("pops keyboard flags");
+        let alt = out.find("\x1b[?1049l").expect("leaves alternate screen");
+        assert!(pop < alt, "pop must precede the screen switch: {out:?}");
+    }
+
+    #[test]
+    fn keyboard_flag_is_untouched_when_not_enhanced() {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        enter_terminal(&mut a, false).unwrap();
+        leave_terminal(&mut b, false).unwrap();
+        let both = String::from_utf8([a, b].concat()).unwrap();
+        assert!(!both.contains("\x1b[>1u") && !both.contains("\x1b[<1u"));
+    }
+
     struct FailWith(io::ErrorKind);
     impl io::Write for FailWith {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -1886,6 +1982,177 @@ mod tests {
         }
         assert_eq!(app.query_input.text(), "q1");
         assert_eq!(app.history_search.as_ref().unwrap().index, 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ctrl_j_and_alt_enter_insert_a_newline() {
+        let mut app = test_app().await;
+        press(&mut app, KeyCode::Char('a')).await;
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Enter, KeyModifiers::ALT)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Enter, KeyModifiers::SHIFT)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "a\n\n\n");
+        assert!(!app.is_running());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_two_line_query_runs_as_one_statement() {
+        let mut app = test_app().await;
+        for c in "SELECT 1".chars() {
+            press(&mut app, KeyCode::Char(c)).await;
+        }
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+        for c in "+ 1 AS n".chars() {
+            press(&mut app, KeyCode::Char(c)).await;
+        }
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.is_running());
+        app.finish_job().await;
+        assert_eq!(app.result_columns, ["n"]);
+        assert_eq!(app.result_rows, [["2"]]);
+        assert_eq!(app.generated_sql, "SELECT 1\n+ 1 AS n");
+        assert_eq!(app.query_input.text(), "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_is_detected_after_a_blank_first_line_or_a_newline_after_the_keyword() {
+        for text in ["\n\nSELECT 3 AS n", "SELECT\n3 AS n"] {
+            let mut app = test_app().await;
+            enter(&mut app, text).await;
+            app.finish_job().await;
+            assert_eq!(app.result_rows, [["3"]], "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn up_moves_inside_the_box_and_walks_history_on_the_first_line() {
+        let mut app = test_app().await;
+        let path = std::env::temp_dir().join(format!("qw-3-up-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        app.query_history = QueryHistory::load_from(path.clone());
+        app.query_history
+            .push(HistoryEntry {
+                input: "SELECT 9".to_string(),
+                sql: "SELECT 9".to_string(),
+                success: true,
+                row_count: 1,
+                execution_time_ms: 0,
+                timestamp: jiff::Timestamp::now(),
+                db_type: "sqlite".to_string(),
+            })
+            .unwrap();
+        app.query_input.set_text("SELECT 1\nFROM t");
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.text(), "SELECT 1\nFROM t");
+        assert!(!app.query_history.is_navigating());
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.text(), "SELECT 9");
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.text(), "SELECT 1\nFROM t");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_multi_line_entry_survives_the_history_file() {
+        let path = std::env::temp_dir().join(format!("qw-3-rt-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut h = QueryHistory::load_from(path.clone());
+        h.push(HistoryEntry {
+            input: "SELECT 1\n+ 1\n".to_string(),
+            sql: "SELECT 1\n+ 1".to_string(),
+            success: true,
+            row_count: 1,
+            execution_time_ms: 0,
+            timestamp: jiff::Timestamp::now(),
+            db_type: "sqlite".to_string(),
+        })
+        .unwrap();
+        let mut again = QueryHistory::load_from(path.clone());
+        assert_eq!(again.navigate_back("").unwrap(), "SELECT 1\n+ 1\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn history_entry(input: &str) -> HistoryEntry {
+        HistoryEntry {
+            input: input.to_string(),
+            sql: input.to_string(),
+            success: true,
+            row_count: 1,
+            execution_time_ms: 0,
+            timestamp: jiff::Timestamp::now(),
+            db_type: "sqlite".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn down_on_the_last_line_keeps_the_draft_when_not_browsing_history() {
+        let mut app = test_app().await;
+        app.query_input.set_text("SELECT 1\nFROM t");
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.text(), "SELECT 1\nFROM t");
+        app.query_input.set_text("SELECT 2");
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.text(), "SELECT 2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_inside_the_box_works_while_a_job_runs() {
+        let mut app = test_app().await;
+        enter(&mut app, RUNAWAY).await;
+        assert!(app.is_running());
+        app.query_input.set_text("ab\ncd");
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.row_col(), (0, 2));
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.row_col(), (1, 2));
+        assert!(!app.status_line().contains(BUSY), "{}", app.status_line());
+        // On the first line the history walk is still refused.
+        press(&mut app, KeyCode::Up).await;
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.text(), "ab\ncd");
+        assert!(app.status_line().contains(BUSY), "{}", app.status_line());
+        press(&mut app, KeyCode::Esc).await;
+    }
+
+    #[tokio::test]
+    async fn home_and_end_move_within_the_line() {
+        let mut app = test_app().await;
+        app.query_input.set_text("abc\ndef");
+        press(&mut app, KeyCode::Home).await;
+        assert_eq!(app.query_input.row_col(), (1, 0));
+        press(&mut app, KeyCode::End).await;
+        assert_eq!(app.query_input.row_col(), (1, 3));
+        press(&mut app, KeyCode::Up).await;
+        press(&mut app, KeyCode::Home).await;
+        assert_eq!(app.query_input.row_col(), (0, 0));
+        press(&mut app, KeyCode::End).await;
+        assert_eq!(app.query_input.row_col(), (0, 3));
+    }
+
+    #[tokio::test]
+    async fn a_new_line_on_a_recalled_entry_ends_history_browsing() {
+        let mut app = test_app().await;
+        let path = std::env::temp_dir().join(format!("qw-3-nl-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        app.query_history = QueryHistory::load_from(path.clone());
+        app.query_history.push(history_entry("SELECT 9")).unwrap();
+        press(&mut app, KeyCode::Up).await;
+        assert!(app.query_history.is_navigating());
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+        assert!(!app.query_history.is_navigating());
+        assert_eq!(app.query_input.text(), "SELECT 9\n");
+        assert!(app.saved_input.is_empty());
         let _ = std::fs::remove_file(&path);
     }
 

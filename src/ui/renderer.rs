@@ -4,6 +4,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{App, Panel};
 use crate::ui::components::sql_highlight::{highlight_sql, highlight_sql_with_prefix};
 
+/// Most text lines the query box shows before it scrolls.
+const MAX_INPUT_LINES: usize = 6;
+
 pub fn render(frame: &mut Frame, app: &App) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -147,9 +150,16 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
 
+    // The box grows with the text up to MAX_INPUT_LINES, plus the border.
+    let input_lines = app.query_input.line_count().min(MAX_INPUT_LINES);
+    let input_height = (input_lines as u16 + 2).min(area.height.saturating_sub(3).max(3));
+    let view = app
+        .query_input
+        .view(input_height.saturating_sub(2).max(1) as usize);
+
     let inner = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(3)])
+        .constraints([Constraint::Min(0), Constraint::Length(input_height)])
         .split(area);
 
     let messages: Vec<ListItem> = app
@@ -157,11 +167,31 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|m| {
             let line = match m.role.as_str() {
-                "user" => Line::from(Span::styled(
-                    format!("> {}", m.content),
-                    Style::default().fg(Color::White).bold(),
-                )),
-                "sql" => highlight_sql_with_prefix(" SQL: ", &m.content),
+                "user" => {
+                    // The box can hold several lines; show each on its own row.
+                    let style = Style::default().fg(Color::White).bold();
+                    let lines: Vec<Line> = m
+                        .content
+                        .split('\n')
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let prefix = if i == 0 { "> " } else { "  " };
+                            Line::from(Span::styled(format!("{prefix}{l}"), style))
+                        })
+                        .collect();
+                    return ListItem::new(Text::from(lines));
+                }
+                "sql" => {
+                    let lines: Vec<Line> = m
+                        .content
+                        .split('\n')
+                        .enumerate()
+                        .map(|(i, l)| {
+                            highlight_sql_with_prefix(if i == 0 { " SQL: " } else { "      " }, l)
+                        })
+                        .collect();
+                    return ListItem::new(Text::from(lines));
+                }
                 "result" => Line::from(Span::styled(
                     format!(" \u{2713} {}", m.content),
                     Style::default().fg(Color::Cyan),
@@ -232,7 +262,7 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     frame.render_widget(
-        Paragraph::new(app.query_input.text())
+        Paragraph::new(view.lines.join("\n"))
             .block(
                 Block::default()
                     .title(input_title)
@@ -250,14 +280,20 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
             let prefix = input_title
                 .find(": ")
                 .map_or(0, |i| input_title[..i + 2].width());
-            let x = (prefix + hs.query.width()) as u16;
-            let max = inner[1].width.saturating_sub(3);
-            frame.set_cursor_position((inner[1].x + 1 + x.min(max), inner[1].y));
+            let x = cursor_x(prefix + hs.query.width(), inner[1].width);
+            frame.set_cursor_position((inner[1].x + 1 + x, inner[1].y));
         } else {
-            let x = app.query_input.before_cursor().width() as u16;
-            frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + 1));
+            let x = cursor_x(view.cursor_col, inner[1].width);
+            frame
+                .set_cursor_position((inner[1].x + x + 1, inner[1].y + view.cursor_row as u16 + 1));
         }
     }
+}
+
+/// Cursor column inside a box `width` cells wide, kept off the border. Clamps
+/// before narrowing, so a very long line cannot wrap around u16.
+fn cursor_x(col: usize, width: u16) -> u16 {
+    col.min(usize::from(width.saturating_sub(3))) as u16
 }
 
 fn render_sql_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -269,12 +305,17 @@ fn render_sql_panel(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let sql_content = if app.generated_sql.is_empty() {
-        Line::from(Span::styled(
+        Text::from(Line::from(Span::styled(
             "No query generated yet",
             Style::default().fg(Color::DarkGray),
-        ))
+        )))
     } else {
-        highlight_sql(&app.generated_sql)
+        Text::from(
+            app.generated_sql
+                .split('\n')
+                .map(highlight_sql)
+                .collect::<Vec<_>>(),
+        )
     };
 
     frame.render_widget(
@@ -446,4 +487,55 @@ fn render_key_hints(frame: &mut Frame, app: &App, area: Rect) {
         ])
     };
     frame.render_widget(Paragraph::new(hints), area);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cursor_x_clamps_before_narrowing() {
+        assert_eq!(cursor_x(65541, 40), 37);
+        assert_eq!(cursor_x(5, 40), 5);
+        assert_eq!(cursor_x(10, 2), 0);
+    }
+
+    use super::*;
+    use crate::app::ChatMessage;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[tokio::test]
+    async fn multi_line_text_is_shown_on_separate_rows() {
+        let mut app = App::new("sqlite::memory:".to_string(), "none".to_string())
+            .await
+            .unwrap();
+        let sql = "SELECT 1\n+ 1 AS n";
+        for (role, content) in [("user", sql), ("sql", sql)] {
+            app.chat_messages.push(ChatMessage {
+                role: role.to_string(),
+                content: content.to_string(),
+            });
+        }
+        app.generated_sql = sql.to_string();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let count = |needle: &str| rows.iter().filter(|r| r.contains(needle)).count();
+        // Chat echo, chat SQL line and the SQL preview each show both lines
+        // on rows of their own, never joined as "SELECT 1+ 1".
+        assert_eq!(count("SELECT 1+"), 0, "{rows:#?}");
+        assert_eq!(count("> SELECT 1"), 1, "{rows:#?}");
+        assert_eq!(count("SQL: SELECT 1"), 1, "{rows:#?}");
+        assert!(count("+ 1 AS n") >= 3, "{rows:#?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("│SELECT 1") && !r.contains("+ 1")),
+            "{rows:#?}"
+        );
+    }
 }
