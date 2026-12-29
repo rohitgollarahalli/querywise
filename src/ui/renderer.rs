@@ -244,8 +244,19 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     if active {
-        let x = app.query_input.before_cursor().width() as u16;
-        frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + 1));
+        if let Some(hs) = &app.history_search {
+            // The typed search text lives in the title, so the cursor goes there.
+            // Title is " (reverse-search)[ (no match)]: <query>  [hints] ".
+            let prefix = input_title
+                .find(": ")
+                .map_or(0, |i| input_title[..i + 2].width());
+            let x = (prefix + hs.query.width()) as u16;
+            let max = inner[1].width.saturating_sub(2);
+            frame.set_cursor_position((inner[1].x + 1 + x.min(max), inner[1].y));
+        } else {
+            let x = app.query_input.before_cursor().width() as u16;
+            frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + 1));
+        }
     }
 }
 
