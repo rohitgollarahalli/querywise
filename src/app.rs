@@ -732,11 +732,13 @@ impl App {
     }
 
     /// Recomputes the open popup for the word now before the cursor; closes
-    /// it when nothing matches or the word is gone.
+    /// it when nothing matches, the word is gone, or the only match is the
+    /// word as typed (nothing left to complete).
     fn refilter_completion(&mut self) {
         let (word, _) = self.word_at_cursor();
         let items = ui::components::autocomplete::completions(&word, &self.schema);
-        self.completion = if items.is_empty() {
+        let frag = ui::components::autocomplete::fragment(&word);
+        self.completion = if items.is_empty() || (items.len() == 1 && items[0] == frag) {
             None
         } else {
             let old = self.completion.take();
@@ -2677,6 +2679,21 @@ mod tests {
         press(&mut app, KeyCode::Char('z')).await;
         assert!(app.completion.is_none());
         assert_eq!(app.query_input.text(), "upz");
+    }
+
+    #[tokio::test]
+    async fn typing_the_last_match_in_full_closes_the_popup() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        for c in "sers".chars() {
+            press(&mut app, KeyCode::Char(c)).await;
+        }
+        // Nothing left to complete: Enter and Tab must work as usual again.
+        assert!(app.completion.is_none());
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert_eq!(app.query_input.text(), "users");
     }
 
     #[tokio::test]
