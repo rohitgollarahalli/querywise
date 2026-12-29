@@ -1404,50 +1404,57 @@ fn expand_tilde(path: &str) -> std::path::PathBuf {
 
 /// Writes `body` to `path`. Without `overwrite` it fails with `AlreadyExists`
 /// if the file is there (checked atomically). With it, only a regular file (or
-/// no file) is replaced: a symlink, FIFO, device or directory is refused. The
-/// file ends up with mode 0600 on unix, new or overwritten: the result may
-/// hold sensitive data. An overwritten file is not truncated until the mode
-/// is set, so a failed chmod leaves the old content in place.
+/// no file) is replaced: a symlink, FIFO, device or directory is refused. An
+/// overwrite writes a new file next to the target and renames it over the
+/// target, so a failed write leaves the old file untouched, and a symlink
+/// swapped in after the check is replaced, not followed. The file ends up with
+/// mode 0600 on unix either way: the result may hold sensitive data.
 fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()> {
+    if !overwrite {
+        return write_new_file(path, body);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to overwrite {}: not a regular file",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    let mut suffix = [0u8; 6];
+    getrandom::fill(&mut suffix).map_err(|e| io::Error::other(e.to_string()))?;
+    let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = path.with_file_name(format!(".{}.{hex}.qw-tmp", name.to_string_lossy()));
+    let result = write_new_file(&tmp, body).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Creates `path` (failing if it exists) with mode 0600 on unix, writes
+/// `body` and syncs it to disk.
+fn write_new_file(path: &Path, body: &str) -> io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    if overwrite {
-        match std::fs::symlink_metadata(path) {
-            Ok(m) if !m.file_type().is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to overwrite {}: not a regular file",
-                        path.display()
-                    ),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        opts.create(true).truncate(false);
-    } else {
-        opts.create_new(true);
-    }
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
-    // `mode` only applies to a new file; an overwritten one keeps its old mode.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    if overwrite {
-        f.set_len(0)?;
-    }
     f.write_all(body.as_bytes())?;
-    f.flush()
+    f.sync_all()
 }
 
 fn write_csv(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<()> {
@@ -2315,6 +2322,42 @@ mod tests {
         app.submit();
         let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_bang_replaces_a_longer_file_and_leaves_no_temp_file() {
+        let dir = export_dir("ow-short");
+        let mut app = export_app().await;
+        let f = dir.join("a.csv");
+        std::fs::write(&f, "x".repeat(10_000)).unwrap();
+        app.query_input
+            .set_text(format!(":export! {}", f.display()));
+        app.submit();
+        let body = std::fs::read_to_string(&f).unwrap();
+        assert!(body.len() < 10_000 && !body.contains("xxxx"), "{body}");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("a.csv")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_bang_replaces_the_name_not_a_hard_linked_file() {
+        let dir = export_dir("ow-hardlink");
+        let mut app = export_app().await;
+        let f = dir.join("a.csv");
+        let other = dir.join("other.txt");
+        std::fs::write(&other, "keep me").unwrap();
+        std::fs::hard_link(&other, &f).unwrap();
+        app.query_input
+            .set_text(format!(":export! {}", f.display()));
+        app.submit();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
+        assert_ne!(std::fs::read_to_string(&f).unwrap(), "keep me");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
