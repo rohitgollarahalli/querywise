@@ -104,6 +104,26 @@ pub fn quote_name(name: &str, db_type: &str) -> String {
     format!("{q}{inner}{q}")
 }
 
+/// True when `frag` already spells one of `items` the way it would be
+/// inserted: exactly, or with other letter case when the name needs no
+/// quoting (the database then reads both the same). Completing would add
+/// nothing, so the list stays closed and `Enter` runs the query.
+pub fn typed_in_full(items: &[String], frag: &str, db_type: &str) -> bool {
+    items.iter().any(|i| {
+        i == frag || (quote_name(i, db_type) == *i && i.to_lowercase() == frag.to_lowercase())
+    })
+}
+
+/// True when the word before the cursor starts right after a quote mark
+/// (`"Us`, `` `us ``): the name is being typed by hand inside quotes, and
+/// completing it would quote it a second time.
+pub fn inside_open_quote(before_cursor: &str) -> bool {
+    let word = word_before_cursor(before_cursor);
+    let head = &before_cursor[..before_cursor.len() - word.len()];
+    // `"Users".no`: the quote closes a qualifier, it does not open this word.
+    !word.starts_with('.') && head.ends_with(['"', '`'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +256,26 @@ mod tests {
         assert_eq!(quote_name("café", "sqlite"), "\"café\"");
         assert_eq!(quote_name("a\"b", "postgresql"), "\"a\"\"b\"");
         assert_eq!(quote_name("a`b", "mysql"), "`a``b`");
+    }
+
+    #[test]
+    fn typed_in_full_ignores_case_only_for_names_needing_no_quotes() {
+        let items = vec!["user".to_string(), "users".to_string(), "Notes".to_string()];
+        assert!(typed_in_full(&items, "user", "postgresql"));
+        assert!(typed_in_full(&items, "USER", "postgresql"));
+        assert!(!typed_in_full(&items, "use", "postgresql"));
+        // Bare `notes` is not `"Notes"` on Postgres.
+        assert!(!typed_in_full(&items, "notes", "postgresql"));
+        assert!(typed_in_full(&items, "notes", "sqlite"));
+    }
+
+    #[test]
+    fn inside_open_quote_spots_a_quote_before_the_word() {
+        assert!(inside_open_quote("select * from \"Us"));
+        assert!(inside_open_quote("select * from `us"));
+        assert!(inside_open_quote("select * from public.\"Us"));
+        assert!(!inside_open_quote("select * from us"));
+        assert!(!inside_open_quote("select * from \"Users\".no"));
+        assert!(!inside_open_quote(""));
     }
 }

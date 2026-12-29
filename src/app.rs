@@ -698,21 +698,27 @@ impl App {
                 .chars()
                 .nth(self.query_input.cursor())
                 .is_some_and(|c| c.is_alphanumeric() || c == '_');
-            let items = if mid_word {
+            let quoted =
+                ui::components::autocomplete::inside_open_quote(self.query_input.before_cursor());
+            let items = if mid_word || quoted {
                 Vec::new()
             } else {
                 ui::components::autocomplete::completions(&word, &self.schema)
             };
             let frag = ui::components::autocomplete::fragment(&word);
+            let full =
+                ui::components::autocomplete::typed_in_full(&items, frag, &self.schema.db_type);
             match items.len() {
                 0 => {}
                 // Already typed in full: nothing to add, so Tab cycles panels.
                 1 if items[0] == frag => {}
-                // One match: complete without a popup.
+                // One match: complete without a popup (this also fixes its case).
                 1 => {
                     self.accept_completion(&items[0]);
                     return true;
                 }
+                // Several, but one is already typed in full: no list either.
+                _ if full => {}
                 _ => {
                     self.completion = Some(Completion { items, selected: 0 });
                     return true;
@@ -745,7 +751,12 @@ impl App {
         let frag = ui::components::autocomplete::fragment(&word);
         // Typed in full (even when a longer name shares the prefix): close, so
         // Enter runs the query instead of inserting a name.
-        self.completion = if items.is_empty() || items.iter().any(|i| i == frag) {
+        let quoted =
+            ui::components::autocomplete::inside_open_quote(self.query_input.before_cursor());
+        self.completion = if items.is_empty()
+            || quoted
+            || ui::components::autocomplete::typed_in_full(&items, frag, &self.schema.db_type)
+        {
             None
         } else {
             let old = self.completion.take();
@@ -2634,6 +2645,73 @@ mod tests {
         }
         assert!(app.completion.is_none());
         assert_eq!(app.query_input.text(), "user");
+    }
+
+    async fn type_keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn user_and_users_app() -> App {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        let mut t = schema.tables[0].clone();
+        t.name = "user".to_string();
+        schema.tables.push(t);
+        app.schema = Arc::new(schema);
+        app
+    }
+
+    #[tokio::test]
+    async fn list_closes_on_a_full_name_typed_in_other_case() {
+        let mut app = user_and_users_app().await;
+        type_keys(&mut app, "US").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_some());
+        type_keys(&mut app, "ER").await;
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "USER");
+    }
+
+    #[tokio::test]
+    async fn first_tab_on_a_full_name_does_not_open_the_list() {
+        let mut app = user_and_users_app().await;
+        type_keys(&mut app, "user").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "user");
+    }
+
+    #[tokio::test]
+    async fn tab_inside_an_open_quote_does_not_complete() {
+        let mut app = completion_app().await;
+        type_keys(&mut app, "select * from \"us").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "select * from \"us");
+    }
+
+    #[tokio::test]
+    async fn mixed_case_postgres_name_typed_lower_still_gets_quoted() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.db_type = "postgresql".to_string();
+        schema.tables[0].columns[1].name = "Notes".to_string();
+        app.schema = Arc::new(schema);
+        type_keys(&mut app, "users.notes").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "users.\"Notes\"");
     }
 
     #[tokio::test]
