@@ -39,7 +39,7 @@ impl QueryInput {
 
     /// Replaces the text and puts the cursor at the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
+        self.text = text.into().replace("\r\n", "\n").replace('\r', "\n");
         self.end();
     }
 
@@ -49,6 +49,7 @@ impl QueryInput {
     }
 
     pub fn insert_char(&mut self, c: char) {
+        let c = if c == '\r' { '\n' } else { c };
         let i = self.byte_index(self.cursor);
         self.text.insert(i, c);
         self.cursor += 1;
@@ -102,22 +103,22 @@ impl QueryInput {
     /// Moves to the same column on the line above (or its end, if shorter).
     /// Returns false, and does nothing, on the first line.
     pub fn up(&mut self) -> bool {
-        let (row, col) = self.row_col();
+        let (row, _) = self.row_col();
         if row == 0 {
             return false;
         }
-        self.cursor = self.line_start(row - 1) + col.min(self.line_len(row - 1));
+        self.cursor = self.line_start(row - 1) + self.col_for_width(row - 1);
         true
     }
 
     /// Moves to the same column on the line below (or its end, if shorter).
     /// Returns false, and does nothing, on the last line.
     pub fn down(&mut self) -> bool {
-        let (row, col) = self.row_col();
+        let (row, _) = self.row_col();
         if row + 1 >= self.line_count() {
             return false;
         }
-        self.cursor = self.line_start(row + 1) + col.min(self.line_len(row + 1));
+        self.cursor = self.line_start(row + 1) + self.col_for_width(row + 1);
         true
     }
 
@@ -156,6 +157,30 @@ impl QueryInput {
             cursor_row: row - first,
             cursor_col: line.width(),
         }
+    }
+
+    /// Column on line `row` that is as far right, in terminal cells, as the
+    /// cursor is now, without going past the end of the line or into the
+    /// middle of a wide character.
+    fn col_for_width(&self, row: usize) -> usize {
+        use unicode_width::UnicodeWidthChar;
+        let target = self
+            .before_cursor()
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .width();
+        let mut width = 0;
+        let mut col = 0;
+        for c in self.text.split('\n').nth(row).unwrap_or_default().chars() {
+            let w = c.width().unwrap_or(0);
+            if width + w > target {
+                break;
+            }
+            width += w;
+            col += 1;
+        }
+        col
     }
 
     fn line_start(&self, row: usize) -> usize {
@@ -301,8 +326,9 @@ mod tests {
         assert_eq!(q.row_col(), (0, 2));
         assert!(q.down());
         assert!(q.down());
-        assert_eq!(q.row_col(), (2, 2));
-        assert_eq!(q.before_cursor(), "abcdef\nxy\n日本");
+        // Two cells wide on the line above: one wide character, not two.
+        assert_eq!(q.row_col(), (2, 1));
+        assert_eq!(q.before_cursor(), "abcdef\nxy\n日");
         assert!(!q.down(), "last line: nothing to move to");
     }
 
@@ -354,5 +380,44 @@ mod tests {
         let q = input("x\n日本é");
         let v = q.view(6);
         assert_eq!((v.cursor_row, v.cursor_col), (1, 5));
+    }
+
+    #[test]
+    fn up_and_down_keep_the_display_column() {
+        let mut q = input("日本語\nabcdef");
+        // Column 3 on the ASCII line is 3 cells; the wide line has cells
+        // 0-1, 2-3, 4-5, so the cursor stays before the second character.
+        for _ in 0..3 {
+            q.left();
+        }
+        assert_eq!(q.row_col(), (1, 3));
+        assert!(q.up());
+        assert_eq!(q.row_col(), (0, 1));
+        q.right();
+        assert_eq!(q.row_col(), (0, 2));
+        assert!(q.down());
+        assert_eq!(q.row_col(), (1, 4));
+    }
+
+    #[test]
+    fn line_breaks_from_windows_and_old_mac_text_become_newlines() {
+        let mut q = QueryInput::default();
+        q.set_text("a\r\nb\rc");
+        assert_eq!(q.text(), "a\nb\nc");
+        assert_eq!(q.line_count(), 3);
+        q.insert_char('\r');
+        assert_eq!(q.text(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn view_with_more_rows_than_lines_shows_everything() {
+        let mut q = input("1\n2\n3");
+        q.up();
+        let v = q.view(6);
+        assert_eq!((v.first, v.cursor_row), (0, 1));
+        assert_eq!(v.lines, ["1", "2", "3"]);
+        let v = q.view(2);
+        assert_eq!((v.first, v.cursor_row), (0, 1));
+        assert_eq!(v.lines, ["1", "2"]);
     }
 }

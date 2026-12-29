@@ -534,8 +534,7 @@ impl App {
         }
     }
 
-    /// Says that `key` has to wait for the running job. True if one is
-    /// running.
+    /// Leaves history browsing, keeping what is in the box.
     fn stop_navigating(&mut self) {
         if self.query_history.is_navigating() {
             self.query_history.reset_navigation();
@@ -543,6 +542,8 @@ impl App {
         }
     }
 
+    /// Says that `key` has to wait for the running job. True if one is
+    /// running.
     fn refuse_while_running(&mut self) -> bool {
         if self.is_running() {
             self.busy_notice = Some(BUSY.to_string());
@@ -711,6 +712,9 @@ impl App {
                         self.submit();
                     }
                 }
+                // Moving inside a multi-line box is always fine.
+                (KeyCode::Up, _) if self.query_input.up() => {}
+                (KeyCode::Down, _) if self.query_input.down() => {}
                 // History would replace what is being typed for the next
                 // query, which cannot be run yet anyway.
                 (KeyCode::Up | KeyCode::Down, _) if self.refuse_while_running() => {}
@@ -732,8 +736,6 @@ impl App {
                         self.show_search_match();
                     }
                 }
-                (KeyCode::Up, _) if self.query_input.up() => {}
-                (KeyCode::Down, _) if self.query_input.down() => {}
                 (KeyCode::Up, _) => {
                     if !self.query_history.is_navigating() {
                         self.saved_input = self.query_input.text().to_string();
@@ -742,6 +744,9 @@ impl App {
                         self.query_input.set_text(h);
                     }
                 }
+                // Past the newest entry the typed text comes back; with no
+                // history walk going on there is nothing to do.
+                (KeyCode::Down, _) if !self.query_history.is_navigating() => {}
                 (KeyCode::Down, _) => match self.query_history.navigate_forward() {
                     Some(h) => self.query_input.set_text(h),
                     None => self.query_input.set_text(self.saved_input.clone()),
@@ -2021,6 +2026,81 @@ mod tests {
         .unwrap();
         let mut again = QueryHistory::load_from(path.clone());
         assert_eq!(again.navigate_back("").unwrap(), "SELECT 1\n+ 1\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn history_entry(input: &str) -> HistoryEntry {
+        HistoryEntry {
+            input: input.to_string(),
+            sql: input.to_string(),
+            success: true,
+            row_count: 1,
+            execution_time_ms: 0,
+            timestamp: jiff::Timestamp::now(),
+            db_type: "sqlite".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn down_on_the_last_line_keeps_the_draft_when_not_browsing_history() {
+        let mut app = test_app().await;
+        app.query_input.set_text("SELECT 1\nFROM t");
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.text(), "SELECT 1\nFROM t");
+        app.query_input.set_text("SELECT 2");
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.text(), "SELECT 2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_inside_the_box_works_while_a_job_runs() {
+        let mut app = test_app().await;
+        enter(&mut app, RUNAWAY).await;
+        assert!(app.is_running());
+        app.query_input.set_text("ab\ncd");
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.row_col(), (0, 2));
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.row_col(), (1, 2));
+        assert!(!app.status_line().contains(BUSY), "{}", app.status_line());
+        // On the first line the history walk is still refused.
+        press(&mut app, KeyCode::Up).await;
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.text(), "ab\ncd");
+        assert!(app.status_line().contains(BUSY), "{}", app.status_line());
+        press(&mut app, KeyCode::Esc).await;
+    }
+
+    #[tokio::test]
+    async fn home_and_end_move_within_the_line() {
+        let mut app = test_app().await;
+        app.query_input.set_text("abc\ndef");
+        press(&mut app, KeyCode::Home).await;
+        assert_eq!(app.query_input.row_col(), (1, 0));
+        press(&mut app, KeyCode::End).await;
+        assert_eq!(app.query_input.row_col(), (1, 3));
+        press(&mut app, KeyCode::Up).await;
+        press(&mut app, KeyCode::Home).await;
+        assert_eq!(app.query_input.row_col(), (0, 0));
+        press(&mut app, KeyCode::End).await;
+        assert_eq!(app.query_input.row_col(), (0, 3));
+    }
+
+    #[tokio::test]
+    async fn a_new_line_on_a_recalled_entry_ends_history_browsing() {
+        let mut app = test_app().await;
+        let path = std::env::temp_dir().join(format!("qw-3-nl-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        app.query_history = QueryHistory::load_from(path.clone());
+        app.query_history.push(history_entry("SELECT 9")).unwrap();
+        press(&mut app, KeyCode::Up).await;
+        assert!(app.query_history.is_navigating());
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+        assert!(!app.query_history.is_navigating());
+        assert_eq!(app.query_input.text(), "SELECT 9\n");
+        assert!(app.saved_input.is_empty());
         let _ = std::fs::remove_file(&path);
     }
 

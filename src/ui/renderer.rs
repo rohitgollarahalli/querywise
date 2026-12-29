@@ -166,11 +166,31 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|m| {
             let line = match m.role.as_str() {
-                "user" => Line::from(Span::styled(
-                    format!("> {}", m.content),
-                    Style::default().fg(Color::White).bold(),
-                )),
-                "sql" => highlight_sql_with_prefix(" SQL: ", &m.content),
+                "user" => {
+                    // The box can hold several lines; show each on its own row.
+                    let style = Style::default().fg(Color::White).bold();
+                    let lines: Vec<Line> = m
+                        .content
+                        .split('\n')
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let prefix = if i == 0 { "> " } else { "  " };
+                            Line::from(Span::styled(format!("{prefix}{l}"), style))
+                        })
+                        .collect();
+                    return ListItem::new(Text::from(lines));
+                }
+                "sql" => {
+                    let lines: Vec<Line> = m
+                        .content
+                        .split('\n')
+                        .enumerate()
+                        .map(|(i, l)| {
+                            highlight_sql_with_prefix(if i == 0 { " SQL: " } else { "      " }, l)
+                        })
+                        .collect();
+                    return ListItem::new(Text::from(lines));
+                }
                 "result" => Line::from(Span::styled(
                     format!(" \u{2713} {}", m.content),
                     Style::default().fg(Color::Cyan),
@@ -278,12 +298,17 @@ fn render_sql_panel(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let sql_content = if app.generated_sql.is_empty() {
-        Line::from(Span::styled(
+        Text::from(Line::from(Span::styled(
             "No query generated yet",
             Style::default().fg(Color::DarkGray),
-        ))
+        )))
     } else {
-        highlight_sql(&app.generated_sql)
+        Text::from(
+            app.generated_sql
+                .split('\n')
+                .map(highlight_sql)
+                .collect::<Vec<_>>(),
+        )
     };
 
     frame.render_widget(
@@ -455,4 +480,48 @@ fn render_key_hints(frame: &mut Frame, app: &App, area: Rect) {
         ])
     };
     frame.render_widget(Paragraph::new(hints), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ChatMessage;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[tokio::test]
+    async fn multi_line_text_is_shown_on_separate_rows() {
+        let mut app = App::new("sqlite::memory:".to_string(), "none".to_string())
+            .await
+            .unwrap();
+        let sql = "SELECT 1\n+ 1 AS n";
+        for (role, content) in [("user", sql), ("sql", sql)] {
+            app.chat_messages.push(ChatMessage {
+                role: role.to_string(),
+                content: content.to_string(),
+            });
+        }
+        app.generated_sql = sql.to_string();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let count = |needle: &str| rows.iter().filter(|r| r.contains(needle)).count();
+        // Chat echo, chat SQL line and the SQL preview each show both lines
+        // on rows of their own, never joined as "SELECT 1+ 1".
+        assert_eq!(count("SELECT 1+"), 0, "{rows:#?}");
+        assert_eq!(count("> SELECT 1"), 1, "{rows:#?}");
+        assert_eq!(count("SQL: SELECT 1"), 1, "{rows:#?}");
+        assert!(count("+ 1 AS n") >= 3, "{rows:#?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("│SELECT 1") && !r.contains("+ 1")),
+            "{rows:#?}"
+        );
+    }
 }
