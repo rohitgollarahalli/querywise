@@ -19,9 +19,13 @@ pub fn render(frame: &mut Frame, app: &App) {
         .split(frame.area());
 
     render_title_bar(frame, outer[0]);
-    render_main(frame, app, outer[1]);
+    let popup_anchor = render_main(frame, app, outer[1]);
     render_status_bar(frame, app, outer[2]);
     render_key_hints(frame, app, outer[3]);
+    // Last, so no panel is drawn over it.
+    if let (Some(c), Some((x, y))) = (&app.completion, popup_anchor) {
+        render_completion_popup(frame, c, x, y);
+    }
 }
 
 fn render_title_bar(frame: &mut Frame, area: Rect) {
@@ -38,7 +42,9 @@ fn render_title_bar(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(title).bg(Color::DarkGray), area);
 }
 
-fn render_main(frame: &mut Frame, app: &App, area: Rect) {
+/// Returns where the completion popup hangs from (column, input row), if the
+/// query box has the cursor.
+fn render_main(frame: &mut Frame, app: &App, area: Rect) -> Option<(u16, u16)> {
     let main_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(30), Constraint::Min(0)])
@@ -55,9 +61,10 @@ fn render_main(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .split(main_layout[1]);
 
-    render_chat_panel(frame, app, right[0]);
+    let anchor = render_chat_panel(frame, app, right[0]);
     render_sql_panel(frame, app, right[1]);
     render_results_panel(frame, app, right[2]);
+    anchor
 }
 
 fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -142,7 +149,7 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
+fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) -> Option<(u16, u16)> {
     let active = app.active_panel == Panel::AiChat;
     let border = if active {
         Style::default().fg(Color::Cyan)
@@ -273,27 +280,82 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
         inner[1],
     );
 
-    if active {
-        if let Some(hs) = &app.history_search {
-            // The typed search text lives in the title, so the cursor goes there.
-            // Title is " (reverse-search)[ (no match)]: <query>  [hints] ".
-            let prefix = input_title
-                .find(": ")
-                .map_or(0, |i| input_title[..i + 2].width());
-            let x = cursor_x(prefix + hs.query.width(), inner[1].width);
-            frame.set_cursor_position((inner[1].x + 1 + x, inner[1].y));
-        } else {
-            let x = cursor_x(view.cursor_col, inner[1].width);
-            frame
-                .set_cursor_position((inner[1].x + x + 1, inner[1].y + view.cursor_row as u16 + 1));
-        }
+    if !active {
+        return None;
     }
+    if let Some(hs) = &app.history_search {
+        // The typed search text lives in the title, so the cursor goes there.
+        // Title is " (reverse-search)[ (no match)]: <query>  [hints] ".
+        let prefix = input_title
+            .find(": ")
+            .map_or(0, |i| input_title[..i + 2].width());
+        let x = cursor_x(prefix + hs.query.width(), inner[1].width);
+        frame.set_cursor_position((inner[1].x + 1 + x, inner[1].y));
+        return None;
+    }
+    let x = cursor_x(view.cursor_col, inner[1].width);
+    let line_y = inner[1].y + view.cursor_row as u16 + 1;
+    frame.set_cursor_position((inner[1].x + x + 1, line_y));
+    let word =
+        crate::ui::components::autocomplete::word_before_cursor(app.query_input.before_cursor());
+    let frag = crate::ui::components::autocomplete::fragment(word);
+    Some((
+        (inner[1].x + x + 1).saturating_sub(frag.width() as u16),
+        line_y,
+    ))
 }
 
 /// Cursor column inside a box `width` cells wide, kept off the border. Clamps
 /// before narrowing, so a very long line cannot wrap around u16.
 fn cursor_x(col: usize, width: u16) -> u16 {
     col.min(usize::from(width.saturating_sub(3))) as u16
+}
+
+/// The completion list for the cursor line at screen row `line_y`, starting
+/// at column `x`, kept inside the frame. It sits one row clear of the cursor
+/// line (on a one-line box, that is just outside the border).
+fn render_completion_popup(frame: &mut Frame, c: &crate::app::Completion, x: u16, line_y: u16) {
+    let area = frame.area();
+    let rows = c.items.len().min(8);
+    let height = rows as u16 + 2;
+    let widest = c.items.iter().map(|i| i.width()).max().unwrap_or(0) as u16;
+    let width = (widest + 4).min(area.width);
+    let x = x.min(area.right().saturating_sub(width)).max(area.x);
+    // Above the cursor line when it fits, else below it.
+    let y = if line_y >= area.y + 1 + height {
+        line_y - 1 - height
+    } else {
+        (line_y + 2)
+            .min(area.bottom().saturating_sub(height))
+            .max(area.y)
+    };
+    let popup = Rect::new(x, y, width, height.min(area.height));
+    // Keep the chosen row in view.
+    let first = (c.selected + 1).saturating_sub(rows);
+    let items: Vec<ListItem> = c
+        .items
+        .iter()
+        .skip(first)
+        .take(rows)
+        .enumerate()
+        .map(|(i, name)| {
+            let style = if first + i == c.selected {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            ListItem::new(format!(" {name} ")).style(style)
+        })
+        .collect();
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        popup,
+    );
 }
 
 fn render_sql_panel(frame: &mut Frame, app: &App, area: Rect) {

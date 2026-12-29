@@ -126,12 +126,12 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 
 | Key | Action |
 |---|---|
-| `Enter` | Run the question or SQL (one at a time) |
+| `Enter` | Run the question or SQL (one at a time). With the completion list open, insert the chosen name instead |
 | `Ctrl+J` / `Alt+Enter` | New line in the query box (`Shift+Enter` too, in terminals that report it). The box grows up to 6 lines, then scrolls |
 | `Esc` | Cancel the AI request or query that is running |
 | `Up` / `Down` | Chat: move between lines of a multi-line query; on the first line `Up` (on the last line `Down`) walks the query history (saved between sessions). After a multi-line entry is recalled, `Up` moves through its lines before going to older history. `Home` / `End` go to the start / end of the line. Schema: pick a table. Results: scroll |
 | `Ctrl+R` | Chat: search query history. Nothing is picked until you type; then it shows the newest match, `Ctrl+R` again the next older one, `Enter` puts it in the box without running, `Esc` restores your draft. It searches the whole history (one file for all connections). Other keys (arrows, `Tab`, `F1`–`F4`) are ignored while the search is open; `Ctrl+C` and `Ctrl+Q` still quit |
-| `Tab` | Cycle panels: Schema → Chat → SQL Preview → Results |
+| `Tab` | In the chat box, after part of a table or column name (`us`, `users.na`): complete it. One match is filled in at once; several open a list (`Up` / `Down` or `Tab` to choose, `Enter` to insert, `Esc` to close). Otherwise cycle panels: Schema → Chat → SQL Preview → Results |
 | `F1`–`F4` | Jump to a panel |
 | `Ctrl+B` | List bookmarks |
 | `Ctrl+S` | Toggle safe mode |

@@ -58,6 +58,13 @@ pub struct HistorySearch {
     pub saved: String,
 }
 
+/// The names offered by the completion popup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Completion {
+    pub items: Vec<String>,
+    pub selected: usize,
+}
+
 pub struct App {
     /// Shared with the job that is running (see `job`).
     pub db: Arc<Gate>,
@@ -65,6 +72,8 @@ pub struct App {
     pub ai_agent: Option<Arc<tokio::sync::Mutex<AiAgent>>>,
     pub active_panel: Panel,
     pub query_input: QueryInput,
+    /// The open completion popup (Tab in the query box), if any.
+    pub completion: Option<Completion>,
     pub generated_sql: String,
     pub result_columns: Vec<String>,
     pub result_rows: Vec<Vec<String>>,
@@ -213,6 +222,7 @@ impl App {
             ai_agent,
             active_panel: Panel::AiChat,
             query_input: QueryInput::default(),
+            completion: None,
             generated_sql: String::new(),
             result_columns: Vec::new(),
             result_rows: Vec::new(),
@@ -622,6 +632,144 @@ impl App {
     }
 
     async fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
+        // The Ctrl+R prompt owns the keys while it is open.
+        if self.history_search.is_none() && self.handle_completion_key(code, modifiers) {
+            return Ok(false);
+        }
+        let done = self.handle_main_key(code, modifiers).await?;
+        // Typing or deleting keeps the popup, filtered to the new word.
+        if self.completion.is_some() {
+            self.refilter_completion();
+        }
+        Ok(done)
+    }
+
+    fn in_query_box(&self) -> bool {
+        matches!(self.active_panel, Panel::AiChat | Panel::QueryInput)
+    }
+
+    /// The word left of the cursor and its length in characters.
+    fn word_at_cursor(&self) -> (String, usize) {
+        let w = ui::components::autocomplete::word_before_cursor(self.query_input.before_cursor());
+        (w.to_string(), w.chars().count())
+    }
+
+    /// Keys while the popup is open (and Tab in the query box). Returns true
+    /// when the key is used up. Any key it does not know closes the popup and
+    /// goes on to the normal handling, except typing and Backspace, which
+    /// keep it open (it is filtered again afterwards).
+    fn handle_completion_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let plain = matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
+        // List keys take no modifier: Shift+Enter is the newline chord (#3),
+        // so like Alt+Enter and Ctrl+J it closes the list and adds a line.
+        let bare = modifiers == KeyModifiers::NONE;
+        if let Some(c) = &mut self.completion {
+            match code {
+                // Esc closes only the popup: a running job is not cancelled.
+                KeyCode::Esc => {
+                    self.completion = None;
+                    return true;
+                }
+                KeyCode::Up if bare => {
+                    c.selected = c.selected.checked_sub(1).unwrap_or(c.items.len() - 1);
+                    return true;
+                }
+                KeyCode::Down | KeyCode::Tab if bare => {
+                    c.selected = (c.selected + 1) % c.items.len();
+                    return true;
+                }
+                KeyCode::Enter if bare => {
+                    let pick = c.items[c.selected].clone();
+                    self.completion = None;
+                    self.accept_completion(&pick);
+                    return true;
+                }
+                KeyCode::Char(_) | KeyCode::Backspace if plain => return false,
+                _ => self.completion = None,
+            }
+            return false;
+        }
+        if code == KeyCode::Tab && plain && self.in_query_box() {
+            let (word, _) = self.word_at_cursor();
+            // In the middle of a word there is no clear span to replace.
+            let mid_word = self
+                .query_input
+                .text()
+                .chars()
+                .nth(self.query_input.cursor())
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let quoted =
+                ui::components::autocomplete::inside_open_quote(self.query_input.before_cursor());
+            let items = if mid_word || quoted {
+                Vec::new()
+            } else {
+                ui::components::autocomplete::completions(&word, &self.schema)
+            };
+            let frag = ui::components::autocomplete::fragment(&word);
+            let full =
+                ui::components::autocomplete::typed_in_full(&items, frag, &self.schema.db_type);
+            match items.len() {
+                0 => {}
+                // Already typed in full: nothing to add, so Tab cycles panels.
+                1 if items[0] == frag && full => {}
+                // One match: complete without a popup (this also fixes its case,
+                // and quotes a name typed bare that needs quotes).
+                1 => {
+                    self.accept_completion(&items[0]);
+                    return true;
+                }
+                // Several, but one is already typed in full: no list either.
+                _ if full => {}
+                _ => {
+                    self.completion = Some(Completion { items, selected: 0 });
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Replaces the part of the word after its last `.` with `name`.
+    fn accept_completion(&mut self, name: &str) {
+        let (word, _) = self.word_at_cursor();
+        let n = ui::components::autocomplete::fragment(&word)
+            .chars()
+            .count();
+        let text = ui::components::autocomplete::quote_name(name, &self.schema.db_type);
+        self.query_input.replace_before_cursor(n, &text);
+        if self.query_history.is_navigating() {
+            self.query_history.reset_navigation();
+            self.saved_input.clear();
+        }
+    }
+
+    /// Recomputes the open popup for the word now before the cursor; closes
+    /// it when nothing matches, the word is gone, or the only match is the
+    /// word as typed (nothing left to complete).
+    fn refilter_completion(&mut self) {
+        let (word, _) = self.word_at_cursor();
+        let items = ui::components::autocomplete::completions(&word, &self.schema);
+        let frag = ui::components::autocomplete::fragment(&word);
+        // Typed in full (even when a longer name shares the prefix): close, so
+        // Enter runs the query instead of inserting a name.
+        let quoted =
+            ui::components::autocomplete::inside_open_quote(self.query_input.before_cursor());
+        self.completion = if items.is_empty()
+            || quoted
+            || ui::components::autocomplete::typed_in_full(&items, frag, &self.schema.db_type)
+        {
+            None
+        } else {
+            let old = self.completion.take();
+            let selected = old
+                .and_then(|o| o.items.get(o.selected).cloned())
+                .and_then(|s| items.iter().position(|i| *i == s))
+                .unwrap_or(0);
+            Some(Completion { items, selected })
+        };
+    }
+
+    async fn handle_main_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
         match (code, modifiers) {
             (KeyCode::Char('q'), KeyModifiers::CONTROL) => return Ok(true),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
@@ -2442,6 +2590,432 @@ mod tests {
             .chat_messages
             .iter()
             .any(|m| m.content.contains("Nothing to explain")));
+    }
+
+    // --- tab completion (#1) ---
+
+    async fn completion_app() -> App {
+        let mut app = test_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.tables.clear();
+        for name in ["users", "uploads"] {
+            schema.tables.push(crate::db::TableInfo {
+                name: name.to_string(),
+                schema: None,
+                kind: crate::db::TableKind::Table,
+                columns: ["id", "name"]
+                    .iter()
+                    .map(|c| crate::db::ColumnInfo {
+                        name: c.to_string(),
+                        data_type: "TEXT".to_string(),
+                        is_nullable: true,
+                        is_primary_key: false,
+                        masked: false,
+                        generated: false,
+                        hidden: false,
+                    })
+                    .collect(),
+                row_count: None,
+                special: crate::db::TableSpecial::None,
+            });
+        }
+        app.schema = Arc::new(schema);
+        app.active_panel = Panel::AiChat;
+        app
+    }
+
+    #[tokio::test]
+    async fn list_closes_when_a_name_is_typed_in_full_despite_a_longer_match() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        let mut t = schema.tables[0].clone();
+        t.name = "user".to_string();
+        schema.tables.push(t);
+        app.schema = Arc::new(schema);
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_some());
+        for c in "ser".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE)
+                .await
+                .unwrap();
+        }
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "user");
+    }
+
+    async fn type_keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn user_and_users_app() -> App {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        let mut t = schema.tables[0].clone();
+        t.name = "user".to_string();
+        schema.tables.push(t);
+        app.schema = Arc::new(schema);
+        app
+    }
+
+    #[tokio::test]
+    async fn list_closes_on_a_full_name_typed_in_other_case() {
+        let mut app = user_and_users_app().await;
+        type_keys(&mut app, "US").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_some());
+        type_keys(&mut app, "ER").await;
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "USER");
+    }
+
+    #[tokio::test]
+    async fn first_tab_on_a_full_name_does_not_open_the_list() {
+        let mut app = user_and_users_app().await;
+        type_keys(&mut app, "user").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "user");
+    }
+
+    #[tokio::test]
+    async fn tab_inside_an_open_quote_does_not_complete() {
+        let mut app = completion_app().await;
+        type_keys(&mut app, "select * from \"us").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "select * from \"us");
+    }
+
+    #[tokio::test]
+    async fn tab_inside_a_spaced_quote_or_string_does_not_complete() {
+        for text in ["select * from \"my us", "select 1 where name = 'us"] {
+            let mut app = completion_app().await;
+            type_keys(&mut app, text).await;
+            app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+                .await
+                .unwrap();
+            assert!(app.completion.is_none(), "{text}");
+            assert_eq!(app.query_input.text(), text);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_bare_postgres_mixed_case_name_gets_quoted() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.db_type = "postgresql".to_string();
+        schema.tables[0].columns[1].name = "Notes".to_string();
+        app.schema = Arc::new(schema);
+        type_keys(&mut app, "users.Notes").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "users.\"Notes\"");
+    }
+
+    #[tokio::test]
+    async fn mixed_case_postgres_name_typed_lower_still_gets_quoted() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.db_type = "postgresql".to_string();
+        schema.tables[0].columns[1].name = "Notes".to_string();
+        app.schema = Arc::new(schema);
+        type_keys(&mut app, "users.notes").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "users.\"Notes\"");
+    }
+
+    #[tokio::test]
+    async fn accepted_name_is_quoted_for_postgres() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.db_type = "postgresql".to_string();
+        schema.tables[0].columns[1].name = "Notes".to_string();
+        app.schema = Arc::new(schema);
+        for c in "users.no".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE)
+                .await
+                .unwrap();
+        }
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "users.\"Notes\"");
+    }
+
+    #[tokio::test]
+    async fn shift_enter_with_the_list_open_inserts_a_newline() {
+        let mut app = completion_app().await;
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_some());
+        app.handle_key(KeyCode::Enter, KeyModifiers::SHIFT)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "u\n");
+    }
+
+    #[tokio::test]
+    async fn tab_during_history_search_does_not_complete() {
+        let (mut app, path) = app_with_history("tab", &["select * from us"]).await;
+        let mut schema = (*completion_app().await.schema).clone();
+        std::mem::swap(Arc::make_mut(&mut app.schema), &mut schema);
+        app.active_panel = Panel::AiChat;
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "us").await;
+        assert_eq!(app.query_input.text(), "select * from us");
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert!(app.history_search.is_some());
+        assert_eq!(app.query_input.text(), "select * from us");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tab_on_a_partial_word_opens_the_popup() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM u");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::AiChat);
+        let c = app.completion.clone().unwrap();
+        assert_eq!(c.items, ["uploads", "users"]);
+        assert_eq!(c.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn down_then_enter_inserts_without_submitting() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM u");
+        let messages = app.chat_messages.len();
+        press(&mut app, KeyCode::Tab).await;
+        press(&mut app, KeyCode::Down).await;
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.query_input.text(), "SELECT * FROM users");
+        assert!(app.completion.is_none());
+        assert!(!app.is_running());
+        assert_eq!(app.chat_messages.len(), messages);
+    }
+
+    #[tokio::test]
+    async fn one_match_completes_at_once() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM us");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT * FROM users");
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn columns_after_a_dot_replace_only_the_fragment() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT users.na");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT users.name");
+    }
+
+    #[tokio::test]
+    async fn text_after_the_cursor_is_kept() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT us FROM t");
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Left).await;
+        }
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT users FROM t");
+    }
+
+    #[tokio::test]
+    async fn esc_closes_the_popup_and_keeps_the_text() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        assert!(app.completion.is_some());
+        press(&mut app, KeyCode::Esc).await;
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "u");
+    }
+
+    #[tokio::test]
+    async fn typing_refilters_and_closes_when_nothing_matches() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        press(&mut app, KeyCode::Char('p')).await;
+        assert_eq!(app.completion.clone().unwrap().items, ["uploads"]);
+        press(&mut app, KeyCode::Char('z')).await;
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "upz");
+    }
+
+    #[tokio::test]
+    async fn typing_the_last_match_in_full_closes_the_popup() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        for c in "sers".chars() {
+            press(&mut app, KeyCode::Char(c)).await;
+        }
+        // Nothing left to complete: Enter and Tab must work as usual again.
+        assert!(app.completion.is_none());
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert_eq!(app.query_input.text(), "users");
+    }
+
+    #[tokio::test]
+    async fn space_closes_the_popup() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        press(&mut app, KeyCode::Char(' ')).await;
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn tab_cycles_panels_on_empty_box_after_space_and_elsewhere() {
+        let mut app = completion_app().await;
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        app.active_panel = Panel::AiChat;
+        app.query_input.set_text("SELECT ");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert!(app.completion.is_none());
+        app.active_panel = Panel::Schema;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::AiChat);
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_popup_is_drawn_and_never_panics_on_small_screens() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM u");
+        press(&mut app, KeyCode::Tab).await;
+        assert!(app.completion.is_some());
+        for (w, h) in [(100, 30), (30, 8), (12, 4), (1, 1)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| ui::render(f, &app)).unwrap();
+            if w == 100 {
+                let text: String = term
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(text.contains("uploads") && text.contains("users"));
+            }
+        }
+    }
+
+    fn right_side_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 30..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_popup_below_the_input_is_not_overdrawn_by_other_panels() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        let proto = schema.tables[0].clone();
+        schema.tables.clear();
+        for i in 0..12 {
+            let mut t = proto.clone();
+            t.name = format!("zq_t{i:02}");
+            schema.tables.push(t);
+        }
+        app.schema = Arc::new(schema);
+        app.query_input.set_text("zq_");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.completion.as_ref().unwrap().items.len(), 12);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| ui::render(f, &app)).unwrap();
+        let text = right_side_text(&term);
+        for i in 0..8 {
+            assert!(text.contains(&format!("zq_t{i:02}")), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_word_that_is_already_complete_lets_tab_cycle_panels() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM users");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert_eq!(app.query_input.text(), "SELECT * FROM users");
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_different_case_single_match_is_completed() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("USERS");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::AiChat);
+        assert_eq!(app.query_input.text(), "users");
+    }
+
+    #[tokio::test]
+    async fn tab_in_the_middle_of_a_word_does_not_complete() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT users");
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Left).await;
+        }
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT users");
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn esc_with_the_popup_open_does_not_cancel_a_running_job() {
+        let mut app = completion_app().await;
+        enter(&mut app, RUNAWAY).await;
+        assert!(app.is_running());
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        assert!(app.completion.is_some());
+        press(&mut app, KeyCode::Esc).await;
+        assert!(app.completion.is_none());
+        assert!(app.is_running());
+        press(&mut app, KeyCode::Esc).await;
+        assert!(!app.is_running());
     }
 }
 
