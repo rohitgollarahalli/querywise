@@ -118,15 +118,36 @@ pub fn typed_in_full(items: &[String], frag: &str, db_type: &str) -> bool {
 /// True when the cursor is inside an unclosed quote: a quoted identifier
 /// (`"my us`, `` `us ``) or a string literal (`'us`). Quotes are tracked from
 /// the start of the text; a doubled quote inside a quoted run is an escaped
-/// quote and keeps it open. Completing there would add a second quote pair
-/// or put a table name inside a string.
+/// quote and keeps it open. `--` and `/* */` comments are skipped. Not
+/// understood: `$$` strings and backslash escapes (`'it\\'s'`), which leave
+/// the state open, so Tab just cycles panels there. Completing inside quotes
+/// would add a second quote pair or put a table name inside a string.
 pub fn inside_open_quote(before_cursor: &str) -> bool {
     let mut open: Option<char> = None;
-    for c in before_cursor.chars() {
+    let mut chars = before_cursor.chars().peekable();
+    while let Some(c) = chars.next() {
         match open {
             Some(q) if c == q => open = None,
             Some(_) => {}
             None if matches!(c, '"' | '`' | '\'') => open = Some(c),
+            // Comments: an apostrophe in `-- don't` opens nothing.
+            None if c == '-' && chars.peek() == Some(&'-') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            None if c == '/' && chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
             None => {}
         }
     }
@@ -288,6 +309,11 @@ mod tests {
         assert!(inside_open_quote("select \"a\"\"b"));
         assert!(!inside_open_quote("select * from \"Users\" u"));
         assert!(!inside_open_quote("where name = 'x' and us"));
+        assert!(!inside_open_quote("-- don't\nselect * from us"));
+        assert!(!inside_open_quote("select 1 /* don't */ from us"));
+        assert!(!inside_open_quote("select 1 /* still a comment 'x"));
+        assert!(inside_open_quote("-- note\nwhere a = 'us"));
+        assert!(!inside_open_quote("select 'a--b' from us"));
         assert!(!inside_open_quote("select * from us"));
         assert!(!inside_open_quote("select * from \"Users\".no"));
         assert!(!inside_open_quote(""));
