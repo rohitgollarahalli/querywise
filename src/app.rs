@@ -978,8 +978,6 @@ impl App {
             return self.handle_explain(target);
         }
 
-        // :export! must be tried first only for clarity; `command_arg` already
-        // keeps `:export!` apart from `:export`.
         if let Some(rest) = command_arg(&input, ":export!") {
             return self.handle_export(rest, true);
         }
@@ -1236,6 +1234,12 @@ impl App {
             role: "info".to_string(),
             content: format!("Exported to {}", path.display()),
         });
+        // Cut-data warnings go to the chat as well, so they are not lost when
+        // the status line changes.
+        if self.result_truncated_cells > 0 || self.result_bytes_truncated || self.result_truncated {
+            let status = self.status.clone();
+            self.info(status);
+        }
     }
 
     /// `:export <path>` / `:export! <path>`: writes the result on screen to a
@@ -1399,14 +1403,31 @@ fn expand_tilde(path: &str) -> std::path::PathBuf {
 }
 
 /// Writes `body` to `path`. Without `overwrite` it fails with `AlreadyExists`
-/// if the file is there (checked atomically). The file ends up with mode 0600
-/// on unix, new or overwritten: the result may hold sensitive data.
+/// if the file is there (checked atomically). With it, only a regular file (or
+/// no file) is replaced: a symlink, FIFO, device or directory is refused. The
+/// file ends up with mode 0600 on unix, new or overwritten: the result may
+/// hold sensitive data. An overwritten file is not truncated until the mode
+/// is set, so a failed chmod leaves the old content in place.
 fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     if overwrite {
-        opts.create(true).truncate(true);
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if !m.file_type().is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite {}: not a regular file",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        opts.create(true).truncate(false);
     } else {
         opts.create_new(true);
     }
@@ -1421,6 +1442,9 @@ fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()>
     {
         use std::os::unix::fs::PermissionsExt;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    if overwrite {
+        f.set_len(0)?;
     }
     f.write_all(body.as_bytes())?;
     f.flush()
@@ -1508,7 +1532,8 @@ fn export_status(
     bytes_cut: bool,
     rows_cut: bool,
 ) -> String {
-    let mut s = format!("Exported {rows} rows to {location}");
+    let noun = if rows == 1 { "row" } else { "rows" };
+    let mut s = format!("Exported {rows} {noun} to {location}");
     if cut_cells > 0 {
         s.push_str(&format!(
             " ({cut_cells} {} shortened by max_cell_bytes; raise it to export full values)",
@@ -1521,7 +1546,7 @@ fn export_status(
     }
     if rows_cut {
         s.push_str(&format!(
-            " (only the first {rows} rows: max_rows stopped the query; raise it to export more)"
+            " (only the first {rows} {noun}: max_rows stopped the query; raise it to export more)"
         ));
     }
     if bytes_cut {
@@ -2186,6 +2211,93 @@ mod tests {
         app.submit();
         assert!(app.status.contains("max_rows"), "{}", app.status);
         assert!(app.status.contains("first 2 rows"), "{}", app.status);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_status_says_1_row_in_the_singular() {
+        let s = export_status(1, "~/a.csv", 0, false, true);
+        assert!(s.starts_with("Exported 1 row to "), "{s}");
+        assert!(s.contains("only the first 1 row:"), "{s}");
+        assert!(export_status(2, "~/a.csv", 0, false, true).contains("first 2 rows"));
+    }
+
+    #[tokio::test]
+    async fn ctrl_e_puts_the_cut_warning_in_the_chat_too() {
+        let dir = export_dir("ctrl-e-cut");
+        let mut app = export_app().await;
+        app.result_truncated = true;
+        app.export_csv(&dir);
+        assert!(app.status.contains("max_rows"), "{}", app.status);
+        assert!(
+            app.chat_messages
+                .iter()
+                .any(|m| m.role == "info" && m.content.contains("max_rows")),
+            "{:?}",
+            app.chat_messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_bang_refuses_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = export_dir("symlink");
+        let mut app = export_app().await;
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("link.csv");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        app.query_input
+            .set_text(format!(":export! {}", link.display()));
+        app.submit();
+        assert!(app.status.contains("not a regular file"), "{}", app.status);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        // A dangling link must not create the victim file.
+        let ghost = dir.join("ghost.csv");
+        let dangling = dir.join("dangling.csv");
+        std::os::unix::fs::symlink(&ghost, &dangling).unwrap();
+        app.query_input
+            .set_text(format!(":export! {}", dangling.display()));
+        app.submit();
+        assert!(app.status.contains("not a regular file"), "{}", app.status);
+        assert!(!ghost.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_bang_refuses_a_fifo_without_blocking() {
+        let dir = export_dir("fifo");
+        let mut app = export_app().await;
+        let fifo = dir.join("pipe.csv");
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("mkfifo not available; skipping");
+            return;
+        }
+        app.query_input
+            .set_text(format!(":export! {}", fifo.display()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            app.submit();
+            let _ = tx.send(app.status.clone());
+        });
+        let status = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("export blocked on a FIFO");
+        assert!(status.contains("not a regular file"), "{status}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
