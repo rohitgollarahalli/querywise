@@ -1405,7 +1405,9 @@ fn expand_tilde(path: &str) -> std::path::PathBuf {
 /// Writes `body` to `path`. Without `overwrite` it fails with `AlreadyExists`
 /// if the file is there (checked atomically). With it, only a regular,
 /// writable file (or no file) is replaced: a symlink, FIFO, device, directory
-/// or read-only file is refused. An overwrite writes a new file next to the
+/// or a file with no write bit set (as after `chmod a-w`) is refused. This is a
+/// guard against mistakes, not access control: the rename needs only write
+/// access to the folder, like `mv`. An overwrite writes a new file next to the
 /// target and renames it over the target, so a failed write leaves the old
 /// file untouched, and a symlink swapped in after the check is replaced, not
 /// followed. The file ends up with mode 0600 on unix either way: the result
@@ -1428,7 +1430,10 @@ fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()>
         Ok(m) if m.permissions().readonly() => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("refusing to overwrite {}: it is read-only", path.display()),
+                format!(
+                    "refusing to overwrite {}: it has no write permission",
+                    path.display()
+                ),
             ));
         }
         Ok(_) => {}
@@ -1445,7 +1450,15 @@ fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()>
         match create_private_file(&tmp) {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 3 => tries += 1,
-            Err(e) => return Err(io::Error::new(e.kind(), format!("temp file: {e}"))),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot create a temp file in the folder of {}: {e}",
+                        path.display()
+                    ),
+                ))
+            }
         }
     };
     // Only a file this call created is ever removed.
@@ -1470,7 +1483,12 @@ fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            // This call created the file, so it is ours to remove.
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
     }
     Ok(f)
 }
