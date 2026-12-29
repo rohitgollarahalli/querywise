@@ -632,7 +632,8 @@ impl App {
     }
 
     async fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
-        if self.handle_completion_key(code, modifiers) {
+        // The Ctrl+R prompt owns the keys while it is open.
+        if self.history_search.is_none() && self.handle_completion_key(code, modifiers) {
             return Ok(false);
         }
         let done = self.handle_main_key(code, modifiers).await?;
@@ -2603,6 +2604,24 @@ mod tests {
         app.schema = Arc::new(schema);
         app.active_panel = Panel::AiChat;
         app
+    }
+
+    #[tokio::test]
+    async fn tab_during_history_search_does_not_complete() {
+        let (mut app, path) = app_with_history("tab", &["select * from us"]).await;
+        let mut schema = (*completion_app().await.schema).clone();
+        std::mem::swap(Arc::make_mut(&mut app.schema), &mut schema);
+        app.active_panel = Panel::AiChat;
+        ctrl_r(&mut app).await;
+        type_str(&mut app, "us").await;
+        assert_eq!(app.query_input.text(), "select * from us");
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert!(app.completion.is_none());
+        assert!(app.history_search.is_some());
+        assert_eq!(app.query_input.text(), "select * from us");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
