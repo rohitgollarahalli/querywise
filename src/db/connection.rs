@@ -2566,6 +2566,7 @@ pub(crate) mod tests {
             rows_cut: false,
             bytes_cut: false,
             truncated_cells: 0,
+            nulls: vec![vec![false]],
         };
         let before = sqlite_schema_version::<sqlx::Sqlite>(&mut conn)
             .await
@@ -2587,6 +2588,7 @@ pub(crate) mod tests {
         // An empty result passes whatever happened.
         let empty = Collected {
             rows: vec![],
+            nulls: vec![],
             ..rows()
         };
         assert!(
