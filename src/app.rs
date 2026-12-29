@@ -82,6 +82,8 @@ pub struct App {
     pub result_truncated_cells: usize,
     /// The last result was cut by `max_result_bytes`.
     pub result_bytes_truncated: bool,
+    /// The last result was cut by `max_rows`.
+    pub result_truncated: bool,
     /// Which result cells are SQL NULL (see `QueryResult::null_cells`); kept for `:export`.
     pub result_null_cells: Vec<Vec<bool>>,
     pub chat_messages: Vec<ChatMessage>,
@@ -231,6 +233,7 @@ impl App {
             result_info: String::new(),
             result_truncated_cells: 0,
             result_bytes_truncated: false,
+            result_truncated: false,
             result_null_cells: Vec::new(),
             chat_messages,
             selected_table: 0,
@@ -453,6 +456,7 @@ impl App {
             Update::Rows { result, info } => {
                 self.result_truncated_cells = result.truncated_cells;
                 self.result_bytes_truncated = result.bytes_truncated;
+                self.result_truncated = result.truncated;
                 self.result_columns = result.columns;
                 self.result_rows = result.rows;
                 self.result_null_cells = result.null_cells;
@@ -1171,6 +1175,7 @@ impl App {
                 self.result_scroll = 0;
                 self.result_truncated_cells = 0;
                 self.result_bytes_truncated = false;
+                self.result_truncated = false;
                 self.result_null_cells.clear();
                 self.status = format!("Masks {}", if off { "OFF" } else { "ON" });
                 let note = if off {
@@ -1225,6 +1230,7 @@ impl App {
             &format!("~/{filename}"),
             self.result_truncated_cells,
             self.result_bytes_truncated,
+            self.result_truncated,
         );
         self.chat_messages.push(ChatMessage {
             role: "info".to_string(),
@@ -1269,7 +1275,7 @@ impl App {
             rows: self.result_rows.clone(),
             row_count: self.result_rows.len(),
             execution_time_ms: 0,
-            truncated: false,
+            truncated: self.result_truncated,
             bytes_truncated: self.result_bytes_truncated,
             truncated_cells: self.result_truncated_cells,
             masked_columns: Vec::new(),
@@ -1294,6 +1300,7 @@ impl App {
             &path.display().to_string(),
             self.result_truncated_cells,
             self.result_bytes_truncated,
+            self.result_truncated,
         );
         Ok(())
     }
@@ -1392,8 +1399,8 @@ fn expand_tilde(path: &str) -> std::path::PathBuf {
 }
 
 /// Writes `body` to `path`. Without `overwrite` it fails with `AlreadyExists`
-/// if the file is there (checked atomically). A new file gets mode 0600 on
-/// unix: the result may hold sensitive data.
+/// if the file is there (checked atomically). The file ends up with mode 0600
+/// on unix, new or overwritten: the result may hold sensitive data.
 fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -1409,6 +1416,12 @@ fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()>
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
+    // `mode` only applies to a new file; an overwritten one keeps its old mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     f.write_all(body.as_bytes())?;
     f.flush()
 }
@@ -1488,7 +1501,13 @@ fn redact_url(url: &str) -> String {
 /// The status line after a CSV export. It says so when the export holds
 /// shortened cells or a result cut at the size cap, so nobody takes it for
 /// the full data.
-fn export_status(rows: usize, location: &str, cut_cells: usize, bytes_cut: bool) -> String {
+fn export_status(
+    rows: usize,
+    location: &str,
+    cut_cells: usize,
+    bytes_cut: bool,
+    rows_cut: bool,
+) -> String {
     let mut s = format!("Exported {rows} rows to {location}");
     if cut_cells > 0 {
         s.push_str(&format!(
@@ -1498,6 +1517,11 @@ fn export_status(rows: usize, location: &str, cut_cells: usize, bytes_cut: bool)
             } else {
                 "cells were"
             }
+        ));
+    }
+    if rows_cut {
+        s.push_str(&format!(
+            " (only the first {rows} rows: max_rows stopped the query; raise it to export more)"
         ));
     }
     if bytes_cut {
@@ -1576,16 +1600,16 @@ mod tests {
     #[test]
     fn export_status_warns_about_cut_data() {
         assert_eq!(
-            export_status(3, "~/a.csv", 0, false),
+            export_status(3, "~/a.csv", 0, false, false),
             "Exported 3 rows to ~/a.csv"
         );
-        let s = export_status(3, "~/a.csv", 2, false);
+        let s = export_status(3, "~/a.csv", 2, false, false);
         assert!(
             s.contains("2 cells were shortened by max_cell_bytes"),
             "{s}"
         );
-        assert!(export_status(3, "~/a.csv", 1, false).contains("1 cell was shortened"));
-        assert!(export_status(3, "~/a.csv", 0, true).contains("max_result_bytes"));
+        assert!(export_status(3, "~/a.csv", 1, false, false).contains("1 cell was shortened"));
+        assert!(export_status(3, "~/a.csv", 0, true, false).contains("max_result_bytes"));
     }
 
     #[tokio::test]
@@ -2136,6 +2160,49 @@ mod tests {
         app.submit();
         assert!(app.status.starts_with("Exported 2 rows"), "{}", app.status);
         assert!(std::fs::read_to_string(&f).unwrap().starts_with("id,"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_warns_when_max_rows_cut_the_result() {
+        let dir = export_dir("cut");
+        let mut app = export_app().await;
+        app.apply(Update::Rows {
+            result: crate::db::QueryResult {
+                columns: vec!["id".to_string()],
+                rows: vec![vec!["1".to_string()], vec!["2".to_string()]],
+                row_count: 2,
+                execution_time_ms: 0,
+                truncated: true,
+                bytes_truncated: false,
+                truncated_cells: 0,
+                masked_columns: Vec::new(),
+                null_cells: vec![vec![false], vec![false]],
+            },
+            info: String::new(),
+        });
+        let f = dir.join("a.csv");
+        app.query_input.set_text(format!(":export {}", f.display()));
+        app.submit();
+        assert!(app.status.contains("max_rows"), "{}", app.status);
+        assert!(app.status.contains("first 2 rows"), "{}", app.status);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_bang_tightens_an_existing_0644_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = export_dir("ow-perm");
+        let mut app = export_app().await;
+        let f = dir.join("a.csv");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        app.query_input
+            .set_text(format!(":export! {}", f.display()));
+        app.submit();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
