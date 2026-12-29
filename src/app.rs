@@ -1241,6 +1241,9 @@ fn write_data(w: &mut impl io::Write, body: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // crossterm has no Windows (WinAPI) form of the keyboard-flag commands;
+    // the app never sends them there (support check is false on Windows).
+    #[cfg(not(windows))]
     #[test]
     fn enter_pushes_the_keyboard_flag_after_the_alternate_screen() {
         let mut out = Vec::new();
@@ -1251,6 +1254,9 @@ mod tests {
         assert!(alt < push, "push must follow the screen switch: {out:?}");
     }
 
+    // crossterm has no Windows (WinAPI) form of the keyboard-flag commands;
+    // the app never sends them there (support check is false on Windows).
+    #[cfg(not(windows))]
     #[test]
     fn leave_pops_the_keyboard_flag_before_the_alternate_screen() {
         let mut out = Vec::new();
