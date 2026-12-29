@@ -1403,15 +1403,17 @@ fn expand_tilde(path: &str) -> std::path::PathBuf {
 }
 
 /// Writes `body` to `path`. Without `overwrite` it fails with `AlreadyExists`
-/// if the file is there (checked atomically). With it, only a regular file (or
-/// no file) is replaced: a symlink, FIFO, device or directory is refused. An
-/// overwrite writes a new file next to the target and renames it over the
-/// target, so a failed write leaves the old file untouched, and a symlink
-/// swapped in after the check is replaced, not followed. The file ends up with
-/// mode 0600 on unix either way: the result may hold sensitive data.
+/// if the file is there (checked atomically). With it, only a regular,
+/// writable file (or no file) is replaced: a symlink, FIFO, device, directory
+/// or read-only file is refused. An overwrite writes a new file next to the
+/// target and renames it over the target, so a failed write leaves the old
+/// file untouched, and a symlink swapped in after the check is replaced, not
+/// followed. The file ends up with mode 0600 on unix either way: the result
+/// may hold sensitive data.
 fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()> {
     if !overwrite {
-        return write_new_file(path, body);
+        let mut f = create_private_file(path)?;
+        return write_and_sync(&mut f, body);
     }
     match std::fs::symlink_metadata(path) {
         Ok(m) if !m.file_type().is_file() => {
@@ -1423,28 +1425,40 @@ fn write_export_file(path: &Path, body: &str, overwrite: bool) -> io::Result<()>
                 ),
             ));
         }
+        Ok(m) if m.permissions().readonly() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to overwrite {}: it is read-only", path.display()),
+            ));
+        }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
-    let mut suffix = [0u8; 6];
-    getrandom::fill(&mut suffix).map_err(|e| io::Error::other(e.to_string()))?;
-    let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = path.with_file_name(format!(".{}.{hex}.qw-tmp", name.to_string_lossy()));
-    let result = write_new_file(&tmp, body).and_then(|()| std::fs::rename(&tmp, path));
+    // A short fixed-length name, so a long target name still fits.
+    let mut tries = 0;
+    let (tmp, mut f) = loop {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).map_err(|e| io::Error::other(e.to_string()))?;
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = path.with_file_name(format!(".qw-export-{hex}.tmp"));
+        match create_private_file(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 3 => tries += 1,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("temp file: {e}"))),
+        }
+    };
+    // Only a file this call created is ever removed.
+    let result = write_and_sync(&mut f, body).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
-/// Creates `path` (failing if it exists) with mode 0600 on unix, writes
-/// `body` and syncs it to disk.
-fn write_new_file(path: &Path, body: &str) -> io::Result<()> {
-    use std::io::Write;
+/// Creates `path` (failing if it exists) with mode 0600 on unix, whatever the
+/// umask.
+fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1452,7 +1466,17 @@ fn write_new_file(path: &Path, body: &str) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(path)?;
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(f)
+}
+
+fn write_and_sync(f: &mut std::fs::File, body: &str) -> io::Result<()> {
+    use std::io::Write;
     f.write_all(body.as_bytes())?;
     f.sync_all()
 }
@@ -2358,6 +2382,33 @@ mod tests {
         app.submit();
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
         assert_ne!(std::fs::read_to_string(&f).unwrap(), "keep me");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_bang_refuses_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = export_dir("ow-ro");
+        let mut app = export_app().await;
+        let f = dir.join("a.csv");
+        std::fs::write(&f, "keep").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        app.query_input
+            .set_text(format!(":export! {}", f.display()));
+        app.submit();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "keep");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_bang_works_for_a_long_file_name() {
+        let dir = export_dir("ow-long");
+        let f = dir.join(format!("{}.csv", "n".repeat(240)));
+        std::fs::write(&f, "old").unwrap();
+        write_export_file(&f, "new", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
