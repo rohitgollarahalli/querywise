@@ -687,9 +687,23 @@ impl App {
         }
         if code == KeyCode::Tab && plain && self.in_query_box() {
             let (word, _) = self.word_at_cursor();
-            let items = ui::components::autocomplete::completions(&word, &self.schema);
+            // In the middle of a word there is no clear span to replace.
+            let mid_word = self
+                .query_input
+                .text()
+                .chars()
+                .nth(self.query_input.cursor())
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let items = if mid_word {
+                Vec::new()
+            } else {
+                ui::components::autocomplete::completions(&word, &self.schema)
+            };
+            let frag = ui::components::autocomplete::fragment(&word);
             match items.len() {
                 0 => {}
+                // Already typed in full: nothing to add, so Tab cycles panels.
+                1 if items[0] == frag => {}
                 // One match: complete without a popup.
                 1 => {
                     self.accept_completion(&items[0]);
@@ -2712,6 +2726,74 @@ mod tests {
                 assert!(text.contains("uploads") && text.contains("users"));
             }
         }
+    }
+
+    fn right_side_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 30..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_popup_below_the_input_is_not_overdrawn_by_other_panels() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        let proto = schema.tables[0].clone();
+        schema.tables.clear();
+        for i in 0..12 {
+            let mut t = proto.clone();
+            t.name = format!("zq_t{i:02}");
+            schema.tables.push(t);
+        }
+        app.schema = Arc::new(schema);
+        app.query_input.set_text("zq_");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.completion.as_ref().unwrap().items.len(), 12);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| ui::render(f, &app)).unwrap();
+        let text = right_side_text(&term);
+        for i in 0..8 {
+            assert!(text.contains(&format!("zq_t{i:02}")), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_word_that_is_already_complete_lets_tab_cycle_panels() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM users");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert_eq!(app.query_input.text(), "SELECT * FROM users");
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_different_case_single_match_is_completed() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("USERS");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::AiChat);
+        assert_eq!(app.query_input.text(), "users");
+    }
+
+    #[tokio::test]
+    async fn tab_in_the_middle_of_a_word_does_not_complete() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT users");
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Left).await;
+        }
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT users");
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert!(app.completion.is_none());
     }
 
     #[tokio::test]

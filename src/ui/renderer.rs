@@ -19,9 +19,13 @@ pub fn render(frame: &mut Frame, app: &App) {
         .split(frame.area());
 
     render_title_bar(frame, outer[0]);
-    render_main(frame, app, outer[1]);
+    let popup_anchor = render_main(frame, app, outer[1]);
     render_status_bar(frame, app, outer[2]);
     render_key_hints(frame, app, outer[3]);
+    // Last, so no panel is drawn over it.
+    if let (Some(c), Some((x, y))) = (&app.completion, popup_anchor) {
+        render_completion_popup(frame, c, x, y);
+    }
 }
 
 fn render_title_bar(frame: &mut Frame, area: Rect) {
@@ -38,7 +42,9 @@ fn render_title_bar(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(title).bg(Color::DarkGray), area);
 }
 
-fn render_main(frame: &mut Frame, app: &App, area: Rect) {
+/// Returns where the completion popup hangs from (column, input row), if the
+/// query box has the cursor.
+fn render_main(frame: &mut Frame, app: &App, area: Rect) -> Option<(u16, u16)> {
     let main_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(30), Constraint::Min(0)])
@@ -55,9 +61,10 @@ fn render_main(frame: &mut Frame, app: &App, area: Rect) {
         ])
         .split(main_layout[1]);
 
-    render_chat_panel(frame, app, right[0]);
+    let anchor = render_chat_panel(frame, app, right[0]);
     render_sql_panel(frame, app, right[1]);
     render_results_panel(frame, app, right[2]);
+    anchor
 }
 
 fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -142,7 +149,7 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
+fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) -> Option<(u16, u16)> {
     let active = app.active_panel == Panel::AiChat;
     let border = if active {
         Style::default().fg(Color::Cyan)
@@ -273,33 +280,29 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
         inner[1],
     );
 
-    if active {
-        if let Some(hs) = &app.history_search {
-            // The typed search text lives in the title, so the cursor goes there.
-            // Title is " (reverse-search)[ (no match)]: <query>  [hints] ".
-            let prefix = input_title
-                .find(": ")
-                .map_or(0, |i| input_title[..i + 2].width());
-            let x = cursor_x(prefix + hs.query.width(), inner[1].width);
-            frame.set_cursor_position((inner[1].x + 1 + x, inner[1].y));
-        } else {
-            let x = cursor_x(view.cursor_col, inner[1].width);
-            frame
-                .set_cursor_position((inner[1].x + x + 1, inner[1].y + view.cursor_row as u16 + 1));
-            if let Some(c) = &app.completion {
-                let word = crate::ui::components::autocomplete::word_before_cursor(
-                    app.query_input.before_cursor(),
-                );
-                let frag = crate::ui::components::autocomplete::fragment(word);
-                render_completion_popup(
-                    frame,
-                    c,
-                    (inner[1].x + x + 1).saturating_sub(frag.width() as u16),
-                    inner[1].y + view.cursor_row as u16 + 1,
-                );
-            }
-        }
+    if !active {
+        return None;
     }
+    if let Some(hs) = &app.history_search {
+        // The typed search text lives in the title, so the cursor goes there.
+        // Title is " (reverse-search)[ (no match)]: <query>  [hints] ".
+        let prefix = input_title
+            .find(": ")
+            .map_or(0, |i| input_title[..i + 2].width());
+        let x = cursor_x(prefix + hs.query.width(), inner[1].width);
+        frame.set_cursor_position((inner[1].x + 1 + x, inner[1].y));
+        return None;
+    }
+    let x = cursor_x(view.cursor_col, inner[1].width);
+    let line_y = inner[1].y + view.cursor_row as u16 + 1;
+    frame.set_cursor_position((inner[1].x + x + 1, line_y));
+    let word =
+        crate::ui::components::autocomplete::word_before_cursor(app.query_input.before_cursor());
+    let frag = crate::ui::components::autocomplete::fragment(word);
+    Some((
+        (inner[1].x + x + 1).saturating_sub(frag.width() as u16),
+        line_y,
+    ))
 }
 
 /// Cursor column inside a box `width` cells wide, kept off the border. Clamps
