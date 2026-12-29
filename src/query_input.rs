@@ -1,11 +1,25 @@
 //! The text of the query box and its cursor.
 
-/// Single-line input. `cursor` counts characters, not bytes, so editing
-/// never splits a multi-byte character.
+use unicode_width::UnicodeWidthStr;
+
+/// Multi-line input. `cursor` counts characters, not bytes, so editing
+/// never splits a multi-byte character. Lines are separated by `\n`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryInput {
     text: String,
     cursor: usize,
+}
+
+/// The part of the text that is on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub lines: Vec<String>,
+    /// Index of the first shown line in the whole text.
+    pub first: usize,
+    /// Cursor line, counted from the first shown line.
+    pub cursor_row: usize,
+    /// Cursor column in terminal cells.
+    pub cursor_col: usize,
 }
 
 impl QueryInput {
@@ -60,6 +74,103 @@ impl QueryInput {
 
     pub fn end(&mut self) {
         self.cursor = self.text.chars().count();
+    }
+
+    /// Inserts a line break at the cursor.
+    pub fn insert_newline(&mut self) {
+        self.insert_char('\n');
+    }
+
+    /// Number of lines; a trailing `\n` starts an empty last line.
+    pub fn line_count(&self) -> usize {
+        self.text.split('\n').count()
+    }
+
+    /// Cursor line and column, both counted from 0, the column in characters.
+    pub fn row_col(&self) -> (usize, usize) {
+        let before = self.before_cursor();
+        let row = before.matches('\n').count();
+        let col = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count();
+        (row, col)
+    }
+
+    /// Moves to the same column on the line above (or its end, if shorter).
+    /// Returns false, and does nothing, on the first line.
+    pub fn up(&mut self) -> bool {
+        let (row, col) = self.row_col();
+        if row == 0 {
+            return false;
+        }
+        self.cursor = self.line_start(row - 1) + col.min(self.line_len(row - 1));
+        true
+    }
+
+    /// Moves to the same column on the line below (or its end, if shorter).
+    /// Returns false, and does nothing, on the last line.
+    pub fn down(&mut self) -> bool {
+        let (row, col) = self.row_col();
+        if row + 1 >= self.line_count() {
+            return false;
+        }
+        self.cursor = self.line_start(row + 1) + col.min(self.line_len(row + 1));
+        true
+    }
+
+    /// Start of the current line.
+    pub fn home(&mut self) {
+        let (row, _) = self.row_col();
+        self.cursor = self.line_start(row);
+    }
+
+    /// End of the current line.
+    pub fn line_end(&mut self) {
+        let (row, _) = self.row_col();
+        self.cursor = self.line_start(row) + self.line_len(row);
+    }
+
+    /// At most `max_rows` lines around the cursor, scrolled so the cursor
+    /// line is inside.
+    pub fn view(&self, max_rows: usize) -> View {
+        let max_rows = max_rows.max(1);
+        let (row, _) = self.row_col();
+        let total = self.line_count();
+        let first = (row + 1)
+            .saturating_sub(max_rows)
+            .min(total.saturating_sub(max_rows));
+        let lines = self
+            .text
+            .split('\n')
+            .skip(first)
+            .take(max_rows)
+            .map(str::to_string)
+            .collect();
+        let line = self.before_cursor().rsplit('\n').next().unwrap_or_default();
+        View {
+            lines,
+            first,
+            cursor_row: row - first,
+            cursor_col: line.width(),
+        }
+    }
+
+    fn line_start(&self, row: usize) -> usize {
+        self.text
+            .split('\n')
+            .take(row)
+            .map(|l| l.chars().count() + 1)
+            .sum()
+    }
+
+    fn line_len(&self, row: usize) -> usize {
+        self.text
+            .split('\n')
+            .nth(row)
+            .map_or(0, |l| l.chars().count())
     }
 
     fn byte_index(&self, chars: usize) -> usize {
@@ -145,5 +256,103 @@ mod tests {
         assert_eq!(q.cursor(), 3);
         q.insert_char('!');
         assert_eq!(q.text(), "日本é!");
+    }
+
+    #[test]
+    fn newline_splits_a_line_at_the_cursor() {
+        let mut q = input("SELECT 1 + 1");
+        for _ in 0..4 {
+            q.left();
+        }
+        q.insert_newline();
+        assert_eq!(q.text(), "SELECT 1\n + 1");
+        assert_eq!(q.row_col(), (1, 0));
+        assert_eq!(q.line_count(), 2);
+    }
+
+    #[test]
+    fn backspace_at_line_start_joins_lines() {
+        let mut q = input("ab\ncd");
+        q.left();
+        q.left();
+        assert_eq!(q.row_col(), (1, 0));
+        q.backspace();
+        assert_eq!(q.text(), "abcd");
+        assert_eq!(q.row_col(), (0, 2));
+    }
+
+    #[test]
+    fn trailing_newline_counts_as_a_line() {
+        let mut q = input("a");
+        q.insert_newline();
+        assert_eq!(q.line_count(), 2);
+        assert_eq!(q.row_col(), (1, 0));
+    }
+
+    #[test]
+    fn up_and_down_move_between_lines_and_clamp_the_column() {
+        let mut q = input("abcdef\nxy\n日本語é");
+        assert_eq!(q.row_col(), (2, 4));
+        assert!(q.up());
+        assert_eq!(q.row_col(), (1, 2));
+        assert!(q.up());
+        assert_eq!(q.row_col(), (0, 2));
+        assert!(!q.up(), "first line: nothing to move to");
+        assert_eq!(q.row_col(), (0, 2));
+        assert!(q.down());
+        assert!(q.down());
+        assert_eq!(q.row_col(), (2, 2));
+        assert_eq!(q.before_cursor(), "abcdef\nxy\n日本");
+        assert!(!q.down(), "last line: nothing to move to");
+    }
+
+    #[test]
+    fn home_and_end_work_on_the_current_line() {
+        let mut q = input("日本\nabc");
+        q.left();
+        q.home();
+        assert_eq!(q.row_col(), (1, 0));
+        q.line_end();
+        assert_eq!(q.row_col(), (1, 3));
+        q.up();
+        q.line_end();
+        assert_eq!(q.row_col(), (0, 2));
+        q.home();
+        assert_eq!(q.cursor(), 0);
+    }
+
+    #[test]
+    fn left_and_right_cross_line_breaks() {
+        let mut q = input("a\nb");
+        q.left();
+        q.left();
+        assert_eq!(q.row_col(), (0, 1));
+        q.right();
+        assert_eq!(q.row_col(), (1, 0));
+    }
+
+    #[test]
+    fn view_scrolls_to_keep_the_cursor_visible() {
+        let mut q = input("1\n2\n3\n4\n5\n6\n7\n8");
+        let v = q.view(3);
+        assert_eq!((v.first, v.cursor_row), (5, 2));
+        assert_eq!(v.lines, ["6", "7", "8"]);
+        while q.up() {}
+        let v = q.view(3);
+        assert_eq!((v.first, v.cursor_row), (0, 0));
+        assert_eq!(v.lines, ["1", "2", "3"]);
+        for _ in 0..4 {
+            q.down();
+        }
+        let v = q.view(3);
+        assert_eq!(v.lines, ["3", "4", "5"]);
+        assert_eq!(v.cursor_row, 2);
+    }
+
+    #[test]
+    fn view_reports_display_width_of_the_cursor_column() {
+        let q = input("x\n日本é");
+        let v = q.view(6);
+        assert_eq!((v.cursor_row, v.cursor_col), (1, 5));
     }
 }

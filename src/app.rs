@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{
+        self, Event, KeyCode, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -384,6 +387,17 @@ impl App {
         }));
 
         enable_raw_mode()?;
+        // Lets terminals that support it report Shift+Enter apart from Enter.
+        // Ctrl+J and Alt+Enter work without it.
+        if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
+        }
         let result = run_then(self.event_loop(), restore_terminal).await;
         // Quitting with a query in flight: stop it, and give the audit line
         // and the server-side cancel time to go out before the process ends.
@@ -522,6 +536,13 @@ impl App {
 
     /// Says that `key` has to wait for the running job. True if one is
     /// running.
+    fn stop_navigating(&mut self) {
+        if self.query_history.is_navigating() {
+            self.query_history.reset_navigation();
+            self.saved_input.clear();
+        }
+    }
+
     fn refuse_while_running(&mut self) -> bool {
         if self.is_running() {
             self.busy_notice = Some(BUSY.to_string());
@@ -675,6 +696,13 @@ impl App {
 
         match &self.active_panel {
             Panel::AiChat | Panel::QueryInput => match (code, modifiers) {
+                // Ctrl+J is what most terminals send for it; Alt+Enter works
+                // everywhere; Shift+Enter only where the terminal reports it.
+                (KeyCode::Char('j'), KeyModifiers::CONTROL)
+                | (KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT) => {
+                    self.stop_navigating();
+                    self.query_input.insert_newline();
+                }
                 (KeyCode::Enter, KeyModifiers::NONE) => {
                     // One at a time. What was typed stays in the box.
                     if !self.refuse_while_running() {
@@ -704,6 +732,8 @@ impl App {
                         self.show_search_match();
                     }
                 }
+                (KeyCode::Up, _) if self.query_input.up() => {}
+                (KeyCode::Down, _) if self.query_input.down() => {}
                 (KeyCode::Up, _) => {
                     if !self.query_history.is_navigating() {
                         self.saved_input = self.query_input.text().to_string();
@@ -730,6 +760,8 @@ impl App {
                     }
                     self.query_input.backspace();
                 }
+                (KeyCode::Home, _) => self.query_input.home(),
+                (KeyCode::End, _) => self.query_input.line_end(),
                 (KeyCode::Left, _) => self.query_input.left(),
                 (KeyCode::Right, _) => self.query_input.right(),
                 (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
@@ -1115,9 +1147,16 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<()
     Ok(())
 }
 
+/// True while the keyboard enhancement flags are pushed, so they are popped
+/// once, and only if they were pushed.
+static KEYBOARD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Leaves raw mode and the alternate screen. Errors are ignored: this runs on
 /// the way out, including from the panic hook.
 fn restore_terminal() {
+    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
 }
@@ -1886,6 +1925,102 @@ mod tests {
         }
         assert_eq!(app.query_input.text(), "q1");
         assert_eq!(app.history_search.as_ref().unwrap().index, 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ctrl_j_and_alt_enter_insert_a_newline() {
+        let mut app = test_app().await;
+        press(&mut app, KeyCode::Char('a')).await;
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Enter, KeyModifiers::ALT)
+            .await
+            .unwrap();
+        app.handle_key(KeyCode::Enter, KeyModifiers::SHIFT)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "a\n\n\n");
+        assert!(!app.is_running());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_two_line_query_runs_as_one_statement() {
+        let mut app = test_app().await;
+        for c in "SELECT 1".chars() {
+            press(&mut app, KeyCode::Char(c)).await;
+        }
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            .await
+            .unwrap();
+        for c in "+ 1 AS n".chars() {
+            press(&mut app, KeyCode::Char(c)).await;
+        }
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.is_running());
+        app.finish_job().await;
+        assert_eq!(app.result_columns, ["n"]);
+        assert_eq!(app.result_rows, [["2"]]);
+        assert_eq!(app.generated_sql, "SELECT 1\n+ 1 AS n");
+        assert_eq!(app.query_input.text(), "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_is_detected_after_a_blank_first_line_or_a_newline_after_the_keyword() {
+        for text in ["\n\nSELECT 3 AS n", "SELECT\n3 AS n"] {
+            let mut app = test_app().await;
+            enter(&mut app, text).await;
+            app.finish_job().await;
+            assert_eq!(app.result_rows, [["3"]], "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn up_moves_inside_the_box_and_walks_history_on_the_first_line() {
+        let mut app = test_app().await;
+        let path = std::env::temp_dir().join(format!("qw-3-up-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        app.query_history = QueryHistory::load_from(path.clone());
+        app.query_history
+            .push(HistoryEntry {
+                input: "SELECT 9".to_string(),
+                sql: "SELECT 9".to_string(),
+                success: true,
+                row_count: 1,
+                execution_time_ms: 0,
+                timestamp: jiff::Timestamp::now(),
+                db_type: "sqlite".to_string(),
+            })
+            .unwrap();
+        app.query_input.set_text("SELECT 1\nFROM t");
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.text(), "SELECT 1\nFROM t");
+        assert!(!app.query_history.is_navigating());
+        press(&mut app, KeyCode::Up).await;
+        assert_eq!(app.query_input.text(), "SELECT 9");
+        press(&mut app, KeyCode::Down).await;
+        assert_eq!(app.query_input.text(), "SELECT 1\nFROM t");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_multi_line_entry_survives_the_history_file() {
+        let path = std::env::temp_dir().join(format!("qw-3-rt-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut h = QueryHistory::load_from(path.clone());
+        h.push(HistoryEntry {
+            input: "SELECT 1\n+ 1\n".to_string(),
+            sql: "SELECT 1\n+ 1".to_string(),
+            success: true,
+            row_count: 1,
+            execution_time_ms: 0,
+            timestamp: jiff::Timestamp::now(),
+            db_type: "sqlite".to_string(),
+        })
+        .unwrap();
+        let mut again = QueryHistory::load_from(path.clone());
+        assert_eq!(again.navigate_back("").unwrap(), "SELECT 1\n+ 1\n");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -1,8 +1,10 @@
 use ratatui::{prelude::*, widgets::*};
-use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Panel};
 use crate::ui::components::sql_highlight::{highlight_sql, highlight_sql_with_prefix};
+
+/// Most text lines the query box shows before it scrolls.
+const MAX_INPUT_LINES: usize = 6;
 
 pub fn render(frame: &mut Frame, app: &App) {
     let outer = Layout::default()
@@ -147,9 +149,16 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::DarkGray)
     };
 
+    // The box grows with the text up to MAX_INPUT_LINES, plus the border.
+    let input_lines = app.query_input.line_count().min(MAX_INPUT_LINES);
+    let input_height = (input_lines as u16 + 2).min(area.height.saturating_sub(3).max(3));
+    let view = app
+        .query_input
+        .view(input_height.saturating_sub(2).max(1) as usize);
+
     let inner = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(3)])
+        .constraints([Constraint::Min(0), Constraint::Length(input_height)])
         .split(area);
 
     let messages: Vec<ListItem> = app
@@ -232,7 +241,7 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     frame.render_widget(
-        Paragraph::new(app.query_input.text())
+        Paragraph::new(view.lines.join("\n"))
             .block(
                 Block::default()
                     .title(input_title)
@@ -254,8 +263,8 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
             let max = inner[1].width.saturating_sub(3);
             frame.set_cursor_position((inner[1].x + 1 + x.min(max), inner[1].y));
         } else {
-            let x = app.query_input.before_cursor().width() as u16;
-            frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + 1));
+            let x = (view.cursor_col as u16).min(inner[1].width.saturating_sub(3));
+            frame.set_cursor_position((inner[1].x + x + 1, inner[1].y + view.cursor_row as u16 + 1));
         }
     }
 }
