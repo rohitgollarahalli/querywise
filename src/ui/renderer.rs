@@ -286,6 +286,18 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
             let x = cursor_x(view.cursor_col, inner[1].width);
             frame
                 .set_cursor_position((inner[1].x + x + 1, inner[1].y + view.cursor_row as u16 + 1));
+            if let Some(c) = &app.completion {
+                let word = crate::ui::components::autocomplete::word_before_cursor(
+                    app.query_input.before_cursor(),
+                );
+                let frag = crate::ui::components::autocomplete::fragment(word);
+                render_completion_popup(
+                    frame,
+                    c,
+                    (inner[1].x + x + 1).saturating_sub(frag.width() as u16),
+                    inner[1].y + view.cursor_row as u16 + 1,
+                );
+            }
         }
     }
 }
@@ -294,6 +306,53 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
 /// before narrowing, so a very long line cannot wrap around u16.
 fn cursor_x(col: usize, width: u16) -> u16 {
     col.min(usize::from(width.saturating_sub(3))) as u16
+}
+
+/// The completion list for the cursor line at screen row `line_y`, starting
+/// at column `x`, kept inside the frame. It sits one row clear of the cursor
+/// line (on a one-line box, that is just outside the border).
+fn render_completion_popup(frame: &mut Frame, c: &crate::app::Completion, x: u16, line_y: u16) {
+    let area = frame.area();
+    let rows = c.items.len().min(8);
+    let height = rows as u16 + 2;
+    let widest = c.items.iter().map(|i| i.width()).max().unwrap_or(0) as u16;
+    let width = (widest + 4).min(area.width);
+    let x = x.min(area.right().saturating_sub(width)).max(area.x);
+    // Above the cursor line when it fits, else below it.
+    let y = if line_y >= area.y + 1 + height {
+        line_y - 1 - height
+    } else {
+        (line_y + 2)
+            .min(area.bottom().saturating_sub(height))
+            .max(area.y)
+    };
+    let popup = Rect::new(x, y, width, height.min(area.height));
+    // Keep the chosen row in view.
+    let first = (c.selected + 1).saturating_sub(rows);
+    let items: Vec<ListItem> = c
+        .items
+        .iter()
+        .skip(first)
+        .take(rows)
+        .enumerate()
+        .map(|(i, name)| {
+            let style = if first + i == c.selected {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            ListItem::new(format!(" {name} ")).style(style)
+        })
+        .collect();
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        popup,
+    );
 }
 
 fn render_sql_panel(frame: &mut Frame, app: &App, area: Rect) {

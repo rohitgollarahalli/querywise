@@ -58,6 +58,13 @@ pub struct HistorySearch {
     pub saved: String,
 }
 
+/// The names offered by the completion popup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Completion {
+    pub items: Vec<String>,
+    pub selected: usize,
+}
+
 pub struct App {
     /// Shared with the job that is running (see `job`).
     pub db: Arc<Gate>,
@@ -65,6 +72,8 @@ pub struct App {
     pub ai_agent: Option<Arc<tokio::sync::Mutex<AiAgent>>>,
     pub active_panel: Panel,
     pub query_input: QueryInput,
+    /// The open completion popup (Tab in the query box), if any.
+    pub completion: Option<Completion>,
     pub generated_sql: String,
     pub result_columns: Vec<String>,
     pub result_rows: Vec<Vec<String>>,
@@ -213,6 +222,7 @@ impl App {
             ai_agent,
             active_panel: Panel::AiChat,
             query_input: QueryInput::default(),
+            completion: None,
             generated_sql: String::new(),
             result_columns: Vec::new(),
             result_rows: Vec::new(),
@@ -622,6 +632,109 @@ impl App {
     }
 
     async fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
+        if self.handle_completion_key(code, modifiers) {
+            return Ok(false);
+        }
+        let done = self.handle_main_key(code, modifiers).await?;
+        // Typing or deleting keeps the popup, filtered to the new word.
+        if self.completion.is_some() {
+            self.refilter_completion();
+        }
+        Ok(done)
+    }
+
+    fn in_query_box(&self) -> bool {
+        matches!(self.active_panel, Panel::AiChat | Panel::QueryInput)
+    }
+
+    /// The word left of the cursor and its length in characters.
+    fn word_at_cursor(&self) -> (String, usize) {
+        let w = ui::components::autocomplete::word_before_cursor(self.query_input.before_cursor());
+        (w.to_string(), w.chars().count())
+    }
+
+    /// Keys while the popup is open (and Tab in the query box). Returns true
+    /// when the key is used up. Any key it does not know closes the popup and
+    /// goes on to the normal handling, except typing and Backspace, which
+    /// keep it open (it is filtered again afterwards).
+    fn handle_completion_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let plain = matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
+        if let Some(c) = &mut self.completion {
+            match code {
+                // Esc closes only the popup: a running job is not cancelled.
+                KeyCode::Esc => {
+                    self.completion = None;
+                    return true;
+                }
+                KeyCode::Up if plain => {
+                    c.selected = c.selected.checked_sub(1).unwrap_or(c.items.len() - 1);
+                    return true;
+                }
+                KeyCode::Down | KeyCode::Tab if plain => {
+                    c.selected = (c.selected + 1) % c.items.len();
+                    return true;
+                }
+                KeyCode::Enter if plain => {
+                    let pick = c.items[c.selected].clone();
+                    self.completion = None;
+                    self.accept_completion(&pick);
+                    return true;
+                }
+                KeyCode::Char(_) | KeyCode::Backspace if plain => return false,
+                _ => self.completion = None,
+            }
+            return false;
+        }
+        if code == KeyCode::Tab && plain && self.in_query_box() {
+            let (word, _) = self.word_at_cursor();
+            let items = ui::components::autocomplete::completions(&word, &self.schema);
+            match items.len() {
+                0 => {}
+                // One match: complete without a popup.
+                1 => {
+                    self.accept_completion(&items[0]);
+                    return true;
+                }
+                _ => {
+                    self.completion = Some(Completion { items, selected: 0 });
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Replaces the part of the word after its last `.` with `name`.
+    fn accept_completion(&mut self, name: &str) {
+        let (word, _) = self.word_at_cursor();
+        let n = ui::components::autocomplete::fragment(&word)
+            .chars()
+            .count();
+        self.query_input.replace_before_cursor(n, name);
+        if self.query_history.is_navigating() {
+            self.query_history.reset_navigation();
+            self.saved_input.clear();
+        }
+    }
+
+    /// Recomputes the open popup for the word now before the cursor; closes
+    /// it when nothing matches or the word is gone.
+    fn refilter_completion(&mut self) {
+        let (word, _) = self.word_at_cursor();
+        let items = ui::components::autocomplete::completions(&word, &self.schema);
+        self.completion = if items.is_empty() {
+            None
+        } else {
+            let old = self.completion.take();
+            let selected = old
+                .and_then(|o| o.items.get(o.selected).cloned())
+                .and_then(|s| items.iter().position(|i| *i == s))
+                .unwrap_or(0);
+            Some(Completion { items, selected })
+        };
+    }
+
+    async fn handle_main_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
         match (code, modifiers) {
             (KeyCode::Char('q'), KeyModifiers::CONTROL) => return Ok(true),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(true),
@@ -2442,6 +2555,178 @@ mod tests {
             .chat_messages
             .iter()
             .any(|m| m.content.contains("Nothing to explain")));
+    }
+
+    // --- tab completion (#1) ---
+
+    async fn completion_app() -> App {
+        let mut app = test_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.tables.clear();
+        for name in ["users", "uploads"] {
+            schema.tables.push(crate::db::TableInfo {
+                name: name.to_string(),
+                schema: None,
+                kind: crate::db::TableKind::Table,
+                columns: ["id", "name"]
+                    .iter()
+                    .map(|c| crate::db::ColumnInfo {
+                        name: c.to_string(),
+                        data_type: "TEXT".to_string(),
+                        is_nullable: true,
+                        is_primary_key: false,
+                        masked: false,
+                        generated: false,
+                        hidden: false,
+                    })
+                    .collect(),
+                row_count: None,
+                special: crate::db::TableSpecial::None,
+            });
+        }
+        app.schema = Arc::new(schema);
+        app.active_panel = Panel::AiChat;
+        app
+    }
+
+    #[tokio::test]
+    async fn tab_on_a_partial_word_opens_the_popup() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM u");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::AiChat);
+        let c = app.completion.clone().unwrap();
+        assert_eq!(c.items, ["uploads", "users"]);
+        assert_eq!(c.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn down_then_enter_inserts_without_submitting() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM u");
+        let messages = app.chat_messages.len();
+        press(&mut app, KeyCode::Tab).await;
+        press(&mut app, KeyCode::Down).await;
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.query_input.text(), "SELECT * FROM users");
+        assert!(app.completion.is_none());
+        assert!(!app.is_running());
+        assert_eq!(app.chat_messages.len(), messages);
+    }
+
+    #[tokio::test]
+    async fn one_match_completes_at_once() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM us");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT * FROM users");
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn columns_after_a_dot_replace_only_the_fragment() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT users.na");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT users.name");
+    }
+
+    #[tokio::test]
+    async fn text_after_the_cursor_is_kept() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT us FROM t");
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Left).await;
+        }
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.query_input.text(), "SELECT users FROM t");
+    }
+
+    #[tokio::test]
+    async fn esc_closes_the_popup_and_keeps_the_text() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        assert!(app.completion.is_some());
+        press(&mut app, KeyCode::Esc).await;
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "u");
+    }
+
+    #[tokio::test]
+    async fn typing_refilters_and_closes_when_nothing_matches() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        press(&mut app, KeyCode::Char('p')).await;
+        assert_eq!(app.completion.clone().unwrap().items, ["uploads"]);
+        press(&mut app, KeyCode::Char('z')).await;
+        assert!(app.completion.is_none());
+        assert_eq!(app.query_input.text(), "upz");
+    }
+
+    #[tokio::test]
+    async fn space_closes_the_popup() {
+        let mut app = completion_app().await;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        press(&mut app, KeyCode::Char(' ')).await;
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn tab_cycles_panels_on_empty_box_after_space_and_elsewhere() {
+        let mut app = completion_app().await;
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        app.active_panel = Panel::AiChat;
+        app.query_input.set_text("SELECT ");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::SqlPreview);
+        assert!(app.completion.is_none());
+        app.active_panel = Panel::Schema;
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(app.active_panel, Panel::AiChat);
+        assert!(app.completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_popup_is_drawn_and_never_panics_on_small_screens() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = completion_app().await;
+        app.query_input.set_text("SELECT * FROM u");
+        press(&mut app, KeyCode::Tab).await;
+        assert!(app.completion.is_some());
+        for (w, h) in [(100, 30), (30, 8), (12, 4), (1, 1)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| ui::render(f, &app)).unwrap();
+            if w == 100 {
+                let text: String = term
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(text.contains("uploads") && text.contains("users"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn esc_with_the_popup_open_does_not_cancel_a_running_job() {
+        let mut app = completion_app().await;
+        enter(&mut app, RUNAWAY).await;
+        assert!(app.is_running());
+        app.query_input.set_text("u");
+        press(&mut app, KeyCode::Tab).await;
+        assert!(app.completion.is_some());
+        press(&mut app, KeyCode::Esc).await;
+        assert!(app.completion.is_none());
+        assert!(app.is_running());
+        press(&mut app, KeyCode::Esc).await;
+        assert!(!app.is_running());
     }
 }
 

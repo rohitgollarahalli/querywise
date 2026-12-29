@@ -1,0 +1,201 @@
+//! Tab completion of table and column names in the query box.
+
+use crate::db::SchemaInfo;
+
+/// Most names the popup lists.
+pub const MAX_ITEMS: usize = 50;
+
+fn is_word_char(c: char) -> bool {
+    c == '_' || c == '.' || c.is_alphanumeric()
+}
+
+/// The identifier being typed: the run of word characters (letters of any
+/// script, digits, `_` and `.`) that ends at the end of `before_cursor`.
+/// Empty when the cursor follows a space or an operator.
+pub fn word_before_cursor(before_cursor: &str) -> &str {
+    let start = before_cursor
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_word_char(*c))
+        .last()
+        .map_or(before_cursor.len(), |(i, _)| i);
+    &before_cursor[start..]
+}
+
+/// The part of `word` after its last `.`: the piece a completion replaces.
+pub fn fragment(word: &str) -> &str {
+    word.rsplit('.').next().unwrap_or(word)
+}
+
+fn starts_with_ci(name: &str, prefix: &str) -> bool {
+    name.to_lowercase().starts_with(&prefix.to_lowercase())
+}
+
+/// Names that complete `word`, sorted and without duplicates.
+///
+/// - `us` gives table names starting with `us`.
+/// - `users.` or `users.na` gives column names of `users`. A schema-qualified
+///   table works too: `public.users.na`.
+/// - `public.us` gives the tables of schema `public` starting with `us`.
+///
+/// Matching ignores case. An empty word, or a qualifier that names nothing,
+/// gives an empty list.
+pub fn completions(word: &str, schema: &SchemaInfo) -> Vec<String> {
+    if word.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    match word.rsplit_once('.') {
+        None => {
+            for t in &schema.tables {
+                if starts_with_ci(&t.name, word) {
+                    out.push(t.name.clone());
+                }
+            }
+        }
+        Some((qualifier, frag)) => {
+            if qualifier.is_empty() {
+                return Vec::new();
+            }
+            let eq = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+            for t in &schema.tables {
+                let qualified = t
+                    .schema
+                    .as_ref()
+                    .is_some_and(|s| eq(&format!("{s}.{}", t.name), qualifier));
+                if eq(&t.name, qualifier) || qualified {
+                    for c in &t.columns {
+                        if starts_with_ci(&c.name, frag) {
+                            out.push(c.name.clone());
+                        }
+                    }
+                }
+                if t.schema.as_ref().is_some_and(|s| eq(s, qualifier))
+                    && starts_with_ci(&t.name, frag)
+                {
+                    out.push(t.name.clone());
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_ITEMS);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{ColumnInfo, TableInfo, TableKind, TableSpecial};
+
+    fn col(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type: "TEXT".into(),
+            is_nullable: true,
+            is_primary_key: false,
+            masked: false,
+            generated: false,
+            hidden: false,
+        }
+    }
+
+    fn table(name: &str, schema: Option<&str>, cols: &[&str]) -> TableInfo {
+        TableInfo {
+            name: name.into(),
+            schema: schema.map(String::from),
+            kind: TableKind::Table,
+            columns: cols.iter().map(|c| col(c)).collect(),
+            row_count: None,
+            special: TableSpecial::None,
+        }
+    }
+
+    fn schema() -> SchemaInfo {
+        SchemaInfo {
+            tables: vec![
+                table("users", None, &["id", "name", "email", "Notes"]),
+                table("uploads", None, &["id", "path"]),
+                table("orders", None, &["id", "user_id"]),
+                table("café", None, &["crème", "日本語"]),
+            ],
+            db_type: "sqlite".into(),
+            truncated: false,
+            warnings: 0,
+            first_error: None,
+        }
+    }
+
+    #[test]
+    fn table_prefix() {
+        assert_eq!(completions("us", &schema()), ["users"]);
+        assert_eq!(completions("u", &schema()), ["uploads", "users"]);
+    }
+
+    #[test]
+    fn case_is_ignored() {
+        assert_eq!(completions("US", &schema()), ["users"]);
+        assert_eq!(completions("USERS.NO", &schema()), ["Notes"]);
+    }
+
+    #[test]
+    fn columns_after_a_dot() {
+        assert_eq!(
+            completions("users.", &schema()),
+            ["Notes", "email", "id", "name"]
+        );
+        assert_eq!(completions("users.na", &schema()), ["name"]);
+    }
+
+    #[test]
+    fn nothing_for_unknown_or_empty() {
+        assert!(completions("zzz", &schema()).is_empty());
+        assert!(completions("nope.", &schema()).is_empty());
+        assert!(completions("", &schema()).is_empty());
+        assert!(completions(".", &schema()).is_empty());
+        assert!(completions("users.zz", &schema()).is_empty());
+    }
+
+    #[test]
+    fn non_ascii_names() {
+        assert_eq!(completions("caf", &schema()), ["café"]);
+        assert_eq!(completions("café.", &schema()), ["crème", "日本語"]);
+        assert_eq!(completions("café.日", &schema()), ["日本語"]);
+    }
+
+    #[test]
+    fn schema_qualified_tables() {
+        let mut s = schema();
+        s.tables
+            .push(table("accounts", Some("public"), &["id", "owner"]));
+        s.tables.push(table("audit", Some("ops"), &["id"]));
+        assert_eq!(completions("public.", &s), ["accounts"]);
+        assert_eq!(completions("public.ac", &s), ["accounts"]);
+        assert_eq!(completions("public.accounts.o", &s), ["owner"]);
+        assert_eq!(completions("accounts.", &s), ["id", "owner"]);
+        assert!(completions("ops.ac", &s).is_empty());
+    }
+
+    #[test]
+    fn duplicate_names_appear_once() {
+        let mut s = schema();
+        s.tables.push(table("users", Some("archive"), &["id"]));
+        assert_eq!(completions("us", &s), ["users"]);
+        assert_eq!(completions("users.i", &s), ["id"]);
+    }
+
+    #[test]
+    fn word_extraction_is_char_safe() {
+        assert_eq!(word_before_cursor("SELECT * FROM us"), "us");
+        assert_eq!(word_before_cursor("SELECT * FROM "), "");
+        assert_eq!(word_before_cursor("SELECT users.na"), "users.na");
+        assert_eq!(word_before_cursor("SELECT é"), "é");
+        assert_eq!(word_before_cursor("SELECT 日本"), "日本");
+        assert_eq!(word_before_cursor("a=\"us"), "us");
+        assert_eq!(word_before_cursor(""), "");
+        assert_eq!(fragment("users.na"), "na");
+        assert_eq!(fragment("us"), "us");
+        assert_eq!(fragment("users."), "");
+    }
+}

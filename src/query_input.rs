@@ -70,6 +70,15 @@ impl QueryInput {
         }
     }
 
+    /// Replaces the `n` characters left of the cursor with `with`.
+    pub fn replace_before_cursor(&mut self, n: usize, with: &str) {
+        let n = n.min(self.cursor);
+        let start = self.byte_index(self.cursor - n);
+        let end = self.byte_index(self.cursor);
+        self.text.replace_range(start..end, with);
+        self.cursor = self.cursor - n + with.chars().count();
+    }
+
     pub fn left(&mut self) {
         self.goal = None;
         self.cursor = self.cursor.saturating_sub(1);
@@ -234,6 +243,17 @@ impl QueryInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_before_cursor_swaps_chars_and_keeps_the_rest() {
+        let mut q = input("SELECT é FROM t");
+        q.cursor = 8;
+        q.replace_before_cursor(1, "日本");
+        assert_eq!(q.text(), "SELECT 日本 FROM t");
+        assert_eq!(q.cursor(), 9);
+        q.replace_before_cursor(99, "x");
+        assert_eq!(q.text(), "x FROM t");
+    }
 
     fn input(text: &str) -> QueryInput {
         let mut q = QueryInput::default();
