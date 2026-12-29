@@ -196,6 +196,18 @@ impl QueryHistory {
         scored.into_iter().map(|(_, e)| e).take(50).collect()
     }
 
+    /// Inputs containing `needle` (case-insensitive), newest first.
+    /// An empty needle matches everything.
+    pub fn matching_inputs(&self, needle: &str) -> Vec<&str> {
+        let n = needle.to_lowercase();
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.input.to_lowercase().contains(&n))
+            .map(|e| e.input.as_str())
+            .collect()
+    }
+
     /// Navigate backward through history (older entries).
     /// Returns the input string at the new position, or None if at the start.
     pub fn navigate_back(&mut self, current_input: &str) -> Option<&str> {

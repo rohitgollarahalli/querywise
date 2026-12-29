@@ -202,14 +202,27 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     // Input title changes when navigating history
-    let input_title = if app.query_history.is_navigating() {
+    let search_title;
+    let input_title = if let Some(hs) = &app.history_search {
+        let found = !app.query_history.matching_inputs(&hs.query).is_empty();
+        search_title = format!(
+            " (reverse-search){}: {}  [Ctrl+R older, Enter accept, Esc cancel] ",
+            if found || hs.query.is_empty() {
+                ""
+            } else {
+                " (no match)"
+            },
+            hs.query
+        );
+        search_title.as_str()
+    } else if app.query_history.is_navigating() {
         " History (\u{2191}\u{2193} navigate, Enter to run) "
     } else {
         " Ask a question, enter SQL, or :explain "
     };
 
     let input_border = if active {
-        if app.query_history.is_navigating() {
+        if app.history_search.is_some() || app.query_history.is_navigating() {
             Style::default().fg(Color::Yellow)
         } else {
             Style::default().fg(Color::Green)

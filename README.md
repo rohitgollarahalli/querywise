@@ -129,6 +129,7 @@ The screen has four panels: Schema (tables, columns and row counts), AI Chat, SQ
 | `Enter` | Run the question or SQL (one at a time) |
 | `Esc` | Cancel the AI request or query that is running |
 | `Up` / `Down` | Chat: query history (saved between sessions). Schema: pick a table. Results: scroll |
+| `Ctrl+R` | Chat: search query history (type to filter, `Ctrl+R` again for the next older match, `Enter` puts it in the box without running, `Esc` restores what you had) |
 | `Tab` | Cycle panels: Schema → Chat → SQL Preview → Results |
 | `F1`–`F4` | Jump to a panel |
 | `Ctrl+B` | List bookmarks |
