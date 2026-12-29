@@ -105,23 +105,32 @@ pub fn quote_name(name: &str, db_type: &str) -> String {
 }
 
 /// True when `frag` already spells one of `items` the way it would be
-/// inserted: exactly, or with other letter case when the name needs no
-/// quoting (the database then reads both the same). Completing would add
+/// inserted: the name needs no quoting and matches up to letter case (the
+/// database reads both the same). A name that needs quotes is never typed in
+/// full bare, so Tab still inserts its quoted form. Completing would add
 /// nothing, so the list stays closed and `Enter` runs the query.
 pub fn typed_in_full(items: &[String], frag: &str, db_type: &str) -> bool {
-    items.iter().any(|i| {
-        i == frag || (quote_name(i, db_type) == *i && i.to_lowercase() == frag.to_lowercase())
-    })
+    items
+        .iter()
+        .any(|i| quote_name(i, db_type) == *i && i.to_lowercase() == frag.to_lowercase())
 }
 
-/// True when the word before the cursor starts right after a quote mark
-/// (`"Us`, `` `us ``): the name is being typed by hand inside quotes, and
-/// completing it would quote it a second time.
+/// True when the cursor is inside an unclosed quote: a quoted identifier
+/// (`"my us`, `` `us ``) or a string literal (`'us`). Quotes are tracked from
+/// the start of the text; a doubled quote inside a quoted run is an escaped
+/// quote and keeps it open. Completing there would add a second quote pair
+/// or put a table name inside a string.
 pub fn inside_open_quote(before_cursor: &str) -> bool {
-    let word = word_before_cursor(before_cursor);
-    let head = &before_cursor[..before_cursor.len() - word.len()];
-    // `"Users".no`: the quote closes a qualifier, it does not open this word.
-    !word.starts_with('.') && head.ends_with(['"', '`'])
+    let mut open: Option<char> = None;
+    for c in before_cursor.chars() {
+        match open {
+            Some(q) if c == q => open = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '`' | '\'') => open = Some(c),
+            None => {}
+        }
+    }
+    open.is_some()
 }
 
 #[cfg(test)]
@@ -274,6 +283,11 @@ mod tests {
         assert!(inside_open_quote("select * from \"Us"));
         assert!(inside_open_quote("select * from `us"));
         assert!(inside_open_quote("select * from public.\"Us"));
+        assert!(inside_open_quote("select * from \"my us"));
+        assert!(inside_open_quote("where name = 'us"));
+        assert!(inside_open_quote("select \"a\"\"b"));
+        assert!(!inside_open_quote("select * from \"Users\" u"));
+        assert!(!inside_open_quote("where name = 'x' and us"));
         assert!(!inside_open_quote("select * from us"));
         assert!(!inside_open_quote("select * from \"Users\".no"));
         assert!(!inside_open_quote(""));

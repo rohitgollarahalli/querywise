@@ -711,8 +711,9 @@ impl App {
             match items.len() {
                 0 => {}
                 // Already typed in full: nothing to add, so Tab cycles panels.
-                1 if items[0] == frag => {}
-                // One match: complete without a popup (this also fixes its case).
+                1 if items[0] == frag && full => {}
+                // One match: complete without a popup (this also fixes its case,
+                // and quotes a name typed bare that needs quotes).
                 1 => {
                     self.accept_completion(&items[0]);
                     return true;
@@ -2698,6 +2699,33 @@ mod tests {
             .unwrap();
         assert!(app.completion.is_none());
         assert_eq!(app.query_input.text(), "select * from \"us");
+    }
+
+    #[tokio::test]
+    async fn tab_inside_a_spaced_quote_or_string_does_not_complete() {
+        for text in ["select * from \"my us", "select 1 where name = 'us"] {
+            let mut app = completion_app().await;
+            type_keys(&mut app, text).await;
+            app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+                .await
+                .unwrap();
+            assert!(app.completion.is_none(), "{text}");
+            assert_eq!(app.query_input.text(), text);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_bare_postgres_mixed_case_name_gets_quoted() {
+        let mut app = completion_app().await;
+        let mut schema = (*app.schema).clone();
+        schema.db_type = "postgresql".to_string();
+        schema.tables[0].columns[1].name = "Notes".to_string();
+        app.schema = Arc::new(schema);
+        type_keys(&mut app, "users.Notes").await;
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE)
+            .await
+            .unwrap();
+        assert_eq!(app.query_input.text(), "users.\"Notes\"");
     }
 
     #[tokio::test]
