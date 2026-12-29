@@ -544,8 +544,10 @@ impl App {
         // Lets terminals that support it report Shift+Enter apart from Enter.
         // Ctrl+J and Alt+Enter work without it. Asked while raw mode is on.
         let enhance = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-        enter_terminal(&mut io::stdout(), enhance)?;
+        // Set before writing: if the write fails part-way, the push may
+        // still have reached the terminal, and a pop of nothing is harmless.
         KEYBOARD_ENHANCED.store(enhance, Ordering::SeqCst);
+        enter_terminal(&mut io::stdout(), enhance)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         loop {
             self.poll_job().await;
