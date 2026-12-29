@@ -8,6 +8,9 @@ use unicode_width::UnicodeWidthStr;
 pub struct QueryInput {
     text: String,
     cursor: usize,
+    /// Column in terminal cells that `up`/`down` aim for, so a short line on
+    /// the way does not lose it. Any other move or edit clears it.
+    goal: Option<usize>,
 }
 
 /// The part of the text that is on screen.
@@ -39,16 +42,19 @@ impl QueryInput {
 
     /// Replaces the text and puts the cursor at the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
+        self.goal = None;
         self.text = text.into().replace("\r\n", "\n").replace('\r', "\n");
         self.end();
     }
 
     pub fn clear(&mut self) {
+        self.goal = None;
         self.text.clear();
         self.cursor = 0;
     }
 
     pub fn insert_char(&mut self, c: char) {
+        self.goal = None;
         let c = if c == '\r' { '\n' } else { c };
         let i = self.byte_index(self.cursor);
         self.text.insert(i, c);
@@ -56,6 +62,7 @@ impl QueryInput {
     }
 
     pub fn backspace(&mut self) {
+        self.goal = None;
         if self.cursor > 0 {
             self.cursor -= 1;
             let i = self.byte_index(self.cursor);
@@ -64,16 +71,19 @@ impl QueryInput {
     }
 
     pub fn left(&mut self) {
+        self.goal = None;
         self.cursor = self.cursor.saturating_sub(1);
     }
 
     pub fn right(&mut self) {
+        self.goal = None;
         if self.cursor < self.text.chars().count() {
             self.cursor += 1;
         }
     }
 
     pub fn end(&mut self) {
+        self.goal = None;
         self.cursor = self.text.chars().count();
     }
 
@@ -107,7 +117,7 @@ impl QueryInput {
         if row == 0 {
             return false;
         }
-        self.cursor = self.line_start(row - 1) + self.col_for_width(row - 1);
+        self.move_to_line(row - 1);
         true
     }
 
@@ -118,18 +128,20 @@ impl QueryInput {
         if row + 1 >= self.line_count() {
             return false;
         }
-        self.cursor = self.line_start(row + 1) + self.col_for_width(row + 1);
+        self.move_to_line(row + 1);
         true
     }
 
     /// Start of the current line.
     pub fn home(&mut self) {
+        self.goal = None;
         let (row, _) = self.row_col();
         self.cursor = self.line_start(row);
     }
 
     /// End of the current line.
     pub fn line_end(&mut self) {
+        self.goal = None;
         let (row, _) = self.row_col();
         self.cursor = self.line_start(row) + self.line_len(row);
     }
@@ -159,17 +171,30 @@ impl QueryInput {
         }
     }
 
-    /// Column on line `row` that is as far right, in terminal cells, as the
-    /// cursor is now, without going past the end of the line or into the
-    /// middle of a wide character.
-    fn col_for_width(&self, row: usize) -> usize {
-        use unicode_width::UnicodeWidthChar;
-        let target = self
-            .before_cursor()
+    /// Moves to line `row` at the goal column, set from the cursor on the
+    /// first vertical move.
+    fn move_to_line(&mut self, row: usize) {
+        let goal = match self.goal {
+            Some(g) => g,
+            None => self.view_width(),
+        };
+        self.goal = Some(goal);
+        self.cursor = self.line_start(row) + self.col_for_width(row, goal);
+    }
+
+    fn view_width(&self) -> usize {
+        self.before_cursor()
             .rsplit('\n')
             .next()
             .unwrap_or_default()
-            .width();
+            .width()
+    }
+
+    /// Column on line `row` that is as far right, in terminal cells, as
+    /// `target`, without going past the end of the line or into the middle of
+    /// a wide character.
+    fn col_for_width(&self, row: usize, target: usize) -> usize {
+        use unicode_width::UnicodeWidthChar;
         let mut width = 0;
         let mut col = 0;
         for c in self.text.split('\n').nth(row).unwrap_or_default().chars() {
@@ -321,14 +346,13 @@ mod tests {
         assert!(q.up());
         assert_eq!(q.row_col(), (1, 2));
         assert!(q.up());
-        assert_eq!(q.row_col(), (0, 2));
+        // The goal column (7 cells) is kept across the short line.
+        assert_eq!(q.row_col(), (0, 6));
         assert!(!q.up(), "first line: nothing to move to");
-        assert_eq!(q.row_col(), (0, 2));
+        assert_eq!(q.row_col(), (0, 6));
         assert!(q.down());
         assert!(q.down());
-        // Two cells wide on the line above: one wide character, not two.
-        assert_eq!(q.row_col(), (2, 1));
-        assert_eq!(q.before_cursor(), "abcdef\nxy\n日");
+        assert_eq!(q.row_col(), (2, 4));
         assert!(!q.down(), "last line: nothing to move to");
     }
 
@@ -419,5 +443,71 @@ mod tests {
         let v = q.view(2);
         assert_eq!((v.first, v.cursor_row), (0, 1));
         assert_eq!(v.lines, ["1", "2"]);
+    }
+
+    #[test]
+    fn goal_column_survives_a_short_or_empty_line() {
+        let mut q = input("abcdef\n\nabcdef");
+        assert!(q.up());
+        assert_eq!(q.row_col(), (1, 0));
+        assert!(q.up());
+        assert_eq!(q.row_col(), (0, 6));
+        assert!(q.down());
+        assert!(q.down());
+        assert_eq!(q.row_col(), (2, 6));
+    }
+
+    #[test]
+    fn goal_column_is_reset_by_horizontal_moves_and_edits() {
+        let mut q = input("abcdef\n\nabcdef");
+        q.up();
+        q.up();
+        q.left();
+        assert_eq!(q.row_col(), (0, 5));
+        q.down();
+        q.down();
+        assert_eq!(q.row_col(), (2, 5), "left reset the goal from 6 to 5");
+        let mut q = input("abcdef\n\nabcdefgh");
+        q.up();
+        q.up();
+        q.insert_char('x');
+        q.down();
+        q.down();
+        assert_eq!(q.row_col(), (2, 7), "typing reset the goal from 8 to 7");
+        q.up();
+        q.up();
+        q.home();
+        q.down();
+        q.down();
+        assert_eq!(q.row_col(), (2, 0), "home reset the goal");
+        q.up();
+        q.up();
+        q.line_end();
+        q.down();
+        q.down();
+        assert_eq!(q.row_col(), (2, 7), "line end reset the goal to 7");
+        q.set_text("abcdef\n\nabcdef");
+        q.up();
+        q.set_text("abcdef\n\nabc");
+        q.up();
+        q.up();
+        assert_eq!(q.row_col(), (0, 3));
+    }
+
+    #[test]
+    fn goal_column_counts_display_cells_with_wide_characters() {
+        // "日本語" is 6 cells; the middle line is too short to hold the column.
+        let mut q = input("日本語\nab\nabcdef");
+        assert!(q.up());
+        assert_eq!(q.row_col(), (1, 2));
+        assert!(q.up());
+        assert_eq!(q.row_col(), (0, 3));
+        assert!(q.down());
+        assert!(q.down());
+        assert_eq!(q.row_col(), (2, 6));
+        // Landing inside a wide character stops before it.
+        let mut q = input("日本語\nabcde");
+        q.up();
+        assert_eq!(q.row_col(), (0, 2));
     }
 }

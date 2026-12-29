@@ -5,7 +5,7 @@ use crossterm::{
         self, Event, KeyCode, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
         PushKeyboardEnhancementFlags,
     },
-    execute,
+    queue,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::prelude::*;
@@ -387,17 +387,6 @@ impl App {
         }));
 
         enable_raw_mode()?;
-        // Lets terminals that support it report Shift+Enter apart from Enter.
-        // Ctrl+J and Alt+Enter work without it.
-        if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
-            && execute!(
-                io::stdout(),
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok()
-        {
-            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
-        }
         let result = run_then(self.event_loop(), restore_terminal).await;
         // Quitting with a query in flight: stop it, and give the audit line
         // and the server-side cancel time to go out before the process ends.
@@ -552,7 +541,11 @@ impl App {
     }
 
     async fn event_loop(&mut self) -> Result<()> {
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        // Lets terminals that support it report Shift+Enter apart from Enter.
+        // Ctrl+J and Alt+Enter work without it. Asked while raw mode is on.
+        let enhance = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+        enter_terminal(&mut io::stdout(), enhance)?;
+        KEYBOARD_ENHANCED.store(enhance, Ordering::SeqCst);
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         loop {
             self.poll_job().await;
@@ -1156,14 +1149,36 @@ fn write_csv(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<()
 /// once, and only if they were pushed.
 static KEYBOARD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Enters the alternate screen, then pushes the keyboard flag. The kitty
+/// protocol keeps a separate flag stack per screen, so the push has to come
+/// after the switch to land on the screen the TUI draws on.
+fn enter_terminal<W: io::Write>(w: &mut W, enhance: bool) -> io::Result<()> {
+    queue!(w, EnterAlternateScreen)?;
+    if enhance {
+        queue!(
+            w,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    w.flush()
+}
+
+/// The reverse of [`enter_terminal`]: pops the flag while still on the
+/// alternate screen, then leaves it.
+fn leave_terminal<W: io::Write>(w: &mut W, pop: bool) -> io::Result<()> {
+    if pop {
+        queue!(w, PopKeyboardEnhancementFlags)?;
+    }
+    queue!(w, LeaveAlternateScreen, Show)?;
+    w.flush()
+}
+
 /// Leaves raw mode and the alternate screen. Errors are ignored: this runs on
 /// the way out, including from the panic hook.
 fn restore_terminal() {
-    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
-        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
-    }
+    let pop = KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst);
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let _ = leave_terminal(&mut io::stdout(), pop);
 }
 
 /// Awaits `body`, runs `cleanup` whether it failed or not, then returns its
@@ -1224,6 +1239,35 @@ fn write_data(w: &mut impl io::Write, body: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enter_pushes_the_keyboard_flag_after_the_alternate_screen() {
+        let mut out = Vec::new();
+        enter_terminal(&mut out, true).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let alt = out.find("\x1b[?1049h").expect("enters alternate screen");
+        let push = out.find("\x1b[>1u").expect("pushes keyboard flags");
+        assert!(alt < push, "push must follow the screen switch: {out:?}");
+    }
+
+    #[test]
+    fn leave_pops_the_keyboard_flag_before_the_alternate_screen() {
+        let mut out = Vec::new();
+        leave_terminal(&mut out, true).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let pop = out.find("\x1b[<1u").expect("pops keyboard flags");
+        let alt = out.find("\x1b[?1049l").expect("leaves alternate screen");
+        assert!(pop < alt, "pop must precede the screen switch: {out:?}");
+    }
+
+    #[test]
+    fn keyboard_flag_is_untouched_when_not_enhanced() {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        enter_terminal(&mut a, false).unwrap();
+        leave_terminal(&mut b, false).unwrap();
+        let both = String::from_utf8([a, b].concat()).unwrap();
+        assert!(!both.contains("\x1b[>1u") && !both.contains("\x1b[<1u"));
+    }
+
     struct FailWith(io::ErrorKind);
     impl io::Write for FailWith {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {

@@ -280,15 +280,20 @@ fn render_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
             let prefix = input_title
                 .find(": ")
                 .map_or(0, |i| input_title[..i + 2].width());
-            let x = (prefix + hs.query.width()) as u16;
-            let max = inner[1].width.saturating_sub(3);
-            frame.set_cursor_position((inner[1].x + 1 + x.min(max), inner[1].y));
+            let x = cursor_x(prefix + hs.query.width(), inner[1].width);
+            frame.set_cursor_position((inner[1].x + 1 + x, inner[1].y));
         } else {
-            let x = (view.cursor_col as u16).min(inner[1].width.saturating_sub(3));
+            let x = cursor_x(view.cursor_col, inner[1].width);
             frame
                 .set_cursor_position((inner[1].x + x + 1, inner[1].y + view.cursor_row as u16 + 1));
         }
     }
+}
+
+/// Cursor column inside a box `width` cells wide, kept off the border. Clamps
+/// before narrowing, so a very long line cannot wrap around u16.
+fn cursor_x(col: usize, width: u16) -> u16 {
+    col.min(usize::from(width.saturating_sub(3))) as u16
 }
 
 fn render_sql_panel(frame: &mut Frame, app: &App, area: Rect) {
@@ -486,6 +491,13 @@ fn render_key_hints(frame: &mut Frame, app: &App, area: Rect) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_x_clamps_before_narrowing() {
+        assert_eq!(cursor_x(65541, 40), 37);
+        assert_eq!(cursor_x(5, 40), 5);
+        assert_eq!(cursor_x(10, 2), 0);
+    }
+
     use super::*;
     use crate::app::ChatMessage;
     use ratatui::{backend::TestBackend, Terminal};
